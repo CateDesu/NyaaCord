@@ -1,6 +1,11 @@
 //! Streaming FIPS 180 4 SHA 256 implementation.
 
-use std::{fmt::Write, fs::File, io::Read, path::Path};
+use std::{
+   fmt::Write,
+   fs::File,
+   io::{self, Read},
+   path::Path,
+};
 
 use crate::Error;
 
@@ -242,25 +247,31 @@ pub fn normalize_hex(raw: &str) -> Option<String> {
    Some(trimmed.to_ascii_lowercase())
 }
 
-/// Computes the lowercase hexadecimal SHA 256 digest of a file.
-pub fn sha256_file(path: &Path) -> Result<String, Error> {
-   let mut file = File::open(path).map_err(|source| Error::Io {
-      path: path.to_path_buf(),
-      source,
-   })?;
+fn sha256_reader<R: Read>(mut reader: R) -> io::Result<String> {
    let mut hasher = Hasher::new();
    let mut buf = vec![0_u8; 64 * 1024];
    loop {
-      let read = file.read(&mut buf).map_err(|source| Error::Io {
-         path: path.to_path_buf(),
-         source,
-      })?;
-      if read == 0 {
-         break;
-      }
+      let read = match reader.read(&mut buf) {
+         Ok(0) => break,
+         Ok(n) => n,
+         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+         Err(err) => return Err(err),
+      };
       hasher.update(&buf[..read]);
    }
    Ok(hasher.finalize_hex())
+}
+
+/// Computes the lowercase hexadecimal SHA 256 digest of a file.
+pub fn sha256_file(path: &Path) -> Result<String, Error> {
+   let file = File::open(path).map_err(|source| Error::Io {
+      path: path.to_path_buf(),
+      source,
+   })?;
+   sha256_reader(file).map_err(|source| Error::Io {
+      path: path.to_path_buf(),
+      source,
+   })
 }
 
 #[cfg(test)]
@@ -319,6 +330,41 @@ mod tests {
       assert!(
          normalize_hex("zz7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
             .is_none()
+      );
+   }
+
+   #[test]
+   fn retries_interrupted_reads() {
+      struct InterruptingReader<'a> {
+         data: &'a [u8],
+         pos: usize,
+         steps: usize,
+      }
+
+      impl Read for InterruptingReader<'_> {
+         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.steps += 1;
+            if self.steps % 2 == 1 {
+               return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            if self.pos >= self.data.len() {
+               return Ok(0);
+            }
+            let take = buf.len().min(1).min(self.data.len() - self.pos);
+            buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+         }
+      }
+
+      let reader = InterruptingReader {
+         data: b"abc",
+         pos: 0,
+         steps: 0,
+      };
+      assert_eq!(
+         sha256_reader(reader).expect("retry interrupted"),
+         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
       );
    }
 }

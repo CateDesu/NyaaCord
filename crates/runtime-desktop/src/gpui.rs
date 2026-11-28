@@ -8,11 +8,16 @@
 //! cards, collapsible plugin settings dropdowns, and native select dropdowns.
 
 use std::{
+   cell::RefCell,
    collections::HashSet,
    ffi::c_void,
    mem::MaybeUninit,
    ptr,
-   sync::{LazyLock, Mutex, OnceLock, PoisonError},
+   sync::{
+      Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock,
+      atomic::{AtomicU64, Ordering},
+   },
+   time::{Duration, Instant},
 };
 
 use phoenix_hook::image::Image;
@@ -75,17 +80,25 @@ impl SharedString {
    }
 }
 
-/// Process-lifetime strings for element IDs and badge URLs, which Discord
-/// borrows as `&'static str`. Only bounded sets of strings belong here.
-static INTERNED: LazyLock<Mutex<HashSet<&'static str>>> =
-   LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Process-lifetime strings for bounded GPUI element IDs, which Discord
+/// borrows as `&'static str`. Dynamic strings such as badge URLs must use
+/// `SharedString::from_str` or a bounded pool instead.
+static INTERNED: LazyLock<RwLock<HashSet<&'static str>>> =
+   LazyLock::new(|| RwLock::new(HashSet::new()));
 
 pub fn intern_str(s: &str) -> &'static str {
    intern(s)
 }
 
 fn intern(s: &str) -> &'static str {
-   let mut set = INTERNED.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(&existing) = INTERNED
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .get(s)
+   {
+      return existing;
+   }
+   let mut set = INTERNED.write().unwrap_or_else(PoisonError::into_inner);
    if let Some(&existing) = set.get(s) {
       return existing;
    }
@@ -94,18 +107,24 @@ fn intern(s: &str) -> &'static str {
    leaked
 }
 
-/// A zeroed buffer at least as large as the Discord struct built in it, whose
-/// size is decoded at startup and checked against `N` by `sigs`.
+/// A buffer at least as large as the Discord struct built in it, whose size is
+/// decoded at startup and checked against `N` by `sigs`.
 #[repr(C, align(16))]
-pub struct Scratch<const N: usize>([u8; N]);
+pub struct Scratch<const N: usize>([MaybeUninit<u8>; N]);
 
 impl<const N: usize> Scratch<N> {
    pub const fn zeroed() -> Self {
-      Self([0; N])
+      Self([MaybeUninit::new(0); N])
+   }
+
+   /// Uninitialized scratch storage for Rust ABI `sret` destinations that a
+   /// Discord constructor or builder fills before anything reads them.
+   pub const fn uninit() -> Self {
+      Self([MaybeUninit::uninit(); N])
    }
 
    pub const fn as_mut_ptr(&mut self) -> *mut u8 {
-      self.0.as_mut_ptr()
+      self.0.as_mut_ptr().cast::<u8>()
    }
 
    /// Writes `value` at `at`, or nothing if it would not fit.
@@ -114,7 +133,6 @@ impl<const N: usize> Scratch<N> {
          // SAFETY: in bounds of `self.0`, checked above.
          unsafe {
             self
-               .0
                .as_mut_ptr()
                .add(at)
                .cast::<T>()
@@ -332,11 +350,79 @@ enum Action {
 
 static ACTIONS: LazyLock<Mutex<Vec<Action>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
-fn register_action(action: Action) -> u64 {
-   let mut list = ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-   let id = list.len() as u64;
-   list.push(action);
-   id
+struct PluginsSnapshot {
+   plugins: Vec<phoenix_runtime::PluginInfo>,
+   enabled_count: usize,
+   disabled_count: usize,
+   fetched_at: Instant,
+   rev: u64,
+   runtime_gen: u64,
+}
+
+const PLUGINS_CACHE_TTL: Duration = Duration::from_millis(750);
+static PLUGINS_REV: AtomicU64 = AtomicU64::new(1);
+static PLUGINS_CACHE: LazyLock<Mutex<Option<Arc<PluginsSnapshot>>>> =
+   LazyLock::new(|| Mutex::new(None));
+
+/// Clears the cached Settings plugin snapshot so the next render refreshes it.
+pub fn invalidate_plugins_cache() {
+   PLUGINS_REV.fetch_add(1, Ordering::AcqRel);
+   *PLUGINS_CACHE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+fn cached_plugins_with(
+   now: Instant,
+   cache_allowed: bool,
+   runtime_gen: impl Fn() -> u64,
+   fetch: impl FnOnce() -> Vec<phoenix_runtime::PluginInfo>,
+) -> Arc<PluginsSnapshot> {
+   let rev = PLUGINS_REV.load(Ordering::Acquire);
+   let rt_gen = runtime_gen();
+   if cache_allowed {
+      let cached = PLUGINS_CACHE
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .as_ref()
+         .filter(|snap| {
+            snap.rev == rev
+               && snap.runtime_gen == rt_gen
+               && now.saturating_duration_since(snap.fetched_at) < PLUGINS_CACHE_TTL
+         })
+         .cloned();
+      if let Some(snap) = cached {
+         return snap;
+      }
+   }
+
+   let plugins = fetch();
+   let enabled_count = plugins.iter().filter(|p| p.enabled).count();
+   let disabled_count = plugins.len().saturating_sub(enabled_count);
+   let snap = Arc::new(PluginsSnapshot {
+      plugins,
+      enabled_count,
+      disabled_count,
+      fetched_at: now,
+      rev,
+      runtime_gen: rt_gen,
+   });
+   if cache_allowed {
+      let mut guard = PLUGINS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+      if PLUGINS_REV.load(Ordering::Acquire) == rev && runtime_gen() == rt_gen {
+         *guard = Some(Arc::clone(&snap));
+      }
+   }
+   snap
+}
+
+fn cached_plugins() -> Arc<PluginsSnapshot> {
+   cached_plugins_with(
+      Instant::now(),
+      phoenix_runtime::state().is_some(),
+      phoenix_runtime::plugins_generation,
+      phoenix_runtime::plugins,
+   )
 }
 
 fn lookup_action(id: u64) -> Option<Action> {
@@ -367,9 +453,13 @@ unsafe fn switch_callback(
       };
       match action {
          Action::ToggleStaff => phoenix_runtime::set_staff_enabled(on),
-         Action::TogglePlugin(name) => phoenix_runtime::set_enabled(&name, on),
+         Action::TogglePlugin(name) => {
+            phoenix_runtime::set_enabled(&name, on);
+            invalidate_plugins_cache();
+         },
          Action::ToggleSetting { plugin, key } => {
             phoenix_runtime::set_setting(&plugin, &key, Chosen::Switch(on));
+            invalidate_plugins_cache();
          },
          _ => {},
       }
@@ -423,6 +513,7 @@ unsafe extern "C" fn button_callback(
          },
          Action::PickSelectOption { plugin, key, value } => {
             phoenix_runtime::set_setting(&plugin, &key, Chosen::Text(value));
+            invalidate_plugins_cache();
             UI_STATE
                .lock()
                .unwrap_or_else(PoisonError::into_inner)
@@ -436,12 +527,21 @@ unsafe extern "C" fn button_callback(
                _ => ui.cat_mobile_open = !ui.cat_mobile_open,
             }
          },
-         Action::ReloadAll => phoenix_runtime::reload_all(),
+         Action::ReloadAll => {
+            phoenix_runtime::reload_all();
+            invalidate_plugins_cache();
+         },
          Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
          Action::CheckUpdates => update::check_now(),
-         Action::ApplyUpdates => update::apply(),
+         Action::ApplyUpdates => {
+            update::apply();
+            invalidate_plugins_cache();
+         },
          Action::RefreshCatalog => update::fetch_catalog(),
-         Action::ReloadPlugin(name) => phoenix_runtime::reload(&name),
+         Action::ReloadPlugin(name) => {
+            phoenix_runtime::reload(&name);
+            invalidate_plugins_cache();
+         },
          Action::EditPluginCode(name) => {
             let Some(source) = phoenix_runtime::source(&name) else {
                phoenix_ui_desktop::toast(&format!("Could not read source for {name}"));
@@ -462,6 +562,7 @@ unsafe extern "C" fn button_callback(
                };
                match phoenix_runtime::install_file(&file_name, bytes) {
                   Ok(installed) => {
+                     invalidate_plugins_cache();
                      log::info!("nyaacord settings: installed {installed} from {file_name}");
                      phoenix_ui_desktop::toast(&format!("Installed {installed}"));
                      crate::modal::force_redraw();
@@ -475,11 +576,13 @@ unsafe extern "C" fn button_callback(
          },
          Action::UninstallPlugin(name) => match phoenix_runtime::uninstall(&name) {
             Ok(phoenix_runtime::Removed::Restored) => {
+               invalidate_plugins_cache();
                log::info!("nyaacord settings: restored bundled {name}");
                phoenix_ui_desktop::toast(&format!("Restored bundled {name}"));
                crate::modal::force_redraw();
             },
             Ok(phoenix_runtime::Removed::Removed) => {
+               invalidate_plugins_cache();
                log::info!("nyaacord settings: removed {name}");
                phoenix_ui_desktop::toast(&format!("Removed {name}"));
                crate::modal::force_redraw();
@@ -489,10 +592,14 @@ unsafe extern "C" fn button_callback(
                phoenix_ui_desktop::toast(&format!("Remove failed: {err}"));
             },
          },
-         Action::PressButton { plugin, key } => phoenix_runtime::press(&plugin, &key),
+         Action::PressButton { plugin, key } => {
+            phoenix_runtime::press(&plugin, &key);
+            invalidate_plugins_cache();
+         },
          Action::InstallCatalog(name) => {
             std::thread::spawn(move || match update::install_listed(&name) {
                Ok(installed) => {
+                  invalidate_plugins_cache();
                   log::info!("nyaacord settings: installed {installed}");
                   phoenix_ui_desktop::toast(&format!("Installed {installed}"));
                   crate::modal::force_redraw();
@@ -509,7 +616,8 @@ unsafe extern "C" fn button_callback(
 }
 
 /// Resolves Discord's native GPUI / Mana widget builders from unique string
-/// anchors. Safe to call from `DllMain` (`prepare()`).
+/// anchors. Runs during [`crate::prepare`] from an APC queued by `DllMain` on
+/// Windows or the `.init_array` constructor on Linux.
 pub fn locate(image: &Image<'static>) -> bool {
    if SYMBOLS.get().is_some() {
       return true;
@@ -583,7 +691,7 @@ pub fn locate(image: &Image<'static>) -> bool {
 
 /// `div.f(..)` for a `Div` builder taking and returning it by value.
 fn chain(f: DivMutFn, mut div: RawDiv) -> RawDiv {
-   let mut out = RawDiv::zeroed();
+   let mut out = RawDiv::uninit();
    // SAFETY: `f` moves `div` into `out`, both buffers fit a `Div`.
    unsafe { f(&raw mut out, &raw mut div) };
    out
@@ -663,15 +771,41 @@ impl Style {
 
 struct Builder {
    sym: &'static GpuiSymbols,
+   actions: RefCell<Vec<Action>>,
 }
 
 impl Builder {
+   const fn new(sym: &'static GpuiSymbols) -> Self {
+      Self {
+         sym,
+         actions: RefCell::new(Vec::new()),
+      }
+   }
+
+   fn with_action_capacity(sym: &'static GpuiSymbols, capacity: usize) -> Self {
+      Self {
+         sym,
+         actions: RefCell::new(Vec::with_capacity(capacity)),
+      }
+   }
+
+   fn into_actions(self) -> Vec<Action> {
+      self.actions.into_inner()
+   }
+
+   fn push_action(&self, action: Action) -> u64 {
+      let mut list = self.actions.borrow_mut();
+      let id = list.len() as u64;
+      list.push(action);
+      id
+   }
+
    #[expect(
       clippy::cast_ptr_alignment,
       reason = "alloc_or_oom returns memory aligned to align_of::<RcInner>()"
    )]
    fn alloc_rc_action(&self, action: Action) -> *mut RcInner {
-      let id = register_action(action);
+      let id = self.push_action(action);
       // SAFETY: calls Discord's own `alloc_or_oom(align=8, size=24)` so
       // Discord's `Rc::drop` frees it with the matching allocator.
       unsafe {
@@ -687,7 +821,7 @@ impl Builder {
    }
 
    fn raw_div(&self) -> RawDiv {
-      let mut d = RawDiv::zeroed();
+      let mut d = RawDiv::uninit();
       // SAFETY: constructs an empty GPUI `Div` into a buffer that fits it.
       unsafe { (self.sym.div_new)(&raw mut d, self.sym.caller_loc) };
       d
@@ -766,7 +900,7 @@ impl Builder {
    }
 
    fn push_div(&self, mut parent: RawDiv, mut child: RawDiv) -> RawDiv {
-      let mut out = RawDiv::zeroed();
+      let mut out = RawDiv::uninit();
       // SAFETY: moves both `RawDiv`s into `div_child_div`.
       unsafe { (self.sym.div_child_div)(&raw mut out, &raw mut parent, &raw mut child) };
       out
@@ -802,7 +936,7 @@ impl Builder {
       action: Action,
    ) -> RawDiv {
       let mut btn = self.build_button(id, label, variant, size, action);
-      let mut out = RawDiv::zeroed();
+      let mut out = RawDiv::uninit();
       // SAFETY: appends native Mana `Button` directly into `parent`.
       unsafe { (self.sym.div_child_button)(&raw mut out, &raw mut parent, &raw mut btn) };
       out
@@ -811,7 +945,7 @@ impl Builder {
    fn text_block(&self, title: &str, subtitle: &str) -> RawDiv {
       let title = SharedString::from_str(title);
       let subtitle = SharedString::from_str(subtitle);
-      let mut out = RawDiv::zeroed();
+      let mut out = RawDiv::uninit();
       // SAFETY: Mana's `TextBlock::new` takes both strings.
       unsafe { (self.sym.text_block)(&raw mut out, &raw const title, &raw const subtitle) };
       out
@@ -848,7 +982,7 @@ impl Builder {
       sw.put(at.on_change, self.alloc_rc_action(action));
       sw.put(at.on_change + 8, &raw const SWITCH_FN_VTBL);
 
-      let mut out = RawDiv::zeroed();
+      let mut out = RawDiv::uninit();
       // SAFETY: moves the `Switch` into its `Div`.
       unsafe { (self.sym.switch_into_div)(&raw mut out, &raw mut sw) };
       out
@@ -868,7 +1002,7 @@ impl Builder {
       let title_ss = SharedString::from_str(title);
       let sub_ss = SharedString::from_str(subtitle);
       let mut btn = self.build_button(id, button_label, variant, size, action);
-      let mut out = RawDiv::zeroed();
+      let mut out = RawDiv::uninit();
       // SAFETY: builds Discord's native `ActionRow(title, subtitle, button)`.
       unsafe {
          (self.sym.action_row)(
@@ -935,37 +1069,37 @@ pub fn div_into_any_addr() -> Option<usize> {
 
 pub fn raw_div() -> Option<RawDiv> {
    let sym = SYMBOLS.get()?;
-   Some(Builder { sym }.raw_div())
+   Some(Builder::new(sym).raw_div())
 }
 
 pub fn style_div(div: &mut RawDiv, f: impl FnOnce(&Style)) {
    if let Some(sym) = SYMBOLS.get() {
-      Builder { sym }.style_div(div, f);
+      Builder::new(sym).style_div(div, f);
    }
 }
 
 pub fn v_stack(gap_px: f32) -> Option<RawDiv> {
    let sym = SYMBOLS.get()?;
-   Some(Builder { sym }.v_stack(gap_px))
+   Some(Builder::new(sym).v_stack(gap_px))
 }
 
 pub fn h_row(gap_px: f32, space_between: bool) -> Option<RawDiv> {
    let sym = SYMBOLS.get()?;
-   Some(Builder { sym }.h_row(gap_px, space_between))
+   Some(Builder::new(sym).h_row(gap_px, space_between))
 }
 
 pub fn push_div(parent: RawDiv, child: RawDiv) -> RawDiv {
    let Some(sym) = SYMBOLS.get() else {
       return parent;
    };
-   Builder { sym }.push_div(parent, child)
+   Builder::new(sym).push_div(parent, child)
 }
 
 pub fn push_any(parent: &mut RawDiv, child: &mut RawAnyElement) -> bool {
    let Some(sym) = SYMBOLS.get() else {
       return false;
    };
-   Builder { sym }.push_any(parent, child)
+   Builder::new(sym).push_any(parent, child)
 }
 
 /// Pushes an `AnyElement` directly into an existing `Div`'s
@@ -1052,7 +1186,7 @@ pub fn push_raw_button(mut parent: RawDiv, mut btn: RawButton) -> RawDiv {
    let Some(sym) = SYMBOLS.get() else {
       return parent;
    };
-   let mut out = RawDiv::zeroed();
+   let mut out = RawDiv::uninit();
    // SAFETY: appends native Mana `Button` directly into `parent`.
    unsafe { (sym.div_child_button)(&raw mut out, &raw mut parent, &raw mut btn) };
    out
@@ -1060,7 +1194,7 @@ pub fn push_raw_button(mut parent: RawDiv, mut btn: RawButton) -> RawDiv {
 
 pub fn write_any(div: RawDiv, sret: *mut RawAnyElement) {
    if let Some(sym) = SYMBOLS.get() {
-      Builder { sym }.write_any(div, sret);
+      Builder::new(sym).write_any(div, sret);
    }
 }
 
@@ -1141,21 +1275,21 @@ pub fn supports_accessories() -> bool {
 }
 
 /// Wraps a rendered message row `RawAnyElement` in place with native GPUI
-/// accessory lines underneath and an optional tinted left accent bar.
+/// accessory lines underneath and an optional tinted left accent bar using
+/// precomputed HSLA colors.
 pub fn wrap_with_accessories(
    sret: *mut RawAnyElement,
-   lines: &[(String, Option<u32>)],
-   tint: Option<u32>,
+   items: &[crate::accessories::PrecomputedAccessory],
+   has_lines: bool,
+   tint_hsla: Option<[f32; 4]>,
 ) -> bool {
-   const MUTED: [f32; 4] = [0.60, 0.08, 0.62, 0.85];
-
    let Some(sym) = SYMBOLS.get() else {
       return false;
    };
    if sym.div_push_any.is_none() || sym.str_into_any.is_none() {
       return false;
    }
-   let b = Builder { sym };
+   let b = Builder::new(sym);
 
    // SAFETY: takes ownership of the original rendered `AnyElement` out of
    // `sret`; we write the replacement `AnyElement` back into `sret` before
@@ -1163,8 +1297,7 @@ pub fn wrap_with_accessories(
    let mut orig = unsafe { ptr::read(sret) };
 
    let mut outer = b.v_stack(2.0);
-   if let Some(argb) = tint {
-      let hsla = argb_to_hsla(argb);
+   if let Some(hsla) = tint_hsla {
       // The text color is inherited by child text runs.
       b.style_div(&mut outer, |s| {
          s.hsla(s.at.text_color, hsla);
@@ -1178,7 +1311,7 @@ pub fn wrap_with_accessories(
       return false;
    }
 
-   if !lines.is_empty() {
+   if has_lines {
       let mut acc_box = b.v_stack(2.0);
       // Indent accessories under the message text column.
       b.style_div(&mut acc_box, |s| {
@@ -1187,13 +1320,15 @@ pub fn wrap_with_accessories(
          s.length(bottom, gpui_px(4.0));
          s.length(left, gpui_px(72.0));
       });
-      for (text, color) in lines {
-         let hsla = color.map_or(MUTED, argb_to_hsla);
-         for subline in text.lines() {
+      for item in items {
+         if item.text.is_empty() {
+            continue;
+         }
+         for subline in item.text.lines() {
             if subline.is_empty() {
                continue;
             }
-            if let Some(line_div) = b.text_line(subline, hsla, 12.0) {
+            if let Some(line_div) = b.text_line(subline, item.color_hsla, 12.0) {
                acc_box = b.push_div(acc_box, line_div);
             }
          }
@@ -1213,6 +1348,7 @@ const DESKTOP_FULL: &[&str] = &[
    "silent-typing",
    "message-latency",
    "message-logger",
+   "no-gift-button",
    "no-profile-themes",
    "no-reply-mention",
    "spoiler-mode",
@@ -1278,12 +1414,7 @@ pub fn render_sunbird_page(sret: *mut RawAnyElement) -> bool {
    let Some(sym) = SYMBOLS.get() else {
       return false;
    };
-   let b = Builder { sym };
-
-   ACTIONS
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clear();
+   let b = Builder::with_action_capacity(sym, 64);
 
    let (tab, filter, expanded_plugins, open_select, cat_desktop, cat_partial, cat_mobile) = {
       let ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1298,9 +1429,10 @@ pub fn render_sunbird_page(sret: *mut RawAnyElement) -> bool {
       )
    };
 
-   let plugins = phoenix_runtime::plugins();
-   let enabled_count = plugins.iter().filter(|p| p.enabled).count();
-   let disabled_count = plugins.len().saturating_sub(enabled_count);
+   let snapshot = cached_plugins();
+   let plugins = &snapshot.plugins;
+   let enabled_count = snapshot.enabled_count;
+   let disabled_count = snapshot.disabled_count;
 
    let mut root = b.v_stack(16.0);
 
@@ -1353,7 +1485,7 @@ pub fn render_sunbird_page(sret: *mut RawAnyElement) -> bool {
          root = render_plugins_tab(
             &b,
             root,
-            &plugins,
+            plugins,
             enabled_count,
             disabled_count,
             filter,
@@ -1362,7 +1494,7 @@ pub fn render_sunbird_page(sret: *mut RawAnyElement) -> bool {
          );
       },
       Tab::Catalog => {
-         let installed: HashSet<String> = plugins.iter().map(|p| p.name.clone()).collect();
+         let installed: HashSet<&str> = plugins.iter().map(|p| p.name.as_str()).collect();
          root = render_catalog_tab(&b, root, &installed, cat_desktop, cat_partial, cat_mobile);
       },
       Tab::General => {
@@ -1371,6 +1503,11 @@ pub fn render_sunbird_page(sret: *mut RawAnyElement) -> bool {
    }
 
    b.write_any(root, sret);
+   let old_actions = {
+      let mut list = ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+      std::mem::replace(&mut *list, b.into_actions())
+   };
+   drop(old_actions);
    true
 }
 
@@ -1750,7 +1887,7 @@ fn render_catalog_group(
    title: &str,
    subtitle: &str,
    items: &[&Listed],
-   installed: &HashSet<String>,
+   installed: &HashSet<&str>,
    open: bool,
 ) -> RawDiv {
    if items.is_empty() {
@@ -1778,7 +1915,7 @@ fn render_catalog_group(
       section = b.push_div(section, b.divider());
       let mut list = b.v_stack(8.0);
       for item in items {
-         let is_installed = installed.contains(&item.name);
+         let is_installed = installed.contains(item.name.as_str());
          let compat = DesktopCompat::of(&item.name);
          let sub = match &item.warning {
             Some(w) if !w.is_empty() => format!("{} · Note: {w}", item.description),
@@ -1820,7 +1957,7 @@ fn render_catalog_group(
 fn render_catalog_tab(
    b: &Builder,
    mut root: RawDiv,
-   installed: &HashSet<String>,
+   installed: &HashSet<&str>,
    desktop_open: bool,
    partial_open: bool,
    mobile_open: bool,
@@ -2008,8 +2145,7 @@ struct UpdateCardRow {
 fn updates_card_state() -> Vec<UpdateCardRow> {
    let can_update =
       phoenix_runtime::platform().is_some_and(<dyn phoenix_runtime::Platform>::updates_loader);
-   let busy = update::busy();
-   let status = update::status();
+   let (busy, status) = update::snapshot();
    let found = update::found();
    build_updates_card_rows(
       update::app_version(),
@@ -2183,5 +2319,119 @@ mod tests {
       assert_eq!(current.len(), 1);
       assert_eq!(current[0].button, "Check for Updates");
       assert_eq!(current[0].subtitle, "NyaaCord v0.1.0 is up to date.");
+   }
+
+   #[test]
+   fn plugins_snapshot_caches_invalidates_and_guards_stale_writes() {
+      static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+      let _serial = CACHE_TEST_LOCK
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner);
+      invalidate_plugins_cache();
+
+      let make_plugin = |name: &str, enabled: bool| phoenix_runtime::PluginInfo {
+         name: name.to_owned(),
+         enabled,
+         error: None,
+         installed: false,
+         bundled: true,
+         header: phoenix_runtime::Header::default(),
+         settings: Vec::new(),
+      };
+
+      let t0 = Instant::now();
+      let rt_gen = AtomicU64::new(1);
+      let mut calls = 0usize;
+      let first = cached_plugins_with(t0, true, || rt_gen.load(Ordering::Acquire), || {
+         calls += 1;
+         vec![make_plugin("a", true), make_plugin("b", false)]
+      });
+      assert_eq!(calls, 1);
+      assert_eq!(first.enabled_count, 1);
+      assert_eq!(first.disabled_count, 1);
+
+      // Subsequent renders within TTL reuse the same Arc without re-fetching.
+      let second = cached_plugins_with(
+         t0 + Duration::from_millis(200),
+         true,
+         || rt_gen.load(Ordering::Acquire),
+         || {
+            calls += 1;
+            Vec::new()
+         },
+      );
+      assert_eq!(calls, 1);
+      assert!(Arc::ptr_eq(&first, &second));
+
+      // Event-driven invalidation forces a refresh immediately.
+      invalidate_plugins_cache();
+      let third = cached_plugins_with(
+         t0 + Duration::from_millis(250),
+         true,
+         || rt_gen.load(Ordering::Acquire),
+         || {
+            calls += 1;
+            vec![make_plugin("a", true), make_plugin("b", true)]
+         },
+      );
+      assert_eq!(calls, 2);
+      assert_eq!(third.enabled_count, 2);
+      assert_eq!(third.disabled_count, 0);
+
+      // Runtime generation bumps (e.g. remote shell or JS settings writes) also invalidate.
+      rt_gen.fetch_add(1, Ordering::AcqRel);
+      let remote_updated = cached_plugins_with(
+         t0 + Duration::from_millis(300),
+         true,
+         || rt_gen.load(Ordering::Acquire),
+         || {
+            calls += 1;
+            vec![make_plugin("a", false), make_plugin("b", true)]
+         },
+      );
+      assert_eq!(calls, 3);
+      assert_eq!(remote_updated.enabled_count, 1);
+
+      // Expiring past TTL refreshes automatically.
+      let fourth = cached_plugins_with(
+         t0 + Duration::from_millis(300) + PLUGINS_CACHE_TTL,
+         true,
+         || rt_gen.load(Ordering::Acquire),
+         || {
+            calls += 1;
+            vec![make_plugin("a", false)]
+         },
+      );
+      assert_eq!(calls, 4);
+      assert_eq!(fourth.enabled_count, 0);
+      assert_eq!(fourth.disabled_count, 1);
+
+      // An invalidation during a fetch prevents the stale snapshot from being cached.
+      invalidate_plugins_cache();
+      let stale = cached_plugins_with(
+         t0 + Duration::from_secs(2),
+         true,
+         || rt_gen.load(Ordering::Acquire),
+         || {
+            calls += 1;
+            rt_gen.fetch_add(1, Ordering::AcqRel);
+            vec![make_plugin("stale", true)]
+         },
+      );
+      assert_eq!(stale.plugins[0].name, "stale");
+      let fresh = cached_plugins_with(
+         t0 + Duration::from_secs(2),
+         true,
+         || rt_gen.load(Ordering::Acquire),
+         || {
+            calls += 1;
+            vec![make_plugin("fresh", true)]
+         },
+      );
+      assert_eq!(calls, 6);
+      assert_eq!(fresh.plugins[0].name, "fresh");
+
+      invalidate_plugins_cache();
    }
 }

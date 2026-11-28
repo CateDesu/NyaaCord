@@ -397,7 +397,28 @@ impl<'a> PeFile<'a> {
          .pdb_info()
          .ok()
          .flatten()
-         .and_then(|info| BuildId::from_bytes(&info.guid()));
+         .and_then(|info| BuildId::from_bytes(&info.guid()))
+         .or_else(|| {
+            let mut raw = [0u8; 16];
+            raw[0..4].copy_from_slice(b"PE\0\0");
+            raw[4..8].copy_from_slice(
+               &pe.nt_headers()
+                  .file_header()
+                  .time_date_stamp
+                  .get(LittleEndian)
+                  .to_le_bytes(),
+            );
+            raw[8..12].copy_from_slice(
+               &pe.nt_headers()
+                  .optional_header()
+                  .size_of_image()
+                  .to_le_bytes(),
+            );
+            raw[12..16].copy_from_slice(
+               &pe.nt_headers().optional_header().check_sum().to_le_bytes(),
+            );
+            BuildId::from_bytes(&raw)
+         });
 
       Ok(Self {
          image: Image {

@@ -1,8 +1,18 @@
 // @description Translates messages from the message menu, or every message in selected channels, using Kagi or Google
-// @version 0.2.2
+// @version 0.2.3
 // @author amaanq
 
 const { gateway } = phoenix;
+
+const parseChannels = (raw: string) =>
+  new Set(
+    raw
+      .split(",")
+      .map((id) => id.trim())
+      .filter(Boolean),
+  );
+
+let autoChannels = new Set<string>();
 
 const settings = phoenix.settings.define({
   channels: {
@@ -10,6 +20,9 @@ const settings = phoenix.settings.define({
     title: "Channels",
     description: "Channel IDs to translate, separated by commas",
     default: "",
+    onChange(value) {
+      autoChannels = parseChannels(value);
+    },
   },
   target: {
     type: "text",
@@ -33,6 +46,8 @@ const settings = phoenix.settings.define({
     default: "",
   },
 });
+
+autoChannels = parseChannels(settings.channels);
 
 interface Translation {
   text: string;
@@ -171,14 +186,11 @@ const translateMessage = async (message: Translatable, quiet: boolean) => {
   showUnder(message, original, `${translation.text} (${translation.label})`);
 };
 
-phoenix.on(gateway.messageCreate, async (message) => {
-  const channels = settings.channels.split(",").map((id) => id.trim());
-  if (!channels.includes(message.channel_id)) return;
-  try {
-    await translateMessage(message, true);
-  } catch (err) {
+phoenix.on(gateway.messageCreate, (message) => {
+  if (!autoChannels.size || !autoChannels.has(message.channel_id)) return;
+  void translateMessage(message, true).catch((err) => {
     phoenix.log.warn(`translating ${message.id}: ${err}`);
-  }
+  });
 });
 
 phoenix.ui.addMessageAction({

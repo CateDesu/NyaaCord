@@ -15,7 +15,10 @@ mod js;
 mod message;
 mod modal;
 mod os;
+#[cfg(any(windows, test))]
+mod restart;
 mod settings;
+mod sigs_cache;
 mod staff;
 mod tray;
 mod typing;
@@ -71,8 +74,21 @@ struct DialogAnswer {
 /// The target and its swapped gateway registry, once [`prepare`] hooked them.
 static PREPARED: Mutex<Option<(Image<'static>, &'static GatewayRegistry)>> = Mutex::new(None);
 
-/// Hooks Discord from `DllMain` on Windows or the `.init_array` constructor on
-/// Linux, before its own code runs.
+struct StartupCleanup {
+   #[cfg(target_os = "linux")]
+   _maps_cache: phoenix_hook::image::MapsCacheGuard,
+}
+
+impl Drop for StartupCleanup {
+   fn drop(&mut self) {
+      // The index and startup snapshots are only needed during `prepare()`.
+      phoenix_sigs::desktop::clear_preresolved();
+      phoenix_sigs::desktop::release_call_index();
+   }
+}
+
+/// Hooks Discord from an APC queued by `DllMain` on Windows or the
+/// `.init_array` constructor on Linux, before its own code runs.
 ///
 /// Desktop Phoenix settles on the access gate in its first frames and stops
 /// reading the gateway registry and HTTP vtables once started, so hooks swapped
@@ -81,13 +97,38 @@ static PREPARED: Mutex<Option<(Image<'static>, &'static GatewayRegistry)>> = Mut
 pub fn prepare() -> Result<(), Error> {
    phoenix_runtime::set_platform(&Desktop);
    let image = phoenix_runtime::target()?;
+   let cache_path = sigs_cache::default_cache_path();
+   let mut pending_cache: Option<Vec<u8>> = None;
+   let pre_sigs = sigs_cache::load(&image, &cache_path).map_or_else(
+      || {
+         let scanned = phoenix_sigs::desktop::DesktopScan::scan(&image).into_sigs();
+         // Capture fingerprints from untouched memory before any patch or hook runs.
+         pending_cache = sigs_cache::capture(&image, &scanned);
+         scanned
+      },
+      |cached| {
+         log::info!("sigs cache: hit ({})", cache_path.display());
+         cached
+      },
+   );
+   let pre_gpui = pre_sigs.gpui;
+   let pre_composer = pre_sigs.composer;
+   let pre_gift = pre_sigs.composer_gift;
+   phoenix_sigs::desktop::install_preresolved(&image, pre_sigs);
+   let cleanup = StartupCleanup {
+      #[cfg(target_os = "linux")]
+      _maps_cache: phoenix_hook::image::cache_maps(),
+   };
+
    open_access_gate(&image);
+   #[cfg(windows)]
+   restart::install(&image);
    #[cfg(target_os = "linux")]
    tune_pipewire(&image);
    staff::prepare(&image);
    settings::install(&image);
    modal::install(&image);
-   composer::install(&image);
+   composer::install_resolved(&image, pre_gpui.as_ref(), pre_composer, pre_gift);
    accessories::install(&image);
    context_menu::install(&image);
    message::install(&image);
@@ -102,8 +143,13 @@ pub fn prepare() -> Result<(), Error> {
    }
    window_title::install(&image);
    tray::install(&image);
-   // The index is tens of MB and nothing reads it after startup.
-   phoenix_sigs::desktop::release_call_index();
+   drop(cleanup);
+   if registry.is_ok()
+      && let Some(blob) = pending_cache
+      && let Err(err) = sigs_cache::save(&cache_path, &blob)
+   {
+      log::warn!("sigs cache: save failed: {err}");
+   }
    *PREPARED.lock().unwrap_or_else(PoisonError::into_inner) = Some((image, registry?));
    Ok(())
 }
@@ -134,7 +180,10 @@ fn tune_pipewire(image: &Image<'static>) {
 /// without `NyaaCord`. For telling Discord's own behaviour from ours.
 pub fn open_gate_only() -> Result<(), Error> {
    phoenix_runtime::set_platform(&Desktop);
-   open_access_gate(&phoenix_runtime::target()?);
+   let image = phoenix_runtime::target()?;
+   open_access_gate(&image);
+   #[cfg(windows)]
+   restart::install(&image);
    Ok(())
 }
 
@@ -169,8 +218,8 @@ fn open_access_gate(image: &Image<'static>) {
 
    match phoenix_sigs::desktop::access_gate(image) {
       Ok(access) => {
-         // SAFETY: Discord's own code, written from `DllMain` or the
-         // constructor before it runs.
+         // SAFETY: Discord's own code, written from an APC queued by `DllMain`
+         // or the constructor before it runs.
          match unsafe { image.write_code(access, &GATE_ALLOWED) } {
             Ok(()) => log::info!("access gate: open"),
             Err(err) => log::error!("access gate: {err}"),
@@ -181,8 +230,8 @@ fn open_access_gate(image: &Image<'static>) {
 
    match phoenix_sigs::desktop::access_evaluator(image) {
       Ok(eval) => {
-         // SAFETY: Discord's own code, written from `DllMain` or the
-         // constructor before it runs.
+         // SAFETY: Discord's own code, written from an APC queued by `DllMain`
+         // or the constructor before it runs.
          match unsafe { image.write_code(eval, &EVALUATOR_ALLOWED) } {
             Ok(()) => log::info!("access evaluator: open"),
             Err(err) => log::error!("access evaluator: {err}"),
@@ -273,6 +322,7 @@ impl Platform for Desktop {
    }
 
    fn refresh(&self) {
+      gpui::invalidate_plugins_cache();
       modal::force_redraw();
    }
 

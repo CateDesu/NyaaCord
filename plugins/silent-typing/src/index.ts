@@ -1,15 +1,13 @@
 // @description Prevents Discord from sending or showing typing indicators
-// @version 2.0.0
+// @version 2.1.0
 // @author mantikafasi
 
 const KEY = "enabled";
 const ACTIVE_TINT = 0xff5865f2;
 const ICON = "res://ic_mana_chat_eye";
 
-let enabled = phoenix.storage.get<boolean>(KEY);
-if (typeof enabled !== "boolean") {
-  enabled = true;
-}
+const stored = phoenix.storage.get<boolean>(KEY);
+let enabled = typeof stored === "boolean" ? stored : true;
 
 let stopTyping: Phoenix.Remover | null = null;
 let stopRequest: Phoenix.Remover | null = null;
@@ -48,6 +46,7 @@ function apply(next: boolean, syncSetting: boolean) {
   button?.update({
     icon: ICON,
     label: buttonLabel(enabled),
+    tooltip: buttonLabel(enabled),
     tint: enabled ? ACTIVE_TINT : null,
   });
 }
@@ -65,12 +64,15 @@ const settings = phoenix.settings.define({
 });
 
 enabled = settings.enabled;
-phoenix.storage.set(KEY, enabled);
+if (stored !== enabled) {
+  phoenix.storage.set(KEY, enabled);
+}
 syncHooks(enabled);
 
 button = phoenix.ui.addComposerButton({
   icon: ICON,
   label: buttonLabel(enabled),
+  tooltip: buttonLabel(enabled),
   tint: enabled ? ACTIVE_TINT : undefined,
   onPress() {
     apply(!enabled, true);

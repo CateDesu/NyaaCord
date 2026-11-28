@@ -31,6 +31,8 @@ pub struct Desktop<'js> {
    pub emoji_pickers: RefCell<Vec<(u64, String)>>,
    /// `phoenix.messages.suppressTyping` registrations by id and plugin.
    pub typing_suppressors: RefCell<Vec<(u64, String)>>,
+   /// `phoenix.ui.hide("composer.gift")` registrations by id and plugin.
+   pub gift_hiders: RefCell<Vec<(u64, String)>>,
 }
 
 // SAFETY: every field is bound to 'js, and Changed swaps exactly that lifetime.
@@ -86,4 +88,12 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    let mut suppressors = registry.typing_suppressors.borrow_mut();
    suppressors.retain(|(_, plugin)| plugin != name);
    typing::suppress(!suppressors.is_empty());
+   drop(suppressors);
+
+   let mut gift_hiders = registry.gift_hiders.borrow_mut();
+   let before_gift = gift_hiders.len();
+   gift_hiders.retain(|(_, plugin)| plugin != name);
+   if gift_hiders.len() != before_gift {
+      composer::set_gift_hidden(!gift_hiders.is_empty());
+   }
 }

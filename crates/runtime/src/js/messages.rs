@@ -1,9 +1,24 @@
 //! `phoenix.messages`, local-only messages.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use rquickjs::{Ctx, Exception, Function, Object, Value};
 use serde_json::value::RawValue;
 
 use crate::local;
+
+static SEND_INTERCEPTOR_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Records the number of registered `phoenix.messages.onSend` hooks.
+pub fn set_send_interceptor_count(count: usize) {
+   SEND_INTERCEPTOR_COUNT.store(count, Ordering::Release);
+}
+
+/// Whether any `phoenix.messages.onSend` interceptor is currently registered.
+#[must_use]
+pub fn has_send_interceptors() -> bool {
+   SEND_INTERCEPTOR_COUNT.load(Ordering::Acquire) > 0
+}
 
 /// `phoenix.messages`, local-only messages.
 pub fn messages_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {

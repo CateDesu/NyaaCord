@@ -10,9 +10,10 @@
 use std::{
    ffi::c_void,
    mem::MaybeUninit,
+   ops::{Deref, DerefMut},
    ptr, slice, str,
    sync::{
-      Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError,
+      Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError,
       atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
    },
    time::Duration,
@@ -130,9 +131,27 @@ pub struct ChoiceOption {
 
 #[derive(Clone)]
 struct CodeEditorModal {
+   id: u64,
    plugin: String,
    pending_init: Option<String>,
-   status: Option<(String, bool)>,
+   status: FieldStatus,
+}
+
+#[derive(Clone)]
+enum FieldStatus {
+   Idle,
+   Working(String),
+   Failed(String),
+}
+
+impl FieldStatus {
+   fn line(&self) -> Option<(&str, u32)> {
+      match self {
+         Self::Idle => None,
+         Self::Working(msg) => Some((msg, COL_OK)),
+         Self::Failed(msg) => Some((msg, COL_ERROR)),
+      }
+   }
 }
 
 /// What a plugin's text, number or secret setting holds.
@@ -157,20 +176,58 @@ pub struct SettingField {
 /// The one-line field modal: a plugin URL to install, or a setting.
 #[derive(Clone)]
 struct InstallUrlModal {
+   id: u64,
    setting: Option<SettingField>,
    pending_init: Option<String>,
-   status: Option<(String, bool)>,
-   busy: bool,
+   status: FieldStatus,
 }
 
-#[derive(Clone)]
+struct PreparedButton {
+   id: &'static str,
+   label: String,
+   danger: bool,
+   on_press: Arc<dyn Fn() + Send + Sync>,
+}
+
+#[derive(Debug, PartialEq)]
+enum PreparedCodeLine {
+   Empty,
+   Highlighted(Vec<([f32; 4], String)>),
+   MonoPlain(String),
+   Plain(String),
+}
+
+enum PreparedSection {
+   Buttons {
+      title: Option<String>,
+      buttons: Vec<PreparedButton>,
+   },
+   Text {
+      title: Option<String>,
+      lines: Vec<String>,
+   },
+   Code {
+      box_id: &'static str,
+      title: Option<String>,
+      monospace: bool,
+      lines: Vec<PreparedCodeLine>,
+   },
+}
+
+/// Pre-highlighted, `Arc`-shared page modal state built once on open so GPUI
+/// frames never clone modal specs or re-lex code lines.
+struct PreparedPageModal {
+   title: String,
+   sections: Vec<PreparedSection>,
+}
+
 enum ActiveModal {
    Page {
       id: u64,
-      spec: PageModalSpec,
+      spec: Arc<PreparedPageModal>,
    },
    Choice {
-      spec: PageModalSpec,
+      spec: Arc<PreparedPageModal>,
       choice: Arc<Choice>,
    },
    CodeEditor(CodeEditorModal),
@@ -180,7 +237,7 @@ enum ActiveModal {
 /// The active modal copied out of the state lock for one render pass. A choose
 /// dialog draws as the page it is.
 enum Snapshot {
-   Page(PageModalSpec),
+   Page(Arc<PreparedPageModal>),
    CodeEditor(CodeEditorModal),
    InstallUrl(InstallUrlModal),
 }
@@ -350,6 +407,34 @@ static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 static NEXT_PAGE_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_MODAL: LazyLock<Mutex<Option<ActiveModal>>> = LazyLock::new(|| Mutex::new(None));
 
+struct ActiveGuard(MutexGuard<'static, Option<ActiveModal>>);
+
+impl Deref for ActiveGuard {
+   type Target = Option<ActiveModal>;
+
+   fn deref(&self) -> &Self::Target {
+      &self.0
+   }
+}
+
+impl DerefMut for ActiveGuard {
+   fn deref_mut(&mut self) -> &mut Self::Target {
+      &mut self.0
+   }
+}
+
+impl Drop for ActiveGuard {
+   /// `MODAL_OPEN` changes under the same lock, so a close racing an open
+   /// cannot leave a held modal undrawn.
+   fn drop(&mut self) {
+      MODAL_OPEN.store(self.0.is_some(), Ordering::Release);
+   }
+}
+
+fn active_modal() -> ActiveGuard {
+   ActiveGuard(ACTIVE_MODAL.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
 /// Main-thread-owned GPUI `Entity<FieldState>` handles, lazily created on first
 /// render when `window` and `app` are live.
 struct FieldEntities {
@@ -368,19 +453,12 @@ static FIELD_ENTITIES: LazyLock<Mutex<FieldEntities>> = LazyLock::new(|| {
 enum ModalAction {
    Close,
    PageButton(Arc<dyn Fn() + Send + Sync>),
-   SaveCode(String),
+   SaveCode { modal_id: u64, plugin: String },
    CopyCode,
    SubmitInstallUrl,
 }
 
 static MODAL_ACTIONS: LazyLock<Mutex<Vec<ModalAction>>> = LazyLock::new(|| Mutex::new(Vec::new()));
-
-fn register_modal_action(action: ModalAction) -> u64 {
-   let mut list = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-   let id = list.len() as u64;
-   list.push(action);
-   id
-}
 
 fn lookup_modal_action(id: u64) -> Option<ModalAction> {
    let list = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -614,7 +692,12 @@ unsafe extern "C" fn modal_button_callback(
       match action {
          ModalAction::Close => close_active(),
          ModalAction::PageButton(cb) => {
-            std::thread::spawn(move || cb());
+            if let Err(err) = std::thread::Builder::new()
+               .name("nyaacord-modal-btn".to_owned())
+               .spawn(move || cb())
+            {
+               log::warn!("desktop modal: button worker spawn failed: {err}");
+            }
          },
          ModalAction::CopyCode => {
             if let Some(code) = read_code_field(app) {
@@ -624,78 +707,199 @@ unsafe extern "C" fn modal_button_callback(
                }
             }
          },
-         ModalAction::SaveCode(plugin) => {
+         ModalAction::SaveCode { modal_id, plugin } => {
             let Some(code) = read_code_field(app) else {
-               set_editor_status("Could not read text field", true);
+               set_editor_status(
+                  modal_id,
+                  FieldStatus::Failed("Could not read text field".to_owned()),
+               );
                return;
             };
             match phoenix_runtime::save_source(&plugin, code) {
                Ok(()) => {
-                  close_active();
+                  gpui::invalidate_plugins_cache();
+                  close_code_editor(modal_id);
                   phoenix_ui_desktop::toast(&format!("Saved & reloaded {plugin}"));
                },
                Err(err) => {
-                  set_editor_status(&format!("Save failed: {err}"), true);
+                  set_editor_status(
+                     modal_id,
+                     FieldStatus::Failed(format!("Save failed: {err}")),
+                  );
                },
             }
          },
-         ModalAction::SubmitInstallUrl => {
-            let setting = match ACTIVE_MODAL
-               .lock()
-               .unwrap_or_else(PoisonError::into_inner)
-               .as_ref()
-            {
-               Some(ActiveModal::InstallUrl(inst)) => inst.setting.clone(),
-               _ => return,
-            };
-            if let Some(field) = setting {
-               save_setting(app, &field);
-               return;
-            }
-            let Some(raw) = read_url_field(app) else {
-               set_install_status("Could not read URL field", true, false);
-               return;
-            };
-            let url = raw.trim().to_owned();
-            if url.is_empty() {
-               set_install_status("Enter an https:// URL ending in .js", true, false);
-               return;
-            }
-            set_install_status("Downloading and installing plugin...", false, true);
-            std::thread::spawn(move || match phoenix_runtime::install(&url) {
-               Ok(name) => {
-                  close_active();
-                  phoenix_ui_desktop::toast(&format!("Installed {name}"));
-               },
-               Err(err) => {
-                  set_install_status(&format!("{err}"), true, false);
-               },
-            });
-         },
+         ModalAction::SubmitInstallUrl => submit_install_url(app),
       }
    });
+}
+
+fn submit_install_url(app: *mut c_void) {
+   let (modal_id, setting) = match active_modal().as_ref() {
+      Some(ActiveModal::InstallUrl(inst)) => {
+         if matches!(inst.status, FieldStatus::Working(_)) {
+            return;
+         }
+         (inst.id, inst.setting.clone())
+      },
+      _ => return,
+   };
+   if let Some(field) = setting {
+      save_setting(app, modal_id, &field);
+      return;
+   }
+   let Some(raw) = read_url_field(app) else {
+      set_install_url_status(
+         modal_id,
+         FieldStatus::Failed("Could not read URL field".to_owned()),
+      );
+      return;
+   };
+   let url = raw.trim().to_owned();
+   if url.is_empty() {
+      set_install_url_status(
+         modal_id,
+         FieldStatus::Failed("Enter an https:// URL ending in .js".to_owned()),
+      );
+      return;
+   }
+   set_install_url_status(
+      modal_id,
+      FieldStatus::Working("Downloading and installing plugin...".to_owned()),
+   );
+   if let Err(err) = std::thread::Builder::new()
+      .name("nyaacord-install-url".to_owned())
+      .spawn(move || match phoenix_runtime::install(&url) {
+         Ok(name) => {
+            gpui::invalidate_plugins_cache();
+            close_install_url(modal_id);
+            phoenix_ui_desktop::toast(&format!("Installed {name}"));
+         },
+         Err(err) => {
+            set_install_url_status(modal_id, FieldStatus::Failed(err.to_string()));
+         },
+      })
+   {
+      set_install_url_status(
+         modal_id,
+         FieldStatus::Failed(format!("Could not start installer thread: {err}")),
+      );
+   }
 }
 
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
+fn prepare_code_lines(text: &str, monospace: bool, do_highlight: bool) -> Vec<PreparedCodeLine> {
+   let is_json = do_highlight && highlight::looks_like_json(text);
+   text
+      .split('\n')
+      .enumerate()
+      .map(|(idx, line)| {
+         let line = line.strip_suffix('\r').unwrap_or(line);
+         if line.is_empty() {
+            return PreparedCodeLine::Empty;
+         }
+         if do_highlight && idx < MAX_HIGHLIGHT_LINES {
+            let spans = if is_json {
+               coalesce(highlight::json(line).into_iter().map(|(kind, tok)| {
+                  let color = match kind {
+                     JsonKind::Key => COL_KEY,
+                     JsonKind::String => COL_STRING,
+                     JsonKind::Number => COL_NUMBER,
+                     JsonKind::Bool => COL_BOOL,
+                     JsonKind::Null => COL_NULL,
+                     JsonKind::Punctuation => COL_PUNCT,
+                     JsonKind::Plain => COL_PLAIN,
+                  };
+                  (color, tok)
+               }))
+            } else {
+               coalesce(highlight::js(line).into_iter().map(|(kind, tok)| {
+                  let color = match kind {
+                     Kind::Keyword => COL_KEYWORD,
+                     Kind::String => COL_STRING,
+                     Kind::Number => COL_NUMBER,
+                     Kind::Comment => COL_COMMENT,
+                     Kind::Plain => COL_PLAIN,
+                  };
+                  (color, tok)
+               }))
+            };
+            let precolored = spans
+               .into_iter()
+               .map(|(color, tok)| (argb_to_hsla(color), tok))
+               .collect();
+            PreparedCodeLine::Highlighted(precolored)
+         } else if monospace {
+            PreparedCodeLine::MonoPlain(line.to_owned())
+         } else {
+            PreparedCodeLine::Plain(line.to_owned())
+         }
+      })
+      .collect()
+}
+
+fn prepare_page(spec: PageModalSpec) -> Arc<PreparedPageModal> {
+   let sections = spec
+      .sections
+      .into_iter()
+      .enumerate()
+      .map(|(sec_idx, section)| match section {
+         ModalSection::Buttons { title, buttons } => PreparedSection::Buttons {
+            title,
+            buttons: buttons
+               .into_iter()
+               .enumerate()
+               .map(|(btn_idx, btn)| PreparedButton {
+                  id: intern_str(&format!("sunbird-modal-btn-{sec_idx}-{btn_idx}")),
+                  label: btn.label,
+                  danger: btn.danger,
+                  on_press: btn.on_press,
+               })
+               .collect(),
+         },
+         ModalSection::Text { title, text } => PreparedSection::Text {
+            title,
+            lines: text.lines().map(str::to_owned).collect(),
+         },
+         ModalSection::Code {
+            title,
+            text,
+            monospace,
+            highlight,
+         } => PreparedSection::Code {
+            box_id: intern_str(&format!("sunbird-code-{sec_idx}")),
+            title,
+            monospace,
+            lines: prepare_code_lines(&text, monospace, highlight),
+         },
+      })
+      .collect();
+   Arc::new(PreparedPageModal {
+      title: spec.title,
+      sections,
+   })
+}
+
 /// Opens a native GPUI modal for `phoenix.ui.openPage` and triggers a GPUI
 /// redraw immediately.
 pub fn open_page(spec: PageModalSpec) -> u64 {
-   resolve_pending_choice();
    let id = NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed);
-   set_active(Some(ActiveModal::Page { id, spec }));
+   let prepared = prepare_page(spec);
+   set_active(Some(ActiveModal::Page { id, spec: prepared }));
    id
 }
 
-/// Replaces the active modal. `MODAL_OPEN` changes under the same lock, so a
-/// close racing an open cannot leave a held modal undrawn.
 fn set_active(modal: Option<ActiveModal>) {
-   let mut guard = ACTIVE_MODAL.lock().unwrap_or_else(PoisonError::into_inner);
-   MODAL_OPEN.store(modal.is_some(), Ordering::Release);
-   *guard = modal;
-   drop(guard);
+   let replaced = {
+      let mut guard = active_modal();
+      std::mem::replace(&mut *guard, modal)
+   };
+   if let Some(ActiveModal::Choice { choice, .. }) = replaced {
+      choice.pick(-1);
+   }
    force_redraw();
 }
 
@@ -713,7 +917,6 @@ pub fn open_choice(
       choice.pick(-1);
       return choice;
    }
-   resolve_pending_choice();
 
    let mut sections = Vec::with_capacity(2);
    if let Some(body) = body {
@@ -740,7 +943,7 @@ pub fn open_choice(
       });
    }
    set_active(Some(ActiveModal::Choice {
-      spec: PageModalSpec { title, sections },
+      spec: prepare_page(PageModalSpec { title, sections }),
       choice: Arc::clone(&choice),
    }));
    choice
@@ -769,33 +972,25 @@ pub fn dismiss_choice(choice: &Arc<Choice>) {
 /// Answers `choice` with `index` and closes its dialog, leaving any dialog
 /// that already replaced it open.
 fn finish_choice(choice: &Arc<Choice>, index: i32) {
-   let mut guard = ACTIVE_MODAL.lock().unwrap_or_else(PoisonError::into_inner);
-   let current = matches!(guard.as_ref(), Some(ActiveModal::Choice { choice: active, .. }) if Arc::ptr_eq(active, choice));
+   let current = {
+      let mut guard = active_modal();
+      let current = matches!(guard.as_ref(), Some(ActiveModal::Choice { choice: active, .. }) if Arc::ptr_eq(active, choice));
+      if current {
+         *guard = None;
+      }
+      current
+   };
    choice.pick(index);
-   if current {
-      *guard = None;
-      MODAL_OPEN.store(false, Ordering::Release);
-   }
-   drop(guard);
    if current {
       force_redraw();
    }
 }
 
-/// Answers any open choose dialog with -1 before it is replaced.
-fn resolve_pending_choice() {
-   let guard = ACTIVE_MODAL.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some(ActiveModal::Choice { choice, .. }) = guard.as_ref() {
-      choice.pick(-1);
-   }
-}
-
 /// Closes an open page modal if its id still matches `id`.
 pub fn close_page(id: u64) {
-   let mut guard = ACTIVE_MODAL.lock().unwrap_or_else(PoisonError::into_inner);
+   let mut guard = active_modal();
    if matches!(&*guard, Some(ActiveModal::Page { id: cur, .. }) if *cur == id) {
       *guard = None;
-      MODAL_OPEN.store(false, Ordering::Release);
       drop(guard);
       force_redraw();
    }
@@ -803,41 +998,45 @@ pub fn close_page(id: u64) {
 
 /// Opens a native GPUI multiline code editor modal for `plugin`.
 pub fn open_code_editor(plugin: String, initial_source: String) {
-   resolve_pending_choice();
+   let id = NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed);
    set_active(Some(ActiveModal::CodeEditor(CodeEditorModal {
+      id,
       plugin,
       pending_init: Some(initial_source),
-      status: None,
+      status: FieldStatus::Idle,
    })));
 }
 
 /// Opens a native GPUI single-line URL installer modal.
 pub fn open_install_url() {
-   resolve_pending_choice();
+   let id = NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed);
    set_active(Some(ActiveModal::InstallUrl(InstallUrlModal {
+      id,
       setting: None,
       pending_init: Some(String::new()),
-      status: None,
-      busy: false,
+      status: FieldStatus::Idle,
    })));
 }
 
 /// Opens the one-line field on a plugin's text, number or secret setting.
 pub fn open_setting_editor(field: SettingField) {
-   resolve_pending_choice();
+   let id = NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed);
    set_active(Some(ActiveModal::InstallUrl(InstallUrlModal {
+      id,
       pending_init: Some(field.initial.clone()),
       setting: Some(field),
-      status: None,
-      busy: false,
+      status: FieldStatus::Idle,
    })));
 }
 
 /// Stores the field's text as `field`'s value and closes the modal, or says
 /// why it can't.
-fn save_setting(app: *mut c_void, field: &SettingField) {
+fn save_setting(app: *mut c_void, modal_id: u64, field: &SettingField) {
    let Some(raw) = read_url_field(app) else {
-      set_install_status("Could not read the text field", true, false);
+      set_install_status(
+         modal_id,
+         FieldStatus::Failed("Could not read the text field".to_owned()),
+      );
       return;
    };
    let text = raw.trim();
@@ -845,7 +1044,7 @@ fn save_setting(app: *mut c_void, field: &SettingField) {
       match text.parse::<f64>() {
          Ok(number) if number.is_finite() => phoenix_runtime::Chosen::Number(number),
          _ => {
-            set_install_status("Enter a number", true, false);
+            set_install_status(modal_id, FieldStatus::Failed("Enter a number".to_owned()));
             return;
          },
       }
@@ -853,31 +1052,76 @@ fn save_setting(app: *mut c_void, field: &SettingField) {
       phoenix_runtime::Chosen::Text(text.to_owned())
    };
    phoenix_runtime::set_setting(&field.plugin, &field.key, value);
-   close_active();
+   gpui::invalidate_plugins_cache();
+   close_install_modal(modal_id);
 }
 
 fn close_active() {
-   resolve_pending_choice();
    set_active(None);
 }
 
-fn set_editor_status(msg: &str, is_error: bool) {
-   let mut guard = ACTIVE_MODAL.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some(ActiveModal::CodeEditor(ed)) = guard.as_mut() {
-      ed.status = Some((msg.to_owned(), is_error));
+fn close_install_modal(modal_id: u64) {
+   let mut guard = active_modal();
+   if matches!(guard.as_ref(), Some(ActiveModal::InstallUrl(inst)) if inst.id == modal_id) {
+      *guard = None;
+      drop(guard);
+      force_redraw();
    }
-   drop(guard);
-   force_redraw();
 }
 
-fn set_install_status(msg: &str, is_error: bool, busy: bool) {
-   let mut guard = ACTIVE_MODAL.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some(ActiveModal::InstallUrl(inst)) = guard.as_mut() {
-      inst.status = Some((msg.to_owned(), is_error));
-      inst.busy = busy;
+fn close_install_url(modal_id: u64) {
+   let mut guard = active_modal();
+   if matches!(
+      guard.as_ref(),
+      Some(ActiveModal::InstallUrl(inst)) if inst.id == modal_id && inst.setting.is_none()
+   ) {
+      *guard = None;
+      drop(guard);
+      force_redraw();
    }
-   drop(guard);
-   force_redraw();
+}
+
+fn close_code_editor(modal_id: u64) {
+   let mut guard = active_modal();
+   if matches!(guard.as_ref(), Some(ActiveModal::CodeEditor(ed)) if ed.id == modal_id) {
+      *guard = None;
+      drop(guard);
+      force_redraw();
+   }
+}
+
+fn set_editor_status(modal_id: u64, status: FieldStatus) {
+   let mut guard = active_modal();
+   if let Some(ActiveModal::CodeEditor(ed)) = guard.as_mut()
+      && ed.id == modal_id
+   {
+      ed.status = status;
+      drop(guard);
+      force_redraw();
+   }
+}
+
+fn set_install_status(modal_id: u64, status: FieldStatus) {
+   let mut guard = active_modal();
+   if let Some(ActiveModal::InstallUrl(inst)) = guard.as_mut()
+      && inst.id == modal_id
+   {
+      inst.status = status;
+      drop(guard);
+      force_redraw();
+   }
+}
+
+fn set_install_url_status(modal_id: u64, status: FieldStatus) {
+   let mut guard = active_modal();
+   if let Some(ActiveModal::InstallUrl(inst)) = guard.as_mut()
+      && inst.id == modal_id
+      && inst.setting.is_none()
+   {
+      inst.status = status;
+      drop(guard);
+      force_redraw();
+   }
 }
 
 /// Forces every visible GPUI window in this process to re-render, from any
@@ -887,7 +1131,7 @@ pub fn force_redraw() {
 }
 
 // ---------------------------------------------------------------------------
-// Installation (`DllMain` / `crate::prepare`)
+// Installation (`crate::prepare`)
 // ---------------------------------------------------------------------------
 
 /// Locates Discord's native `Modal`, `Div::id`, `TextInput`/`TextArea`, and
@@ -1238,12 +1482,17 @@ unsafe extern "C" fn overlay_render_detour(
    // still gets one frame with the modal built in both places.
    let at = SETTINGS_AT.load(Ordering::Acquire);
    if at != 0 && epoch_ms().saturating_sub(at) < SETTINGS_RECENT_MS {
-      if !RECHECK.swap(true, Ordering::AcqRel) {
-         std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(SETTINGS_RECENT_MS + 100));
-            RECHECK.store(false, Ordering::Release);
-            force_redraw();
-         });
+      if !RECHECK.swap(true, Ordering::AcqRel)
+         && std::thread::Builder::new()
+            .name("nyaacord-modal-recheck".to_owned())
+            .spawn(|| {
+               std::thread::sleep(std::time::Duration::from_millis(SETTINGS_RECENT_MS + 100));
+               RECHECK.store(false, Ordering::Release);
+               force_redraw();
+            })
+            .is_err()
+      {
+         RECHECK.store(false, Ordering::Release);
       }
       return out;
    }
@@ -1334,23 +1583,29 @@ fn set_mono_font(s: &Style, font_px: f32, line_px: f32) {
    s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
 }
 
-fn div_with_id(msym: &ModalSymbols, mut div: RawDiv, id: &str) -> RawDiv {
-   let id_s = intern_str(id);
-   let mut out = RawDiv::zeroed();
+fn div_with_static_id(msym: &ModalSymbols, mut div: RawDiv, id_s: &'static str) -> RawDiv {
+   let mut out = RawDiv::uninit();
    // SAFETY: `Div::id` moves `div` into `out` and enables native mouse-wheel
    // scrolling via `Interactivity.element_id`.
    unsafe { (msym.div_id)(&raw mut out, &raw mut div, id_s.as_ptr(), id_s.len()) };
    out
 }
 
+fn push_action(actions: &mut Vec<ModalAction>, action: ModalAction) -> u64 {
+   let id = actions.len() as u64;
+   actions.push(action);
+   id
+}
+
 fn make_modal_button(
+   actions: &mut Vec<ModalAction>,
    id: &str,
    label: &str,
    variant: BtnVariant,
    size: BtnSize,
    action: ModalAction,
 ) -> Option<RawButton> {
-   let action_id = register_modal_action(action);
+   let action_id = push_action(actions, action);
    gpui::build_raw_button(
       id,
       label,
@@ -1362,6 +1617,7 @@ fn make_modal_button(
 }
 
 fn push_modal_button(
+   actions: &mut Vec<ModalAction>,
    parent: RawDiv,
    id: &str,
    label: &str,
@@ -1369,15 +1625,14 @@ fn push_modal_button(
    size: BtnSize,
    action: ModalAction,
 ) -> RawDiv {
-   let Some(btn) = make_modal_button(id, label, variant, size, action) else {
+   let Some(btn) = make_modal_button(actions, id, label, variant, size, action) else {
       return parent;
    };
    gpui::push_raw_button(parent, btn)
 }
 
-fn mono_span(text: &str, argb: u32) -> Option<RawDiv> {
+fn mono_span_hsla(text: &str, hsla: [f32; 4]) -> Option<RawDiv> {
    let mut d = gpui::raw_div()?;
-   let hsla = argb_to_hsla(argb);
    gpui::style_div(&mut d, |s| {
       set_mono_font(s, 12.5, 18.0);
       s.hsla(s.at.text_color, hsla);
@@ -1391,9 +1646,8 @@ fn mono_span(text: &str, argb: u32) -> Option<RawDiv> {
    Some(d)
 }
 
-fn plain_text_div(text: &str, argb: u32, font_px: f32) -> Option<RawDiv> {
+fn plain_text_div_hsla(text: &str, hsla: [f32; 4], font_px: f32) -> Option<RawDiv> {
    let mut d = gpui::raw_div()?;
-   let hsla = argb_to_hsla(argb);
    gpui::style_div(&mut d, |s| {
       s.length(s.at.font_size, gpui_px(font_px));
       s.length(s.at.line_height, gpui_px(font_px + 5.0));
@@ -1404,6 +1658,10 @@ fn plain_text_div(text: &str, argb: u32, font_px: f32) -> Option<RawDiv> {
       return None;
    }
    Some(d)
+}
+
+fn plain_text_div(text: &str, argb: u32, font_px: f32) -> Option<RawDiv> {
+   plain_text_div_hsla(text, argb_to_hsla(argb), font_px)
 }
 
 /// Joins same-colored neighbors and folds whitespace into a neighbor. Every
@@ -1428,13 +1686,13 @@ fn coalesce<'a>(tokens: impl Iterator<Item = (u32, &'a str)>) -> Vec<(u32, Strin
 
 fn build_code_box(
    msym: &ModalSymbols,
-   box_id: &str,
-   text: &str,
+   box_id: &'static str,
    monospace: bool,
-   do_highlight: bool,
+   lines: &[PreparedCodeLine],
 ) -> Option<RawDiv> {
+   let plain_hsla = argb_to_hsla(COL_PLAIN);
    let mut box_div = gpui::v_stack(1.0)?;
-   box_div = div_with_id(msym, box_div, box_id);
+   box_div = div_with_static_id(msym, box_div, box_id);
    gpui::style_div(&mut box_div, |s| {
       // Dark Discord code-block background + border + horizontal scroll.
       s.solid_background([0.62, 0.10, 0.08, 1.0]);
@@ -1449,84 +1707,69 @@ fn build_code_box(
       }
    });
 
-   let is_json = do_highlight && highlight::looks_like_json(text);
-   for (idx, line) in text.split('\n').enumerate() {
-      let line = line.strip_suffix('\r').unwrap_or(line);
-      if line.is_empty() {
-         if let Some(sp) = mono_span(" ", COL_PLAIN) {
-            box_div = gpui::push_div(box_div, sp);
-         }
-         continue;
-      }
-      if do_highlight && idx < MAX_HIGHLIGHT_LINES {
-         let Some(mut row) = gpui::h_row(0.0, false) else {
-            continue;
-         };
-         gpui::style_div(&mut row, |s| {
-            s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
-            s.set(s.at.flex_wrap, FLEX_NOWRAP);
-         });
-         let spans = if is_json {
-            coalesce(highlight::json(line).into_iter().map(|(kind, tok)| {
-               let color = match kind {
-                  JsonKind::Key => COL_KEY,
-                  JsonKind::String => COL_STRING,
-                  JsonKind::Number => COL_NUMBER,
-                  JsonKind::Bool => COL_BOOL,
-                  JsonKind::Null => COL_NULL,
-                  JsonKind::Punctuation => COL_PUNCT,
-                  JsonKind::Plain => COL_PLAIN,
-               };
-               (color, tok)
-            }))
-         } else {
-            coalesce(highlight::js(line).into_iter().map(|(kind, tok)| {
-               let color = match kind {
-                  Kind::Keyword => COL_KEYWORD,
-                  Kind::String => COL_STRING,
-                  Kind::Number => COL_NUMBER,
-                  Kind::Comment => COL_COMMENT,
-                  Kind::Plain => COL_PLAIN,
-               };
-               (color, tok)
-            }))
-         };
-         for (color, text) in &spans {
-            if let Some(span) = mono_span(text, *color) {
-               row = gpui::push_div(row, span);
+   for line in lines {
+      match line {
+         PreparedCodeLine::Empty => {
+            if let Some(sp) = mono_span_hsla(" ", plain_hsla) {
+               box_div = gpui::push_div(box_div, sp);
             }
-         }
-         box_div = gpui::push_div(box_div, row);
-      } else if monospace {
-         if let Some(span) = mono_span(line, COL_PLAIN) {
-            box_div = gpui::push_div(box_div, span);
-         }
-      } else if let Some(div) = plain_text_div(line, COL_PLAIN, 13.0) {
-         box_div = gpui::push_div(box_div, div);
+         },
+         PreparedCodeLine::Highlighted(spans) => {
+            let Some(mut row) = gpui::h_row(0.0, false) else {
+               continue;
+            };
+            gpui::style_div(&mut row, |s| {
+               s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
+               s.set(s.at.flex_wrap, FLEX_NOWRAP);
+            });
+            for (hsla, text) in spans {
+               if let Some(span) = mono_span_hsla(text, *hsla) {
+                  row = gpui::push_div(row, span);
+               }
+            }
+            box_div = gpui::push_div(box_div, row);
+         },
+         PreparedCodeLine::MonoPlain(text) => {
+            if let Some(span) = mono_span_hsla(text, plain_hsla) {
+               box_div = gpui::push_div(box_div, span);
+            }
+         },
+         PreparedCodeLine::Plain(text) => {
+            if let Some(div) = plain_text_div_hsla(text, plain_hsla, 13.0) {
+               box_div = gpui::push_div(box_div, div);
+            }
+         },
       }
    }
    Some(box_div)
 }
 
-fn build_page_body(msym: &ModalSymbols, spec: &PageModalSpec) -> Option<RawDiv> {
+fn build_page_body(
+   msym: &ModalSymbols,
+   actions: &mut Vec<ModalAction>,
+   spec: &PreparedPageModal,
+) -> Option<RawDiv> {
+   let plain_hsla = argb_to_hsla(COL_PLAIN);
+   let muted_hsla = argb_to_hsla(COL_MUTED);
    let mut body = gpui::v_stack(14.0)?;
    gpui::style_div(&mut body, |s| s.length(s.at.size[0], W_FULL));
-   for (sec_idx, section) in spec.sections.iter().enumerate() {
+   for section in &spec.sections {
       match section {
-         ModalSection::Buttons { title, buttons } => {
+         PreparedSection::Buttons { title, buttons } => {
             let mut block = gpui::v_stack(8.0)?;
             if let Some(t) = title
                && !t.is_empty()
-               && let Some(hdr) = plain_text_div(t, COL_MUTED, 12.0)
+               && let Some(hdr) = plain_text_div_hsla(t, muted_hsla, 12.0)
             {
                block = gpui::push_div(block, hdr);
             }
             let mut row = gpui::h_row(8.0, false)?;
             gpui::style_div(&mut row, |s| s.set(s.at.flex_wrap, FLEX_WRAP));
-            for (btn_idx, b) in buttons.iter().enumerate() {
+            for b in buttons {
                row = push_modal_button(
+                  actions,
                   row,
-                  &format!("sunbird-modal-btn-{sec_idx}-{btn_idx}"),
+                  b.id,
                   &b.label,
                   if b.danger {
                      BtnVariant::Critical
@@ -1540,41 +1783,35 @@ fn build_page_body(msym: &ModalSymbols, spec: &PageModalSpec) -> Option<RawDiv> 
             block = gpui::push_div(block, row);
             body = gpui::push_div(body, block);
          },
-         ModalSection::Text { title, text } => {
+         PreparedSection::Text { title, lines } => {
             let mut block = gpui::v_stack(6.0)?;
             if let Some(t) = title
                && !t.is_empty()
-               && let Some(hdr) = plain_text_div(t, COL_MUTED, 12.0)
+               && let Some(hdr) = plain_text_div_hsla(t, muted_hsla, 12.0)
             {
                block = gpui::push_div(block, hdr);
             }
-            for line in text.lines() {
-               if let Some(d) = plain_text_div(line, COL_PLAIN, 13.5) {
+            for line in lines {
+               if let Some(d) = plain_text_div_hsla(line, plain_hsla, 13.5) {
                   block = gpui::push_div(block, d);
                }
             }
             body = gpui::push_div(body, block);
          },
-         ModalSection::Code {
+         PreparedSection::Code {
+            box_id,
             title,
-            text,
             monospace,
-            highlight,
+            lines,
          } => {
             let mut block = gpui::v_stack(6.0)?;
             if let Some(t) = title
                && !t.is_empty()
-               && let Some(hdr) = plain_text_div(t, COL_MUTED, 12.0)
+               && let Some(hdr) = plain_text_div_hsla(t, muted_hsla, 12.0)
             {
                block = gpui::push_div(block, hdr);
             }
-            if let Some(code_box) = build_code_box(
-               msym,
-               &format!("sunbird-code-{sec_idx}"),
-               text,
-               *monospace,
-               *highlight,
-            ) {
+            if let Some(code_box) = build_code_box(msym, box_id, *monospace, lines) {
                block = gpui::push_div(block, code_box);
             }
             body = gpui::push_div(body, block);
@@ -1594,35 +1831,30 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    // Snapshot active modal & take any one-shot `pending_init` text to push into
    // the native GPUI `FieldState`.
    let modal_snapshot = {
-      let mut guard = ACTIVE_MODAL.lock().unwrap_or_else(PoisonError::into_inner);
-      let Some(active) = guard.as_mut() else {
-         MODAL_OPEN.store(false, Ordering::Release);
-         return None;
-      };
+      let mut guard = active_modal();
+      let active = guard.as_mut()?;
       let snapshot = match active {
          ActiveModal::Page { spec, .. } | ActiveModal::Choice { spec, .. } => {
-            Snapshot::Page(spec.clone())
+            Snapshot::Page(Arc::clone(spec))
          },
          ActiveModal::CodeEditor(ed) => Snapshot::CodeEditor(CodeEditorModal {
+            id: ed.id,
             plugin: ed.plugin.clone(),
             pending_init: ed.pending_init.take(),
             status: ed.status.clone(),
          }),
          ActiveModal::InstallUrl(inst) => Snapshot::InstallUrl(InstallUrlModal {
+            id: inst.id,
             setting: inst.setting.clone(),
             pending_init: inst.pending_init.take(),
             status: inst.status.clone(),
-            busy: inst.busy,
          }),
       };
       drop(guard);
       snapshot
    };
 
-   MODAL_ACTIONS
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clear();
+   let mut actions = Vec::with_capacity(8);
 
    let (title, subtitle, size_code, body_opt, footer_buttons): (
       String,
@@ -1632,9 +1864,10 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       Vec<RawButton>,
    ) = match modal_snapshot {
       Snapshot::Page(spec) => {
-         let body = build_page_body(msym, &spec);
+         let body = build_page_body(msym, &mut actions, &spec);
          let mut footer = Vec::new();
          if let Some(close_btn) = make_modal_button(
+            &mut actions,
             "sunbird-modal-close",
             "Close",
             BtnVariant::Secondary,
@@ -1643,14 +1876,14 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          ) {
             footer.push(close_btn);
          }
-         (spec.title, None, 3, body, footer)
+         (spec.title.clone(), None, 3, body, footer)
       },
       Snapshot::CodeEditor(ed) => {
          let mut body = gpui::v_stack(10.0);
          if let Some(ref mut b) = body {
             gpui::style_div(b, |s| s.length(s.at.size[0], W_FULL));
-            if let Some((msg, is_err)) = &ed.status
-               && let Some(st) = plain_text_div(msg, if *is_err { COL_ERROR } else { COL_OK }, 13.0)
+            if let Some((msg, color)) = ed.status.line()
+               && let Some(st) = plain_text_div(msg, color, 13.0)
             {
                *b = gpui::push_div(std::mem::replace(b, RawDiv::zeroed()), st);
             }
@@ -1696,6 +1929,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          }
          let mut footer = Vec::new();
          if let Some(btn) = make_modal_button(
+            &mut actions,
             "sunbird-edit-cancel",
             "Cancel",
             BtnVariant::Secondary,
@@ -1705,6 +1939,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             footer.push(btn);
          }
          if let Some(btn) = make_modal_button(
+            &mut actions,
             "sunbird-edit-copy",
             "Copy Source",
             BtnVariant::Secondary,
@@ -1714,11 +1949,15 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             footer.push(btn);
          }
          if let Some(btn) = make_modal_button(
+            &mut actions,
             "sunbird-edit-save",
             "Save & Reload",
             BtnVariant::Primary,
             BtnSize::Medium,
-            ModalAction::SaveCode(ed.plugin.clone()),
+            ModalAction::SaveCode {
+               modal_id: ed.id,
+               plugin: ed.plugin.clone(),
+            },
          ) {
             footer.push(btn);
          }
@@ -1773,14 +2012,15 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             ) {
                *b = gpui::push_div(std::mem::replace(b, RawDiv::zeroed()), msg);
             }
-            if let Some((msg, is_err)) = &inst.status
-               && let Some(st) = plain_text_div(msg, if *is_err { COL_ERROR } else { COL_OK }, 13.0)
+            if let Some((msg, color)) = inst.status.line()
+               && let Some(st) = plain_text_div(msg, color, 13.0)
             {
                *b = gpui::push_div(std::mem::replace(b, RawDiv::zeroed()), st);
             }
          }
          let mut footer = Vec::new();
          if let Some(btn) = make_modal_button(
+            &mut actions,
             "sunbird-url-cancel",
             "Cancel",
             BtnVariant::Secondary,
@@ -1789,8 +2029,9 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          ) {
             footer.push(btn);
          }
-         if !inst.busy
+         if !matches!(inst.status, FieldStatus::Working(_))
             && let Some(btn) = make_modal_button(
+               &mut actions,
                "sunbird-url-install",
                if inst.setting.is_some() {
                   "Save"
@@ -1874,6 +2115,12 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    on_mouse_down(&mut scrim, &SCRIM_PRESS_VTBL);
    on_mouse_down(&mut card, &CARD_PRESS_VTBL);
 
+   let old_actions = {
+      let mut list = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+      std::mem::replace(&mut *list, actions)
+   };
+   drop(old_actions);
+
    Some(gpui::push_div(scrim, card))
 }
 
@@ -1899,5 +2146,185 @@ mod tests {
             (3, ",".to_owned()),
          ]
       );
+   }
+
+   static MODAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+   #[test]
+   fn replacing_choice_resolves_it_and_updates_modal_open() {
+      use std::{
+         sync::{Arc, atomic::Ordering},
+         time::Duration,
+      };
+
+      use super::*;
+
+      let _serial = MODAL_TEST_LOCK
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let choice = Arc::new(Choice::new());
+      set_active(Some(ActiveModal::Choice {
+         spec: prepare_page(PageModalSpec {
+            title: "Pick".to_owned(),
+            sections: Vec::new(),
+         }),
+         choice: Arc::clone(&choice),
+      }));
+      assert!(MODAL_OPEN.load(Ordering::Acquire));
+
+      let id = open_page(PageModalSpec {
+         title: "Replacement".to_owned(),
+         sections: Vec::new(),
+      });
+      assert_eq!(choice.wait(Duration::from_millis(50)), Some(-1));
+      assert!(MODAL_OPEN.load(Ordering::Acquire));
+
+      close_page(id);
+      assert!(!MODAL_OPEN.load(Ordering::Acquire));
+   }
+
+   #[test]
+   fn stale_install_url_worker_cannot_clobber_replaced_modal() {
+      use std::sync::atomic::Ordering;
+
+      use super::*;
+
+      let _serial = MODAL_TEST_LOCK
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      open_install_url();
+      let first_id = match active_modal().as_ref() {
+         Some(ActiveModal::InstallUrl(inst)) => inst.id,
+         _ => panic!("expected InstallUrl modal"),
+      };
+      set_install_url_status(first_id, FieldStatus::Working("Installing A".to_owned()));
+
+      // Replacing with a setting editor ignores stale status/close calls from A.
+      open_setting_editor(SettingField {
+         plugin: "demo".to_owned(),
+         key: "mode".to_owned(),
+         title: "Mode".to_owned(),
+         initial: "a".to_owned(),
+         kind: FieldKind::Text,
+      });
+      set_install_url_status(first_id, FieldStatus::Failed("stale error".to_owned()));
+      close_install_url(first_id);
+      assert!(MODAL_OPEN.load(Ordering::Acquire));
+      assert!(matches!(
+         active_modal().as_ref(),
+         Some(ActiveModal::InstallUrl(inst))
+            if inst.setting.is_some() && matches!(inst.status, FieldStatus::Idle)
+      ));
+
+      // Replacing with a newer InstallUrl modal also ignores A's stale updates.
+      open_install_url();
+      let second_id = match active_modal().as_ref() {
+         Some(ActiveModal::InstallUrl(inst)) => inst.id,
+         _ => panic!("expected second InstallUrl modal"),
+      };
+      assert_ne!(first_id, second_id);
+      set_install_url_status(second_id, FieldStatus::Working("Installing B".to_owned()));
+      set_install_url_status(first_id, FieldStatus::Failed("stale error".to_owned()));
+      close_install_url(first_id);
+      assert!(matches!(
+         active_modal().as_ref(),
+         Some(ActiveModal::InstallUrl(inst))
+            if inst.id == second_id && matches!(inst.status, FieldStatus::Working(ref s) if s == "Installing B")
+      ));
+
+      close_install_url(second_id);
+      assert!(!MODAL_OPEN.load(Ordering::Acquire));
+
+      // Closing a setting editor by id leaves a replacement page open.
+      open_setting_editor(SettingField {
+         plugin: "demo".to_owned(),
+         key: "mode".to_owned(),
+         title: "Mode".to_owned(),
+         initial: "a".to_owned(),
+         kind: FieldKind::Text,
+      });
+      let setting_id = match active_modal().as_ref() {
+         Some(ActiveModal::InstallUrl(inst)) => inst.id,
+         _ => panic!("expected setting modal"),
+      };
+      let page_id = open_page(PageModalSpec {
+         title: "Opened from onChange".to_owned(),
+         sections: Vec::new(),
+      });
+      close_install_modal(setting_id);
+      assert!(MODAL_OPEN.load(Ordering::Acquire));
+      close_page(page_id);
+      assert!(!MODAL_OPEN.load(Ordering::Acquire));
+   }
+
+   #[test]
+   fn open_page_prehighlights_json_and_shares_arc_spec_with_modal_id() {
+      use std::{
+         fmt::Write as _,
+         sync::{Arc, atomic::Ordering},
+      };
+
+      use super::*;
+
+      let _serial = MODAL_TEST_LOCK
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut long_json = String::from("{\n");
+      for idx in 0..(MAX_HIGHLIGHT_LINES + 5) {
+         let comma = if idx + 1 < MAX_HIGHLIGHT_LINES + 5 {
+            ","
+         } else {
+            ""
+         };
+         let _ = writeln!(long_json, "  \"k{idx}\": {idx}{comma}");
+      }
+      long_json.push('}');
+
+      let page_id = open_page(PageModalSpec {
+         title: "Raw Message".to_owned(),
+         sections: vec![ModalSection::Code {
+            title: Some("Payload".to_owned()),
+            text: long_json,
+            monospace: true,
+            highlight: true,
+         }],
+      });
+      assert!(MODAL_OPEN.load(Ordering::Acquire));
+
+      let spec_first = match active_modal().as_ref() {
+         Some(ActiveModal::Page { id, spec }) => {
+            assert_eq!(*id, page_id);
+            Arc::clone(spec)
+         },
+         _ => panic!("expected prepared page modal"),
+      };
+      let spec_second = match active_modal().as_ref() {
+         Some(ActiveModal::Page { spec, .. }) => Arc::clone(spec),
+         _ => panic!("expected prepared page modal"),
+      };
+      assert!(Arc::ptr_eq(&spec_first, &spec_second));
+      let PreparedSection::Code {
+         box_id,
+         monospace,
+         lines,
+         ..
+      } = &spec_first.sections[0]
+      else {
+         panic!("expected code section");
+      };
+      assert_eq!(*box_id, "sunbird-code-0");
+      assert!(*monospace);
+      assert!(matches!(lines[1], PreparedCodeLine::Highlighted(ref spans) if !spans.is_empty()));
+      // Lines past MAX_HIGHLIGHT_LINES fall back to unhighlighted MonoPlain.
+      assert!(matches!(
+         lines[MAX_HIGHLIGHT_LINES],
+         PreparedCodeLine::MonoPlain(_)
+      ));
+
+      // Closing a mismatched page_id leaves the active page open.
+      close_page(page_id.wrapping_add(1));
+      assert!(MODAL_OPEN.load(Ordering::Acquire));
+      close_page(page_id);
+      assert!(!MODAL_OPEN.load(Ordering::Acquire));
    }
 }

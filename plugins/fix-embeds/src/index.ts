@@ -1,6 +1,28 @@
 // @description Rewrites X/Twitter, Instagram, TikTok, and custom links for working embeds
-// @version 1.3.0
+// @version 1.3.1
 // @author cmdr-chara
+
+const cleanHost = (value: string) =>
+  value
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/.*$/, "");
+
+const parseCustomRules = (value: string): [string, string][] => {
+  const raw = value.trim();
+  if (!raw) return [];
+  const rules: [string, string][] = [];
+  for (const part of raw.split(",")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const from = cleanHost(part.slice(0, eq)).toLowerCase();
+    const to = cleanHost(part.slice(eq + 1));
+    if (from && to) rules.push([from, to]);
+  }
+  return rules;
+};
+
+let customRules: [string, string][] = [];
 
 const settings = phoenix.settings.define({
   twitter: {
@@ -86,8 +108,13 @@ const settings = phoenix.settings.define({
     title: "Custom domain rewrites",
     description: "Comma-separated from=to pairs (e.g. reddit.com=rxddit.com, bsky.app=bskx.app)",
     default: "",
+    onChange(value) {
+      customRules = parseCustomRules(value);
+    },
   },
 });
+
+customRules = parseCustomRules(settings.customRules);
 
 const TWITTER_HOST = /^(www\.|mobile\.)?(twitter\.com|x\.com)$/i;
 const INSTAGRAM_HOST = /^(www\.|m\.)?instagram\.com$/i;
@@ -95,30 +122,10 @@ const TIKTOK_HOST = /^(www\.|m\.|vm\.|vt\.)?tiktok\.com$/i;
 
 const FIX_VG_HOST = /^([a-z0-9-]+\.)*fix\.vg$/i;
 
-const cleanHost = (value: string) =>
-  value
-    .trim()
-    .replace(/^https?:\/\//i, "")
-    .replace(/\/.*$/, "");
-
 const pickDomain = (custom: string, preset: string, fallback: string) => {
   const cleaned = cleanHost(custom);
   if (cleaned) return cleaned;
   return preset === "custom" ? fallback : preset;
-};
-
-const parseCustomRules = (): [string, string][] => {
-  const raw = settings.customRules.trim();
-  if (!raw) return [];
-  const rules: [string, string][] = [];
-  for (const part of raw.split(",")) {
-    const eq = part.indexOf("=");
-    if (eq <= 0) continue;
-    const from = cleanHost(part.slice(0, eq)).toLowerCase();
-    const to = cleanHost(part.slice(eq + 1));
-    if (from && to) rules.push([from, to]);
-  }
-  return rules;
 };
 
 type Rewrite = { kind: "host"; host: string } | { kind: "prefix"; base: string };
@@ -126,7 +133,7 @@ type Rewrite = { kind: "host"; host: string } | { kind: "prefix"; base: string }
 const toRewrite = (target: string, swapped: string): Rewrite =>
   FIX_VG_HOST.test(target) ? { kind: "prefix", base: target.toLowerCase() } : { kind: "host", host: swapped };
 
-const rewriteHost = (host: string, customRules: [string, string][]): Rewrite | null => {
+const rewriteHost = (host: string): Rewrite | null => {
   if (settings.twitter && TWITTER_HOST.test(host)) {
     const target = pickDomain(settings.customTwitterDomain, settings.twitterDomain, "fixupx.com");
     return toRewrite(target, target);
@@ -140,6 +147,7 @@ const rewriteHost = (host: string, customRules: [string, string][]): Rewrite | n
     const sub = /^(vm\.|vt\.)/i.exec(host)?.[1]?.toLowerCase() ?? "";
     return toRewrite(target, `${sub}${target}`);
   }
+  if (!customRules.length) return null;
   const lower = host.toLowerCase();
   const bare = lower.replace(/^(www\.|m\.|mobile\.)/, "");
   for (const [from, to] of customRules) {
@@ -148,17 +156,19 @@ const rewriteHost = (host: string, customRules: [string, string][]): Rewrite | n
   return null;
 };
 
-const fix = (text: string) => {
-  const customRules = parseCustomRules();
-  return text.replace(/https?:\/\/[^\s<>()]+/gi, (url) => {
+const fix = (text: string) =>
+  text.replace(/https?:\/\/[^\s<>()]+/gi, (url) => {
     const match = /^https?:\/\/([^/?#:]+)/i.exec(url);
     if (!match) return url;
-    const next = rewriteHost(match[1], customRules);
+    const next = rewriteHost(match[1]);
     if (!next) return url;
     if (next.kind === "host") return url.replace(match[1], next.host);
     // fix.vg takes the original link after its own host: fix.vg/x.com/user/status/1
     return `https://${next.base}/${url.replace(/^https?:\/\//i, "")}`;
   });
-};
 
-phoenix.messages.onSend((text) => (/http/i.test(text) ? fix(text) : undefined));
+phoenix.messages.onSend((text) => {
+  if (!/http/i.test(text)) return;
+  const fixed = fix(text);
+  return fixed === text ? undefined : fixed;
+});

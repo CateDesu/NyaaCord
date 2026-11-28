@@ -378,19 +378,20 @@ fn region_protection(addr: usize) -> Option<c_int> {
 }
 
 /// Swaps each `(slot, value)` pair with every page in `restore` made writable,
-/// then gives each page its protection back. A page that stays writable after
-/// a failed restore is left that way, since the swap has already landed.
+/// then gives each page its protection back. Returns `(previous, restored_all)`
+/// so callers can invalidate cached page protections if a restore fails. Caller
+/// must hold [`PROTECT`].
 ///
 /// # Safety
 ///
 /// Every slot is a pointer-aligned word on one of the pages in `restore`, and
 /// code that reads it accepts either value.
 #[cfg(unix)]
-unsafe fn swap_protected(
+unsafe fn swap_protected_locked(
    writes: &[(usize, usize)],
    page_size: usize,
    restore: &[(usize, c_int)],
-) -> Result<Vec<usize>, crate::Error> {
+) -> Result<(Vec<usize>, bool), crate::Error> {
    let protect = |page: usize, prot: c_int| {
       // SAFETY: `page` is a mapped page the caller looked up.
       if unsafe { libc::mprotect(page as *mut c_void, page_size, prot) } == 0 {
@@ -403,9 +404,6 @@ unsafe fn swap_protected(
       }
    };
 
-   let _serial = PROTECT
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
    for (done, &(page, prot)) in restore.iter().enumerate() {
       if let Err(err) = protect(page, prot | libc::PROT_WRITE) {
          for &(page, prot) in &restore[..done] {
@@ -421,10 +419,26 @@ unsafe fn swap_protected(
          unsafe { AtomicUsize::from_ptr(slot as *mut usize) }.swap(value, Ordering::AcqRel)
       })
       .collect();
+   let mut restored_all = true;
    for &(page, prot) in restore {
-      let _ = protect(page, prot);
+      if protect(page, prot).is_err() {
+         restored_all = false;
+      }
    }
-   Ok(previous)
+   Ok((previous, restored_all))
+}
+
+#[cfg(target_vendor = "apple")]
+unsafe fn swap_protected(
+   writes: &[(usize, usize)],
+   page_size: usize,
+   restore: &[(usize, c_int)],
+) -> Result<Vec<usize>, crate::Error> {
+   let _serial = PROTECT
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+   // SAFETY: forwarded from caller with PROTECT held.
+   unsafe { swap_protected_locked(writes, page_size, restore) }.map(|(previous, _)| previous)
 }
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -530,6 +544,53 @@ impl Image<'static> {
    }
 }
 
+/// Cached sorted `(start, end, prot)` ranges parsed from `/proc/self/maps`.
+/// Only accessed while holding [`PROTECT`], so temporary `PROT_WRITE` windows
+/// are never snapshotted.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+static MAPS_CACHE: std::sync::Mutex<Option<Vec<(usize, usize, c_int)>>> =
+   std::sync::Mutex::new(None);
+
+/// Number of active [`MapsCacheGuard`] scopes enabling [`MAPS_CACHE`].
+#[cfg(all(unix, not(target_vendor = "apple")))]
+static MAPS_CACHE_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+/// Scopes `/proc/self/maps` caching for a batch of startup writes and drops
+/// the cached snapshot when the last guard ends.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+pub struct MapsCacheGuard;
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+impl Drop for MapsCacheGuard {
+   fn drop(&mut self) {
+      let mut cache = MAPS_CACHE
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      if MAPS_CACHE_DEPTH.fetch_sub(1, Ordering::AcqRel) == 1 {
+         *cache = None;
+      }
+   }
+}
+
+/// Enables `/proc/self/maps` caching until the returned guard drops.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[must_use]
+pub fn cache_maps() -> MapsCacheGuard {
+   let _cache = MAPS_CACHE
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+   MAPS_CACHE_DEPTH.fetch_add(1, Ordering::AcqRel);
+   MapsCacheGuard
+}
+
+/// Clears the cached `/proc/self/maps` ranges.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+pub fn clear_maps_cache() {
+   *MAPS_CACHE
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
 #[cfg(all(unix, not(target_vendor = "apple")))]
 /// Atomically swaps each `(slot, value)` pair in mapped memory and returns the
 /// values the slots held. Read-only pages are made writable for the write and
@@ -549,31 +610,79 @@ pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate:
    pages.sort_unstable();
    pages.dedup();
 
-   let maps = std::fs::read_to_string("/proc/self/maps")
-      .map_err(|source| crate::Error::Protect { addr: 0, source })?;
-   let restore = pages
-      .iter()
-      .map(|&page| Some((page, protection(&maps, page)?)))
-      .collect::<Option<Vec<(usize, c_int)>>>()
-      .ok_or_else(|| {
-         crate::Error::Unmapped {
-            addr: pages.first().copied().unwrap_or(0),
-         }
-      })?;
-   // SAFETY: forwarded from the caller, and `restore` holds each slot's page.
-   unsafe { swap_protected(writes, page_size, &restore) }
+   let _serial = PROTECT
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+   let restore = resolve_pages_protection(&pages)?;
+   // SAFETY: forwarded from the caller, PROTECT is held, and `restore` holds
+   // each slot's page.
+   match unsafe { swap_protected_locked(writes, page_size, &restore) } {
+      Ok((previous, true)) => Ok(previous),
+      Ok((previous, false)) => {
+         *MAPS_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+         Ok(previous)
+      },
+      Err(err) => {
+         *MAPS_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+         Err(err)
+      },
+   }
 }
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
-/// Protection of the mapping holding `addr`, from `/proc/self/maps`.
-fn protection(maps: &str, addr: usize) -> Option<c_int> {
-   maps.lines().find_map(|line| {
-      let mut fields = line.split_ascii_whitespace();
-      let (start, end) = fields.next()?.split_once('-')?;
-      let range = usize::from_str_radix(start, 16).ok()?..usize::from_str_radix(end, 16).ok()?;
-      let perms = fields.next()?.as_bytes();
-      range.contains(&addr).then(|| {
-         [
+fn resolve_pages_protection(pages: &[usize]) -> Result<Vec<(usize, c_int)>, crate::Error> {
+   let cache_enabled = MAPS_CACHE_DEPTH.load(Ordering::Acquire) > 0;
+   if cache_enabled {
+      let cache = MAPS_CACHE
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      if let Some(entries) = cache.as_deref()
+         && let Ok(restore) = lookup_all_protections(entries, pages)
+      {
+         return Ok(restore);
+      }
+   }
+   let maps = std::fs::read_to_string("/proc/self/maps")
+      .map_err(|source| crate::Error::Protect { addr: 0, source })?;
+   let entries = parse_maps(&maps);
+   let restore = lookup_all_protections(&entries, pages);
+   if cache_enabled {
+      let mut cache = MAPS_CACHE
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      if MAPS_CACHE_DEPTH.load(Ordering::Acquire) > 0 {
+         *cache = Some(entries);
+      }
+   }
+   restore.map_err(|addr| crate::Error::Unmapped { addr })
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn lookup_all_protections(
+   entries: &[(usize, usize, c_int)],
+   pages: &[usize],
+) -> Result<Vec<(usize, c_int)>, usize> {
+   pages
+      .iter()
+      .map(|&page| lookup_protection(entries, page).map(|prot| (page, prot)).ok_or(page))
+      .collect()
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn parse_maps(maps: &str) -> Vec<(usize, usize, c_int)> {
+   let mut entries: Vec<(usize, usize, c_int)> = maps
+      .lines()
+      .filter_map(|line| {
+         let mut fields = line.split_ascii_whitespace();
+         let (start, end) = fields.next()?.split_once('-')?;
+         let start = usize::from_str_radix(start, 16).ok()?;
+         let end = usize::from_str_radix(end, 16).ok()?;
+         let perms = fields.next()?.as_bytes();
+         let prot = [
             (b'r', libc::PROT_READ),
             (b'w', libc::PROT_WRITE),
             (b'x', libc::PROT_EXEC),
@@ -581,9 +690,19 @@ fn protection(maps: &str, addr: usize) -> Option<c_int> {
          .iter()
          .zip(perms)
          .filter(|((flag, _), perm)| flag == *perm)
-         .fold(libc::PROT_NONE, |prot, ((_, bit), _)| prot | bit)
+         .fold(libc::PROT_NONE, |prot, ((_, bit), _)| prot | bit);
+         Some((start, end, prot))
       })
-   })
+      .collect();
+   entries.sort_unstable_by_key(|&(start, _, _)| start);
+   entries
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn lookup_protection(entries: &[(usize, usize, c_int)], addr: usize) -> Option<c_int> {
+   let idx = entries.partition_point(|&(start, _, _)| start <= addr);
+   let &(start, end, prot) = entries.get(idx.checked_sub(1)?)?;
+   (start <= addr && addr < end).then_some(prot)
 }
 
 #[cfg(windows)]
@@ -716,20 +835,45 @@ impl Image<'static> {
       // SAFETY: optional header and section table follow the COFF header.
       let opt = unsafe { slice::from_raw_parts((base + pe_off + 24) as *const u8, opt_size) };
       let magic = u16::from_le_bytes(opt.get(0..2)?.try_into().ok()?);
-      let (pointer_width, pdata) = match magic {
+      let read_dir = |num_dirs: u32, dirs_off: usize, idx: u32, min_len: usize| {
+         if num_dirs <= idx {
+            return None;
+         }
+         let at = dirs_off + (idx as usize) * 8;
+         let dir = opt.get(at..at + 8)?;
+         let rva = usize::try_from(u32::from_le_bytes(dir[0..4].try_into().ok()?)).ok()?;
+         let len = usize::try_from(u32::from_le_bytes(dir[4..8].try_into().ok()?)).ok()?;
+         (rva != 0 && len >= min_len).then(|| Some((base.checked_add(rva)?, len)))?
+      };
+      let read_u32 = |slice: &[u8], at: usize| {
+         Some(u32::from_le_bytes(slice.get(at..at + 4)?.try_into().ok()?))
+      };
+      let (pointer_width, pdata, debug_dir) = match magic {
          0x020B => {
-            // PE32+: Exception directory is data directory index 3 at optional
-            // header offset 112 + 3*8.
-            let pdata = opt.get(136..144).and_then(|dir| {
-               let rva = usize::try_from(u32::from_le_bytes(dir[0..4].try_into().ok()?)).ok()?;
-               let len = usize::try_from(u32::from_le_bytes(dir[4..8].try_into().ok()?)).ok()?;
-               (rva != 0 && len >= 12).then_some((base, base + rva, len))
-            });
-            (8, pdata)
+            let num_dirs = read_u32(opt, 108).unwrap_or(0);
+            let pdata = read_dir(num_dirs, 112, 3, 12).map(|(addr, len)| (base, addr, len));
+            let debug_dir = read_dir(num_dirs, 112, 6, 28);
+            (8, pdata, debug_dir)
          },
-         0x010B => (4, None),
+         0x010B => {
+            let num_dirs = read_u32(opt, 92).unwrap_or(0);
+            let debug_dir = read_dir(num_dirs, 96, 6, 28);
+            (4, None, debug_dir)
+         },
          _ => return None,
       };
+      // Fallback identity from COFF TimeDateStamp + PE SizeOfImage + CheckSum.
+      let header_fallback = opt
+         .get(56..60)
+         .zip(opt.get(64..68))
+         .and_then(|(size_bytes, csum_bytes)| {
+            let mut raw = [0u8; 16];
+            raw[0..4].copy_from_slice(b"PE\0\0");
+            raw[4..8].copy_from_slice(&nt[8..12]);
+            raw[8..12].copy_from_slice(size_bytes);
+            raw[12..16].copy_from_slice(csum_bytes);
+            BuildId::from_bytes(&raw)
+         });
 
       let sec_table = base + pe_off + 24 + opt_size;
       // SAFETY: `nsec` 40-byte section headers follow the optional header.
@@ -753,7 +897,7 @@ impl Image<'static> {
          });
       }
 
-      Some(Self {
+      let mut image = Self {
          path,
          build_id: None,
          segments,
@@ -761,7 +905,11 @@ impl Image<'static> {
          arm_exidx: None,
          pdata,
          pointer_width,
-      })
+      };
+      image.build_id = debug_dir
+         .and_then(|(dir_addr, dir_len)| pe_codeview_build_id(&image, base, dir_addr, dir_len))
+         .or(header_fallback);
+      Some(image)
    }
 
    /// Writes each `(slot, value)` pair into this module's mapped memory and
@@ -864,7 +1012,13 @@ impl Image<'static> {
    /// more than one atomic write when they cross a word boundary.
    pub unsafe fn write_code(&self, addr: usize, bytes: &[u8]) -> Result<(), crate::Error> {
       const WORD: usize = size_of::<usize>();
-      let span = addr..addr + bytes.len();
+      if bytes.is_empty() {
+         return Ok(());
+      }
+      let end = addr
+         .checked_add(bytes.len())
+         .ok_or(crate::Error::Unmapped { addr })?;
+      let span = addr..end;
       let mut writes = Vec::new();
       for word in (span.start & !(WORD - 1)..span.end).step_by(WORD) {
          let mut current: [u8; WORD] = self
@@ -915,7 +1069,7 @@ impl Image<'static> {
       let displaced = self
          .read(addr, prologue_len)
          .ok_or(crate::Error::Unmapped { addr })?;
-      if prologue_len < ABSOLUTE_JUMP_LEN || prologue.find_in(displaced).first() != Some(&0) {
+      if prologue_len < ABSOLUTE_JUMP_LEN || !prologue.matches_at(displaced, 0) {
          return Err(refuse("the prologue does not match"));
       }
       if !crate::x86::relocatable(displaced, addr) {
@@ -935,7 +1089,120 @@ impl Image<'static> {
    }
 }
 
+#[cfg(any(windows, test))]
+fn pe_codeview_build_id(
+   image: &Image<'_>,
+   base: usize,
+   dir_addr: usize,
+   dir_len: usize,
+) -> Option<BuildId> {
+   const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2;
+   let entries = image.read(dir_addr, dir_len)?;
+   for entry in entries.as_chunks::<28>().0 {
+      let kind = u32::from_le_bytes(entry[12..16].try_into().ok()?);
+      let size = usize::try_from(u32::from_le_bytes(entry[16..20].try_into().ok()?)).ok()?;
+      let rva = usize::try_from(u32::from_le_bytes(entry[20..24].try_into().ok()?)).ok()?;
+      if kind != IMAGE_DEBUG_TYPE_CODEVIEW || size < 24 || rva == 0 {
+         continue;
+      }
+      let Some(cv) = base.checked_add(rva).and_then(|addr| image.read(addr, 24)) else {
+         continue;
+      };
+      if &cv[0..4] == b"RSDS" {
+         return BuildId::from_bytes(&cv[4..20]);
+      }
+   }
+   None
+}
+
+struct FindBytesIter<'a> {
+   segments:       &'a [Segment<'a>],
+   finder:         memmem::Finder<'a>,
+   /// 0 = read-only non-exec, 1 = writable non-exec, 2 = executable.
+   phase:          u8,
+   found_in_phase: bool,
+   seg_idx:        usize,
+   offset:         usize,
+}
+
+impl<'a> FindBytesIter<'a> {
+   fn new(segments: &'a [Segment<'a>], needle: &'a [u8]) -> Self {
+      Self {
+         segments,
+         finder: memmem::Finder::new(needle),
+         phase: 0,
+         found_in_phase: false,
+         seg_idx: 0,
+         offset: 0,
+      }
+   }
+
+   const fn matches_phase(segment: &Segment<'_>, phase: u8) -> bool {
+      match phase {
+         0 => !segment.executable && !segment.writable,
+         1 => !segment.executable && segment.writable,
+         _ => segment.executable,
+      }
+   }
+}
+
+impl Iterator for FindBytesIter<'_> {
+   type Item = usize;
+
+   fn next(&mut self) -> Option<usize> {
+      let needle_len = self.finder.needle().len();
+      if needle_len == 0 {
+         return None;
+      }
+      while self.phase < 3 {
+         if self.seg_idx >= self.segments.len() {
+            if self.found_in_phase {
+               self.phase = 3;
+               return None;
+            }
+            self.phase += 1;
+            self.seg_idx = 0;
+            self.offset = 0;
+            continue;
+         }
+         let segment = &self.segments[self.seg_idx];
+         if !Self::matches_phase(segment, self.phase) {
+            self.seg_idx += 1;
+            self.offset = 0;
+            continue;
+         }
+         if let Some(tail) = segment.bytes.get(self.offset..)
+            && let Some(rel) = self.finder.find(tail)
+         {
+            let hit = self.offset + rel;
+            self.offset = hit + needle_len;
+            self.found_in_phase = true;
+            return Some(segment.addr + hit);
+         }
+         self.seg_idx += 1;
+         self.offset = 0;
+      }
+      None
+   }
+}
+
 impl Image<'_> {
+   /// Load base address used to convert between live addresses and RVAs.
+   #[must_use]
+   pub fn base(&self) -> usize {
+      self.pdata.map_or_else(
+         || {
+            self
+               .segments
+               .iter()
+               .map(|segment| segment.addr)
+               .min()
+               .unwrap_or(0)
+         },
+         |(base, ..)| base,
+      )
+   }
+
    #[must_use]
    pub fn file_name(&self) -> &str {
       Path::new(&self.path)
@@ -947,17 +1214,13 @@ impl Image<'_> {
    /// Addresses in executable segments where `pattern` matches.
    #[must_use]
    pub fn scan(&self, pattern: Pattern) -> Vec<usize> {
-      self
-         .segments
-         .iter()
-         .filter(|segment| segment.executable)
-         .flat_map(|segment| {
-            pattern
-               .find_in(&segment.bytes)
-               .into_iter()
-               .map(|offset| segment.addr + offset)
-         })
-         .collect()
+      pattern.find_in_segments(
+         self
+            .segments
+            .iter()
+            .filter(|segment| segment.executable)
+            .map(|segment| (segment.addr, segment.bytes.as_ref())),
+      )
    }
 
    /// `(field, target)` for each 32-bit displacement in executable segments
@@ -982,43 +1245,103 @@ impl Image<'_> {
       found
    }
 
-   /// Addresses of `needle` in any segment. Linkers often merge `.rodata` into
-   /// the executable segment, so strings are searched everywhere.
+   /// Addresses of `needle`, searching non-executable read-only segments first
+   /// and falling back to writable then executable segments only when empty.
    #[must_use]
    pub fn find_bytes(&self, needle: &[u8]) -> Vec<usize> {
-      self.find_in(needle, |_| true)
+      self.find_bytes_iter(needle).collect()
    }
 
-   /// [`Image::find_bytes`], lazily in address order, so a caller can stop at
-   /// the first hit it accepts instead of scanning (and faulting in) the rest.
+   /// [`Image::find_bytes`], lazily by segment tier so callers can stop at the
+   /// first hit without scanning or faulting in executable code.
    pub fn find_bytes_iter<'a>(&'a self, needle: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
-      self.segments.iter().flat_map(move |segment| {
-         memmem::find_iter(&segment.bytes, needle).map(move |offset| segment.addr + offset)
-      })
+      FindBytesIter::new(&self.segments, needle)
+   }
+
+   /// Addresses of `needle` in executable segments only.
+   #[must_use]
+   pub fn find_code_bytes(&self, needle: &[u8]) -> Vec<usize> {
+      self.find_in(needle, |segment| segment.executable)
    }
 
    /// Pointer-aligned slots in non-executable segments that hold `target`.
    #[must_use]
    pub fn pointers_to(&self, target: usize) -> Vec<usize> {
       let width = self.pointer_width;
+      if width != 4 && width != 8 {
+         return Vec::new();
+      }
+      let needle = (target as u64).to_le_bytes();
       self
-         .find_in(&target.to_le_bytes()[..width], |segment| {
-            !segment.executable
-         })
+         .find_in(&needle[..width], |segment| !segment.executable)
          .into_iter()
          .filter(|slot| slot % width == 0)
          .collect()
    }
 
+   /// `(slot, target)` for every pointer-aligned slot in non-executable
+   /// segments whose value is in `targets`, scanned in a single pass.
+   #[must_use]
+   pub fn pointers_to_any(
+      &self,
+      targets: &std::collections::HashSet<usize>,
+   ) -> Vec<(usize, usize)> {
+      let width = self.pointer_width;
+      if targets.is_empty() || (width != 4 && width != 8) {
+         return Vec::new();
+      }
+      let (mut min_target, mut max_target) = (usize::MAX, 0usize);
+      for &target in targets {
+         min_target = min_target.min(target);
+         max_target = max_target.max(target);
+      }
+      let mut out = Vec::new();
+      for segment in self.segments.iter().filter(|segment| !segment.executable) {
+         let align = (width - (segment.addr % width)) % width;
+         let Some(bytes) = segment.bytes.get(align..) else {
+            continue;
+         };
+         let base = segment.addr + align;
+         match width {
+            8 => {
+               for (idx, chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
+                  if let Ok(word) = usize::try_from(u64::from_le_bytes(*chunk))
+                     && word >= min_target
+                     && word <= max_target
+                     && targets.contains(&word)
+                  {
+                     out.push((base + idx * 8, word));
+                  }
+               }
+            },
+            4 => {
+               for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                  let word = u32::from_le_bytes(*chunk) as usize;
+                  if word >= min_target && word <= max_target && targets.contains(&word) {
+                     out.push((base + idx * 4, word));
+                  }
+               }
+            },
+            _ => {},
+         }
+      }
+      out
+   }
+
    fn find_in(&self, needle: &[u8], keep: impl Fn(&Segment<'_>) -> bool) -> Vec<usize> {
-      self
-         .segments
-         .iter()
-         .filter(|segment| keep(segment))
-         .flat_map(|segment| {
-            memmem::find_iter(&segment.bytes, needle).map(|offset| segment.addr + offset)
-         })
-         .collect()
+      if needle.is_empty() {
+         return Vec::new();
+      }
+      let finder = memmem::Finder::new(needle);
+      let mut out = Vec::new();
+      for segment in self.segments.iter().filter(|segment| keep(segment)) {
+         out.extend(
+            finder
+               .find_iter(&segment.bytes)
+               .map(|offset| segment.addr + offset),
+         );
+      }
+      out
    }
 
    #[must_use]
@@ -1028,7 +1351,8 @@ impl Image<'_> {
          .iter()
          .find(|segment| segment.contains(addr))?;
       let offset = addr - segment.addr;
-      segment.bytes.get(offset..offset + len)
+      let end = offset.checked_add(len)?;
+      segment.bytes.get(offset..end)
    }
 
    #[must_use]
@@ -1285,5 +1609,195 @@ mod tests {
       assert_eq!(image.function_bounds(0x2010), Some((0x2000, 0x2080)));
       assert_eq!(image.function_bounds(0x2080), None);
       assert_eq!(image.function_containing(0x2080), Some(0x2000));
+   }
+
+   #[test]
+   fn find_bytes_prefers_ro_segments_and_falls_back_to_exec() {
+      let image = Image {
+         path:          String::new(),
+         build_id:      None,
+         segments:      vec![
+            Segment {
+               addr:       0x1000,
+               bytes:      Cow::Borrowed(b"aaaaNEEDLEbbbbCODE_ONLYcccc"),
+               executable: true,
+               writable:   false,
+            },
+            Segment {
+               addr:       0x2000,
+               bytes:      Cow::Borrowed(b"xxNEEDLEyy"),
+               executable: false,
+               writable:   false,
+            },
+         ],
+         eh_frame_hdr:  None,
+         arm_exidx:     None,
+         pdata:         None,
+         pointer_width: 8,
+      };
+      // Present in RO: returns only RO match and never touches executable text.
+      assert_eq!(image.find_bytes(b"NEEDLE"), vec![0x2002]);
+      assert_eq!(
+         image.find_bytes_iter(b"NEEDLE").collect::<Vec<_>>(),
+         vec![0x2002]
+      );
+      // Absent from RO: falls back to executable segment.
+      assert_eq!(image.find_bytes(b"CODE_ONLY"), vec![0x100E]);
+      // Code-only search always searches executable segments.
+      assert_eq!(image.find_code_bytes(b"NEEDLE"), vec![0x1004]);
+   }
+
+   #[cfg(all(unix, not(target_vendor = "apple")))]
+   #[test]
+   fn maps_parser_binary_searches_ranges() {
+      let sample = "\
+00400000-00402000 r--p 00000000 08:01 1 /bin/app\n\
+00402000-0040a000 r-xp 00002000 08:01 1 /bin/app\n\
+0040a000-0040c000 rw-p 0000a000 08:01 1 /bin/app\n";
+      let entries = parse_maps(sample);
+      assert_eq!(lookup_protection(&entries, 0x0040_0000), Some(libc::PROT_READ));
+      assert_eq!(
+         lookup_protection(&entries, 0x0040_3000),
+         Some(libc::PROT_READ | libc::PROT_EXEC)
+      );
+      assert_eq!(
+         lookup_protection(&entries, 0x0040_a000),
+         Some(libc::PROT_READ | libc::PROT_WRITE)
+      );
+      assert_eq!(lookup_protection(&entries, 0x0040_c000), None);
+      assert_eq!(lookup_protection(&entries, 0x003f_f000), None);
+      assert_eq!(
+         lookup_all_protections(&entries, &[0x0040_0000, 0x0040_c000]),
+         Err(0x0040_c000)
+      );
+   }
+
+   #[cfg(all(unix, not(target_vendor = "apple")))]
+   #[test]
+   fn maps_cache_guard_scopes_and_clears_snapshot() {
+      let page = (&raw const MAPS_CACHE as usize) & !4095;
+      clear_maps_cache();
+
+      // Without a guard, lookups do not leave a cached snapshot behind.
+      assert!(resolve_pages_protection(&[page]).is_ok());
+      assert!(
+         MAPS_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+      );
+
+      // Inside a guard, lookups populate the cache and dropping the last guard clears it.
+      {
+         let outer = cache_maps();
+         {
+            let _inner = cache_maps();
+            assert!(resolve_pages_protection(&[page]).is_ok());
+            assert!(
+               MAPS_CACHE
+                  .lock()
+                  .unwrap_or_else(std::sync::PoisonError::into_inner)
+                  .is_some()
+            );
+         }
+         assert!(
+            MAPS_CACHE
+               .lock()
+               .unwrap_or_else(std::sync::PoisonError::into_inner)
+               .is_some()
+         );
+         drop(outer);
+      }
+      assert!(
+         MAPS_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+      );
+   }
+
+   #[test]
+   fn pointers_to_any_respects_alignment_bounds_and_width() {
+      let target_a: usize = 0x1122_3344_5566_7788;
+      let target_b: usize = 0x2233_4455_6677_8899;
+      // Unaligned segment at 0x2003: first 8-byte aligned offset is +5 (0x2008).
+      let mut data = vec![0u8; 32];
+      // Misaligned copy at 0x2003 must be ignored.
+      data[0..8].copy_from_slice(&target_a.to_le_bytes());
+      // Aligned copy at 0x2008 (+5).
+      data[5..13].copy_from_slice(&target_a.to_le_bytes());
+      // Aligned copy at 0x2010 (+13).
+      data[13..21].copy_from_slice(&target_b.to_le_bytes());
+
+      let image = Image {
+         path:          String::new(),
+         build_id:      None,
+         segments:      vec![
+            Segment {
+               addr:       0x1000,
+               bytes:      Cow::Borrowed(&[0u8; 16]),
+               executable: true,
+               writable:   false,
+            },
+            Segment {
+               addr:       0x2003,
+               bytes:      Cow::Owned(data),
+               executable: false,
+               writable:   false,
+            },
+         ],
+         eh_frame_hdr:  None,
+         arm_exidx:     None,
+         pdata:         None,
+         pointer_width: 8,
+      };
+      let targets = std::collections::HashSet::from([target_a, target_b]);
+      assert_eq!(
+         image.pointers_to_any(&targets),
+         vec![(0x2008, target_a), (0x2010, target_b)]
+      );
+      assert_eq!(image.find_bytes(b""), Vec::<usize>::new());
+
+      // Invalid pointer width never panics.
+      let mut bad_width = image;
+      bad_width.pointer_width = 0;
+      assert_eq!(bad_width.pointers_to_any(&targets), Vec::<(usize, usize)>::new());
+      assert_eq!(bad_width.pointers_to(target_a), Vec::<usize>::new());
+   }
+
+   #[test]
+   fn pe_codeview_build_id_skips_invalid_entries_and_reads_rsds_guid() {
+      let base = 0x1000_0000usize;
+      let mut ro = vec![0u8; 0x200];
+      // Entry 0: CodeView pointing to an unmapped RVA (must be skipped).
+      ro[12..16].copy_from_slice(&2u32.to_le_bytes());
+      ro[16..20].copy_from_slice(&24u32.to_le_bytes());
+      ro[20..24].copy_from_slice(&0x9000u32.to_le_bytes());
+      // Entry 1: Valid CodeView pointing to RVA 0x100.
+      ro[28 + 12..28 + 16].copy_from_slice(&2u32.to_le_bytes());
+      ro[28 + 16..28 + 20].copy_from_slice(&24u32.to_le_bytes());
+      ro[28 + 20..28 + 24].copy_from_slice(&0x100u32.to_le_bytes());
+      let guid = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+      ro[0x100..0x104].copy_from_slice(b"RSDS");
+      ro[0x104..0x114].copy_from_slice(&guid);
+
+      let image = Image {
+         path:          String::new(),
+         build_id:      None,
+         segments:      vec![Segment {
+            addr:       base,
+            bytes:      Cow::Owned(ro),
+            executable: false,
+            writable:   false,
+         }],
+         eh_frame_hdr:  None,
+         arm_exidx:     None,
+         pdata:         None,
+         pointer_width: 8,
+      };
+      assert_eq!(
+         pe_codeview_build_id(&image, base, base, 56),
+         BuildId::from_bytes(&guid)
+      );
    }
 }

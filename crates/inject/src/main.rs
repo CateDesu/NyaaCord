@@ -15,6 +15,9 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod shortcuts;
+
 use std::{
    ffi::{OsStr, OsString},
    path::{Path, PathBuf},
@@ -71,6 +74,7 @@ enum Mode {
    Rollback {
       target: Option<PathBuf>,
    },
+   BackgroundUpdate,
    Uninstall,
    Launch {
       explicit_dll: Option<PathBuf>,
@@ -292,6 +296,16 @@ where
          let mode = parse_rollback(&mut args, &mut quiet)?;
          return Ok(CliOptions { mode, quiet });
       }
+      if arg == "--background-update" {
+         quiet = true;
+         let mode = parse_quiet_only(
+            args,
+            "--background-update",
+            Mode::BackgroundUpdate,
+            &mut quiet,
+         )?;
+         return Ok(CliOptions { mode, quiet: true });
+      }
       if arg == "--no-runtime" || arg == "--gate-only" {
          no_runtime = true;
          continue;
@@ -389,6 +403,132 @@ fn build_windows_cmdline(exe: &Path, args: &[OsString]) -> String {
       line.push_str(&quote_windows_arg(arg, false));
    }
    line
+}
+
+/// Builds `SUNBIRD_RESTART_ARGS` for GPUI's Windows restart script, ending with
+/// `--` so Discord's own restart arguments follow verbatim.
+#[cfg_attr(
+   not(any(windows, test)),
+   allow(
+      dead_code,
+      reason = "used by Windows Ctrl+R restart env and cross-platform tests"
+   )
+)]
+fn build_restart_args(
+   quiet: bool,
+   no_runtime: bool,
+   target_exe: Option<&Path>,
+   explicit_dll: Option<&Path>,
+) -> String {
+   let mut parts: Vec<String> = Vec::new();
+   if quiet {
+      parts.push("--quiet".to_owned());
+   }
+   if no_runtime {
+      parts.push("--no-runtime".to_owned());
+   }
+   if let Some(exe) = target_exe {
+      parts.push("--target-exe".to_owned());
+      parts.push(quote_windows_arg(exe.as_os_str(), true));
+   }
+   if let Some(dll) = explicit_dll {
+      parts.push(quote_windows_arg(dll.as_os_str(), true));
+   }
+   parts.push("--".to_owned());
+   parts.join(" ")
+}
+
+/// Reports whether this launcher was re-invoked by GPUI's Windows Ctrl+R restart script.
+#[cfg_attr(
+   not(any(windows, test)),
+   allow(
+      dead_code,
+      reason = "used by Windows Ctrl+R restart detection and cross-platform tests"
+   )
+)]
+fn is_restart_relaunch_for(me: &Path, restart_exe: Option<&OsStr>) -> bool {
+   restart_exe.is_some_and(|val| !val.is_empty() && paths_equal(me, Path::new(val)))
+}
+
+/// Reports whether a normal managed launch should spawn a background auto-update check.
+#[cfg_attr(
+   not(any(windows, test)),
+   allow(
+      dead_code,
+      reason = "used by Windows background auto-update and cross-platform tests"
+   )
+)]
+fn should_spawn_background_update(
+   auto_update_env: Option<&str>,
+   me: &Path,
+   restart_exe: Option<&OsStr>,
+   has_managed_launcher: bool,
+) -> bool {
+   if !has_managed_launcher {
+      return false;
+   }
+   if auto_update_env.is_some_and(|val| val.trim() == "0") {
+      return false;
+   }
+   !is_restart_relaunch_for(me, restart_exe)
+}
+
+#[cfg_attr(
+   not(any(windows, test)),
+   allow(
+      dead_code,
+      reason = "background update lock file name used on Windows and in tests"
+   )
+)]
+const AUTO_UPDATE_LOCK_FILE: &str = ".auto-update.lock";
+
+/// Non-blocking exclusive lock preventing overlapping background auto-update runs.
+#[cfg_attr(
+   not(any(windows, test)),
+   allow(
+      dead_code,
+      reason = "background update lock used on Windows and in tests"
+   )
+)]
+struct AutoUpdateLock {
+   file: std::fs::File,
+}
+
+#[cfg_attr(
+   not(any(windows, test)),
+   allow(
+      dead_code,
+      reason = "background update lock used on Windows and in tests"
+   )
+)]
+impl AutoUpdateLock {
+   fn try_acquire(dir: &Path) -> std::io::Result<Option<Self>> {
+      use std::io::Write as _;
+      std::fs::create_dir_all(dir)?;
+      let path = dir.join(AUTO_UPDATE_LOCK_FILE);
+      let mut file = std::fs::OpenOptions::new()
+         .read(true)
+         .write(true)
+         .create(true)
+         .truncate(false)
+         .open(&path)?;
+      match file.try_lock() {
+         Ok(()) => {
+            let _ = file.set_len(0);
+            let _ = writeln!(file, "{}", std::process::id());
+            let _ = file.flush();
+            Ok(Some(Self { file }))
+         },
+         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+         Err(std::fs::TryLockError::Error(err)) => Err(err),
+      }
+   }
+}
+
+impl Drop for AutoUpdateLock {
+   fn drop(&mut self) {
+      let _ = self.file.unlock();
+   }
 }
 
 #[cfg(windows)]
@@ -1465,8 +1605,255 @@ fn validate_archive_entries<R: std::io::Read + std::io::Seek>(
    Ok(())
 }
 
-/// Validates a PE-overlay client archive without modifying `<home>` or
-/// decompressing the client files.
+#[cfg_attr(
+   not(any(windows, test)),
+   allow(
+      dead_code,
+      reason = "cached asset stamp helpers run on Windows and in tests"
+   )
+)]
+const ASSET_STAMP_FILE: &str = ".assets-stamp.json";
+
+#[cfg_attr(
+   not(any(windows, test)),
+   allow(
+      dead_code,
+      reason = "cached asset metadata runs on Windows and in tests"
+   )
+)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CachedAssetMeta {
+   sha256: String,
+   size: u64,
+   mtime_secs: u64,
+   mtime_nanos: u32,
+}
+
+#[cfg_attr(
+   not(any(windows, test)),
+   allow(
+      dead_code,
+      reason = "cached asset metadata runs on Windows and in tests"
+   )
+)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct AssetStampCache {
+   version: String,
+   dll: Option<CachedAssetMeta>,
+   plugins: Option<CachedAssetMeta>,
+}
+
+#[cfg_attr(
+   not(any(windows, test)),
+   allow(
+      dead_code,
+      reason = "embedded asset descriptor runs on Windows and in tests"
+   )
+)]
+struct EmbeddedAssets<'a> {
+   version: &'a str,
+   dll_bytes: &'a [u8],
+   dll_sha256: &'a str,
+   plugins_bytes: &'a [u8],
+   plugins_sha256: &'a str,
+}
+
+#[cfg_attr(
+   not(any(windows, test)),
+   allow(
+      dead_code,
+      reason = "cached asset metadata runs on Windows and in tests"
+   )
+)]
+fn file_size_and_mtime(path: &Path) -> Option<(u64, u64, u32)> {
+   let meta = std::fs::metadata(path).ok()?;
+   if !meta.is_file() {
+      return None;
+   }
+   let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+   Some((meta.len(), modified.as_secs(), modified.subsec_nanos()))
+}
+
+#[cfg_attr(
+   not(any(windows, test)),
+   allow(
+      dead_code,
+      reason = "cached asset metadata runs on Windows and in tests"
+   )
+)]
+fn read_asset_stamp(dir: &Path) -> Option<AssetStampCache> {
+   let bytes = std::fs::read(dir.join(ASSET_STAMP_FILE)).ok()?;
+   serde_json::from_slice(&bytes).ok()
+}
+
+#[cfg_attr(
+   not(any(windows, test)),
+   allow(
+      dead_code,
+      reason = "cached asset metadata runs on Windows and in tests"
+   )
+)]
+fn asset_fast_path_matches(
+   path: &Path,
+   expected_len: u64,
+   expected_sha: &str,
+   cached: Option<&CachedAssetMeta>,
+) -> Option<CachedAssetMeta> {
+   let meta = cached?;
+   if meta.sha256 != expected_sha || meta.size != expected_len {
+      return None;
+   }
+   let (size, mtime_secs, mtime_nanos) = file_size_and_mtime(path)?;
+   if size == meta.size && mtime_secs == meta.mtime_secs && mtime_nanos == meta.mtime_nanos {
+      Some(meta.clone())
+   } else {
+      None
+   }
+}
+
+#[cfg_attr(
+   not(any(windows, test)),
+   allow(
+      dead_code,
+      reason = "embedded asset sync runs on Windows and in tests"
+   )
+)]
+fn sync_one_asset<FHash>(
+   tx: &mut ClientTransaction,
+   dest: &Path,
+   bytes: &[u8],
+   want_sha: &str,
+   allow_fast_path: bool,
+   cached: Option<&CachedAssetMeta>,
+   hash_file: &FHash,
+) -> misstep::Result<(Option<CachedAssetMeta>, bool)>
+where
+   FHash: Fn(&Path) -> Option<String>,
+{
+   if bytes.is_empty() {
+      return Ok((None, false));
+   }
+   let want_len = bytes.len() as u64;
+   if allow_fast_path
+      && let Some(hit) = asset_fast_path_matches(dest, want_len, want_sha, cached)
+   {
+      return Ok((Some(hit), false));
+   }
+
+   if let Some((size, mtime_secs, mtime_nanos)) = file_size_and_mtime(dest)
+      && size == want_len
+      && hash_file(dest).as_deref() == Some(want_sha)
+   {
+      return Ok((
+         Some(CachedAssetMeta {
+            sha256: want_sha.to_owned(),
+            size,
+            mtime_secs,
+            mtime_nanos,
+         }),
+         false,
+      ));
+   }
+
+   tx.write_file(dest, bytes)?;
+   let meta = file_size_and_mtime(dest).map(|(size, mtime_secs, mtime_nanos)| CachedAssetMeta {
+      sha256: want_sha.to_owned(),
+      size,
+      mtime_secs,
+      mtime_nanos,
+   });
+   Ok((meta, true))
+}
+
+/// Syncs `phoenix.dll`, `libplm.plugins.so`, `version.txt`, and `.assets-stamp.json` inside `dir`,
+/// skipping on-disk SHA-256 hashing when version, file size, mtime, and embedded digest match.
+#[cfg_attr(
+   not(any(windows, test)),
+   allow(
+      dead_code,
+      reason = "embedded asset sync runs on Windows and in tests"
+   )
+)]
+fn sync_embedded_assets_with<FHash>(
+   tx: &mut ClientTransaction,
+   dir: &Path,
+   assets: &EmbeddedAssets<'_>,
+   hash_file: FHash,
+) -> misstep::Result<(PathBuf, bool)>
+where
+   FHash: Fn(&Path) -> Option<String>,
+{
+   std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+   let dll = dir.join("phoenix.dll");
+   let plugins = dir.join("libplm.plugins.so");
+   let version_file = dir.join("version.txt");
+   let version_stale = version_needs_sync(dir, assets.version);
+   let cached = read_asset_stamp(dir).filter(|stamp| stamp.version == assets.version);
+   let allow_fast_path = !version_stale;
+   let mut changed = false;
+
+   let (dll_meta, dll_changed) = sync_one_asset(
+      tx,
+      &dll,
+      assets.dll_bytes,
+      assets.dll_sha256,
+      allow_fast_path,
+      cached.as_ref().and_then(|stamp| stamp.dll.as_ref()),
+      &hash_file,
+   )?;
+   changed |= dll_changed;
+
+   let (plugins_meta, plugins_changed) = sync_one_asset(
+      tx,
+      &plugins,
+      assets.plugins_bytes,
+      assets.plugins_sha256,
+      allow_fast_path,
+      cached.as_ref().and_then(|stamp| stamp.plugins.as_ref()),
+      &hash_file,
+   )?;
+   changed |= plugins_changed;
+
+   if version_stale {
+      let want_version = format!("{}\n", assets.version);
+      tx.write_file(&version_file, want_version.as_bytes())?;
+      changed = true;
+   }
+
+   let new_stamp = AssetStampCache {
+      version: assets.version.to_owned(),
+      dll: dll_meta,
+      plugins: plugins_meta,
+   };
+   if cached.as_ref() != Some(&new_stamp)
+      && let Ok(json) = serde_json::to_vec(&new_stamp)
+   {
+      tx.write_file(&dir.join(ASSET_STAMP_FILE), &json)?;
+   }
+
+   if !dll.is_file() {
+      bail!(
+         "phoenix.dll is missing at {}. Build with scripts/build-windows.sh or pass a DLL path.",
+         dll.display()
+      );
+   }
+   Ok((dll, changed))
+}
+
+#[cfg_attr(
+   not(any(windows, test)),
+   allow(
+      dead_code,
+      reason = "parsed PE overlay runs on Windows and in tests"
+   )
+)]
+struct ValidatedOverlay {
+   archive: zip::ZipArchive<std::io::BufReader<std::fs::File>>,
+   stamp: String,
+}
+
+/// Validates and opens a PE-overlay client archive once so callers can reuse the
+/// parsed `ZipArchive` and stamp without re-reading the executable.
 #[cfg_attr(
    not(any(windows, test)),
    allow(
@@ -1474,10 +1861,10 @@ fn validate_archive_entries<R: std::io::Read + std::io::Seek>(
       reason = "bundled client validator runs on Windows and in tests"
    )
 )]
-fn validate_bundled_client_with(
+fn open_validated_overlay_with(
    exe_path: &Path,
    expect_bundle: bool,
-) -> misstep::Result<Option<String>> {
+) -> misstep::Result<Option<ValidatedOverlay>> {
    let mut file =
       std::fs::File::open(exe_path).with_context(|| format!("opening {}", exe_path.display()))?;
    if !detect_pe_overlay(&mut file)? {
@@ -1494,15 +1881,31 @@ fn validate_bundled_client_with(
       .with_context(|| format!("reading bundled client archive in {}", exe_path.display()))?;
    let stamp = read_archive_stamp(&mut archive, exe_path)?;
    validate_archive_entries(&mut archive, exe_path)?;
-   Ok(Some(stamp))
+   Ok(Some(ValidatedOverlay { archive, stamp }))
 }
 
 #[cfg_attr(
    not(windows),
    allow(dead_code, reason = "entry point wrapper used on Windows")
 )]
-fn validate_bundled_client(exe_path: &Path) -> misstep::Result<Option<String>> {
-   validate_bundled_client_with(exe_path, option_env!("NYAACORD_EXPECT_CLIENT") == Some("1"))
+fn open_validated_overlay(exe_path: &Path) -> misstep::Result<Option<ValidatedOverlay>> {
+   open_validated_overlay_with(exe_path, option_env!("NYAACORD_EXPECT_CLIENT") == Some("1"))
+}
+
+/// Validates a PE-overlay client archive without modifying `<home>` or
+/// decompressing the client files.
+#[cfg_attr(
+   not(test),
+   allow(
+      dead_code,
+      reason = "bundled client stamp validator used in tests"
+   )
+)]
+fn validate_bundled_client_with(
+   exe_path: &Path,
+   expect_bundle: bool,
+) -> misstep::Result<Option<String>> {
+   Ok(open_validated_overlay_with(exe_path, expect_bundle)?.map(|overlay| overlay.stamp))
 }
 
 #[cfg_attr(
@@ -1659,6 +2062,7 @@ impl ClientTransaction {
          "phoenix.dll",
          "libplm.plugins.so",
          "version.txt",
+         ASSET_STAMP_FILE,
       ] {
          cleanup_old_files(&self.home, name);
       }
@@ -1718,61 +2122,42 @@ impl Drop for ClientTransaction {
    }
 }
 
-/// Starts a client-sync transaction using an already-acquired `UpdateLock`,
-/// preserving replaced file and `app` backups until `ClientTransaction::commit()`.
+/// Starts a client-sync transaction using an already-acquired `UpdateLock` and
+/// already-validated PE overlay, preserving replaced file and `app` backups
+/// until `ClientTransaction::commit()`.
 #[cfg_attr(
    not(any(windows, test)),
    allow(dead_code, reason = "extracted on Windows and verified in tests")
 )]
-fn begin_client_sync_locked(
+fn begin_client_sync_with_overlay(
    lock: phoenix_updater::pe::UpdateLock,
    exe_path: &Path,
    home: &Path,
-   opts: ClientSyncOptions,
+   mut overlay: Option<ValidatedOverlay>,
+   extract: bool,
+   verify_payload_if_skipped: bool,
 ) -> misstep::Result<ClientTransaction> {
-   let mut file =
-      std::fs::File::open(exe_path).with_context(|| format!("opening {}", exe_path.display()))?;
-   let has_overlay = detect_pe_overlay(&mut file)?;
-   if !has_overlay {
-      ensure!(
-         !opts.expect_bundle,
-         "expected bundled Discord Phoenix client payload is missing from {}",
-         exe_path.display()
-      );
-   }
-
-   let mut archive_and_stamp = if has_overlay {
-      let reader = std::io::BufReader::with_capacity(64 * 1024, file);
-      let mut archive = zip::ZipArchive::new(reader)
-         .with_context(|| format!("reading bundled client archive in {}", exe_path.display()))?;
-      let want_stamp = read_archive_stamp(&mut archive, exe_path)?;
-      validate_archive_entries(&mut archive, exe_path)?;
-      Some((archive, want_stamp))
-   } else {
-      None
-   };
-
    let app_dir = home.join(CLIENT_DIR_NAME);
    let discord_exe = app_dir.join(CLIENT_EXE_NAME);
    recover_client_backup(home, &app_dir);
 
-   let Some((ref mut archive, ref want_stamp)) = archive_and_stamp else {
+   let Some(ref mut overlay) = overlay else {
       return Ok(ClientTransaction::unchanged(lock, home, app_dir, None));
    };
 
-   if !opts.extract {
-      if opts.verify_payload_if_skipped {
-         verify_archive_payload(archive, exe_path, want_stamp)?;
+   if !extract {
+      if verify_payload_if_skipped {
+         verify_archive_payload(&mut overlay.archive, exe_path, &overlay.stamp)?;
       }
       return Ok(ClientTransaction::unchanged(lock, home, app_dir, None));
    }
 
    let stamp_file = app_dir.join(CLIENT_STAMP_FILE);
    if discord_exe.is_file()
-      && read_installed_stamp(&stamp_file).is_some_and(|have| have == *want_stamp)
+      && read_installed_stamp(&stamp_file).is_some_and(|have| have == overlay.stamp)
    {
-      if opts.verify_payload_if_skipped {
-         verify_archive_payload(archive, exe_path, want_stamp)?;
+      if verify_payload_if_skipped {
+         verify_archive_payload(&mut overlay.archive, exe_path, &overlay.stamp)?;
       }
       return Ok(ClientTransaction::unchanged(
          lock,
@@ -1785,7 +2170,7 @@ fn begin_client_sync_locked(
    let staging = StagingDirGuard::new(unique_sibling(home, CLIENT_DIR_NAME, "staging"));
    std::fs::create_dir(staging.path())
       .with_context(|| format!("creating {}", staging.path().display()))?;
-   extract_archive_to_staging(archive, exe_path, staging.path(), want_stamp)?;
+   extract_archive_to_staging(&mut overlay.archive, exe_path, staging.path(), &overlay.stamp)?;
    let (swapped_backup, created_fresh) = swap_client_dir_keep_backup(home, staging, &app_dir)?;
    Ok(ClientTransaction {
       _lock: lock,
@@ -1799,7 +2184,7 @@ fn begin_client_sync_locked(
    })
 }
 
-/// Validates `exe_path`, acquires `UpdateLock`, and begins a client-sync transaction.
+/// Validates `exe_path` once, acquires `UpdateLock`, and begins a client-sync transaction.
 #[cfg_attr(
    not(test),
    allow(dead_code, reason = "convenience wrapper used in tests")
@@ -1809,32 +2194,16 @@ fn begin_client_sync(
    home: &Path,
    opts: ClientSyncOptions,
 ) -> misstep::Result<ClientTransaction> {
-   validate_bundled_client_with(exe_path, opts.expect_bundle)?;
+   let overlay = open_validated_overlay_with(exe_path, opts.expect_bundle)?;
    std::fs::create_dir_all(home).with_context(|| format!("creating {}", home.display()))?;
    let lock = acquire_install_lock(home)?;
-   begin_client_sync_locked(lock, exe_path, home, opts)
-}
-
-#[cfg_attr(
-   not(windows),
-   allow(dead_code, reason = "entry point wrapper used on Windows")
-)]
-fn begin_bundled_client_sync_locked(
-   lock: phoenix_updater::pe::UpdateLock,
-   exe_path: &Path,
-   home: &Path,
-   extract: bool,
-   verify_payload_if_skipped: bool,
-) -> misstep::Result<ClientTransaction> {
-   begin_client_sync_locked(
+   begin_client_sync_with_overlay(
       lock,
       exe_path,
       home,
-      ClientSyncOptions {
-         expect_bundle: option_env!("NYAACORD_EXPECT_CLIENT") == Some("1"),
-         extract,
-         verify_payload_if_skipped,
-      },
+      overlay,
+      opts.extract,
+      opts.verify_payload_if_skipped,
    )
 }
 
@@ -1871,9 +2240,9 @@ mod windows {
       ffi::{OsStr, OsString, c_void},
       fs,
       io::{self, Write},
-      os::windows::{ffi::OsStrExt, process::CommandExt},
+      os::windows::{ffi::OsStrExt, process::CommandExt as _},
       path::{Path, PathBuf},
-      process::Command,
+      process::{Command, Stdio},
       ptr,
       time::{Duration, Instant},
    };
@@ -1890,12 +2259,14 @@ mod windows {
    use serde::Serialize;
 
    use super::{
-      ClientTransaction, InstalledAction, LockedUpdateAction, ManualUpdatePrecheck, Mode, USAGE,
-      VERSION, acquire_install_lock, begin_bundled_client_sync_locked, build_windows_cmdline,
+      AutoUpdateLock, ClientTransaction, EmbeddedAssets, InstalledAction, LockedUpdateAction,
+      ManualUpdatePrecheck, Mode, USAGE, VERSION, acquire_install_lock,
+      begin_client_sync_with_overlay, build_restart_args, build_windows_cmdline,
       decide_installed_action, decide_locked_manual_update, discord_match_paths,
-      embedded::{EMBEDDED_DLL, EMBEDDED_PLUGINS},
-      install_home_in, installed_version_unknown_error, plan_manual_update,
-      resolve_discord_exe_with, run_installed_action, validate_bundled_client,
+      embedded::{EMBEDDED_DLL, EMBEDDED_DLL_SHA256, EMBEDDED_PLUGINS, EMBEDDED_PLUGINS_SHA256},
+      install_home_in, installed_version_unknown_error, open_validated_overlay, plan_manual_update,
+      resolve_discord_exe_with, run_installed_action, should_spawn_background_update,
+      sync_embedded_assets_with,
    };
 
    type Handle = *mut c_void;
@@ -1911,7 +2282,6 @@ mod windows {
    const CREATE_SUSPENDED: u32 = 0x4;
    const MEM_COMMIT_RESERVE: u32 = 0x3000;
    const PAGE_READWRITE: u32 = 0x4;
-   const NO_WINDOW: u32 = 0x0800_0000;
    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
@@ -2050,14 +2420,6 @@ mod windows {
       }
    }
 
-   /// A program in System32, by full path: `Command` looks beside this
-   /// launcher first, which may be the Downloads folder on the first run.
-   fn system32(program: &str) -> PathBuf {
-      PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
-         .join("System32")
-         .join(program)
-   }
-
    fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
       text.as_ref().encode_wide().chain([0]).collect()
    }
@@ -2181,55 +2543,19 @@ mod windows {
          .is_some_and(|(a, b)| a == b)
    }
 
-   fn sha256_slice(data: &[u8]) -> String {
-      let mut hasher = sha256::Hasher::new();
-      hasher.update(data);
-      hasher.finalize_hex()
-   }
-
    /// Syncs the embedded `phoenix.dll`, `libplm.plugins.so`, and `version.txt` inside `dir`.
    fn sync_embedded_assets(
       tx: &mut ClientTransaction,
       dir: &Path,
    ) -> misstep::Result<(PathBuf, bool)> {
-      fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-      let dll = dir.join("phoenix.dll");
-      let plugins = dir.join("libplm.plugins.so");
-      let version_file = dir.join("version.txt");
-      let mut changed = false;
-
-      if !EMBEDDED_DLL.is_empty() {
-         let want_sha = sha256_slice(EMBEDDED_DLL);
-         let have_match = dll.is_file() && sha256::sha256_file(&dll).is_ok_and(|s| s == want_sha);
-         if !have_match {
-            tx.write_file(&dll, EMBEDDED_DLL)?;
-            changed = true;
-         }
-      }
-
-      if !EMBEDDED_PLUGINS.is_empty() {
-         let want_sha = sha256_slice(EMBEDDED_PLUGINS);
-         let have_match =
-            plugins.is_file() && sha256::sha256_file(&plugins).is_ok_and(|s| s == want_sha);
-         if !have_match {
-            tx.write_file(&plugins, EMBEDDED_PLUGINS)?;
-            changed = true;
-         }
-      }
-
-      if super::version_needs_sync(dir, VERSION) {
-         let want_version = format!("{VERSION}\n");
-         tx.write_file(&version_file, want_version.as_bytes())?;
-         changed = true;
-      }
-
-      if !dll.is_file() {
-         bail!(
-            "phoenix.dll is missing at {}. Build with scripts/build-windows.sh or pass a DLL path.",
-            dll.display()
-         );
-      }
-      Ok((dll, changed))
+      let assets = EmbeddedAssets {
+         version: VERSION,
+         dll_bytes: EMBEDDED_DLL,
+         dll_sha256: EMBEDDED_DLL_SHA256,
+         plugins_bytes: EMBEDDED_PLUGINS,
+         plugins_sha256: EMBEDDED_PLUGINS_SHA256,
+      };
+      sync_embedded_assets_with(tx, dir, &assets, |path| sha256::sha256_file(path).ok())
    }
 
    fn launcher_differs(me: &Path, launcher: &Path) -> bool {
@@ -2299,12 +2625,13 @@ mod windows {
       tx: &mut ClientTransaction,
       home: &Path,
       me: &Path,
+      will_replace: bool,
    ) -> misstep::Result<(PathBuf, PathBuf, bool)> {
       fs::create_dir_all(home).with_context(|| format!("creating {}", home.display()))?;
       let launcher = home.join("NyaaCord.exe");
       let renamed = refresh_install_case(&launcher)?;
       let copied = !same_file(me, &launcher);
-      if copied && launcher_differs(me, &launcher) {
+      if copied && will_replace {
          tx.copy_file(me, &launcher)
             .context("installing NyaaCord.exe")?;
       }
@@ -2317,38 +2644,9 @@ mod windows {
       ))
    }
 
-   /// Refreshes Start Menu and Desktop shortcuts with the installed launcher spelling.
-   fn shortcuts(launcher: &Path, remove: bool) -> misstep::Result<()> {
-      let script = format!(
-         "$ErrorActionPreference = 'Stop'; $w = New-Object -ComObject WScript.Shell; \
-          foreach ($dir in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'))) {{ \
-             if (-not $dir) {{ continue }}; \
-             $legacy = Join-Path $dir 'Sunbird.lnk'; \
-             if (Test-Path -LiteralPath $legacy) {{ Remove-Item -LiteralPath $legacy }}; \
-             $p = Join-Path $dir 'NyaaCord.lnk'; \
-             if (Test-Path -LiteralPath $p) {{ Remove-Item -LiteralPath $p -ErrorAction Stop }}; \
-             if (${remove}) {{ continue }}; \
-             $s = $w.CreateShortcut($p); \
-             $s.TargetPath = $env:NC_TARGET; \
-             $s.IconLocation = $env:NC_TARGET + ',0'; \
-             $s.Description = 'NyaaCord for Discord Phoenix'; \
-             $s.Save() \
-          }}"
-      );
-      let status = Command::new(system32(r"WindowsPowerShell\v1.0\powershell.exe"))
-         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-         .env("NC_TARGET", launcher)
-         .creation_flags(NO_WINDOW)
-         .status()
-         .context("running powershell.exe")?;
-      if !status.success() {
-         bail!("updating NyaaCord shortcuts failed");
-      }
-      Ok(())
-   }
-
+   /// Refreshes or removes Start Menu and Desktop shortcuts via Shell COM.
    fn refresh_shortcuts(launcher: &Path, remove: bool) {
-      if let Err(err) = shortcuts(launcher, remove) {
+      if let Err(err) = crate::shortcuts::sync(launcher, remove) {
          let _ = writeln!(io::stderr(), "Could not update NyaaCord shortcuts: {err}");
       }
    }
@@ -2658,12 +2956,8 @@ mod windows {
       no_runtime: bool,
       discord_args: &[OsString],
       quiet: bool,
-      disable_auto_update: bool,
    ) -> misstep::Result<()> {
       let mut cmd = Command::new(launcher);
-      if disable_auto_update {
-         cmd.env("NYAACORD_AUTO_UPDATE", "0");
-      }
       if quiet {
          cmd.arg("--quiet");
       }
@@ -2681,68 +2975,67 @@ mod windows {
       Ok(())
    }
 
-   /// Checks for and applies an update before normal launch under `UpdateLock`,
-   /// rolling back if the new binary fails its version smoke check or fails to spawn.
-   fn maybe_auto_update(
-      home: &Path,
-      check_ver: &str,
-      launcher: &Path,
-      target_exe: Option<&Path>,
-      no_runtime: bool,
-      discord_args: &[OsString],
-      quiet: bool,
-   ) -> bool {
-      if env::var("NYAACORD_AUTO_UPDATE").is_ok_and(|val| val.trim() == "0") {
-         return false;
-      }
+   fn spawn_background_auto_update(launcher: &Path) {
+      const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+      const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+      let _ = Command::new(launcher)
+         .arg("--background-update")
+         .env("NYAACORD_AUTO_UPDATE", "0")
+         .env_remove("SUNBIRD_RESTART_EXE")
+         .stdin(Stdio::null())
+         .stdout(Stdio::null())
+         .stderr(Stdio::null())
+         .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+         .spawn();
+   }
+
+   /// Checks for and stages an update in the background for the next launch.
+   fn cmd_background_update() {
+      let Ok(local) = local_app_data() else {
+         return;
+      };
+      let home = install_home_in(&local);
+      let launcher = home.join("NyaaCord.exe");
+
+      let Ok(Some(_bg_lock)) = AutoUpdateLock::try_acquire(&home) else {
+         return;
+      };
       let Ok(mut cfg) = Config::from_env() else {
-         return false;
+         return;
       };
       cfg.connect_timeout_ms = 5_000;
       cfg.stall_timeout_secs = 15;
 
-      let Ok(CheckResult::Available(release)) = check_latest(check_ver, &cfg) else {
-         return false;
+      let Ok(CheckResult::Available(release)) = check_latest(VERSION, &cfg) else {
+         return;
       };
-      if fs::create_dir_all(home).is_err() {
-         return false;
+      if fs::create_dir_all(&home).is_err() {
+         return;
       }
-      let Ok(lock) = UpdateLock::acquire(home) else {
-         return false;
+      let Ok(lock) = UpdateLock::acquire(&home) else {
+         return;
       };
 
       let live_ver = launcher
          .is_file()
-         .then(|| query_exe_version(launcher))
+         .then(|| query_exe_version(&launcher))
          .flatten();
-      match check_installed_for_release(live_ver.as_deref(), &release.version) {
-         InstallUpdateDecision::AlreadyCurrent => {
-            drop(lock);
-            return spawn_launcher_handoff(
-               launcher,
-               target_exe,
-               no_runtime,
-               discord_args,
-               quiet,
-               true,
-            )
-            .is_ok();
-         },
-         InstallUpdateDecision::UnknownInstalled => {
-            drop(lock);
-            return false;
-         },
-         InstallUpdateDecision::Apply => {},
+      if check_installed_for_release(live_ver.as_deref(), &release.version)
+         != InstallUpdateDecision::Apply
+      {
+         return;
       }
 
-      let Ok(outcome) = apply_update_locked(&lock, &release, launcher, &cfg, &mut |_, _| {}) else {
-         return false;
+      let Ok(outcome) = apply_update_locked(&lock, &release, &launcher, &cfg, &mut |_, _| {})
+      else {
+         return;
       };
 
-      // Smoke-test the new executable under the lock before handing off.
+      // Smoke-test the replacement executable under the lock before keeping it.
       let Some(new_ver) = query_exe_version(&outcome.target) else {
          let _ = rollback_exe_locked(&lock, &outcome.target);
-         return false;
+         return;
       };
       write_version_beside(&outcome.target, &new_ver);
       drop(lock);
@@ -2751,28 +3044,6 @@ mod windows {
             io::stderr(),
             "Could not refresh the NyaaCord install: {err}"
          );
-      }
-
-      if spawn_launcher_handoff(
-         &outcome.target,
-         target_exe,
-         no_runtime,
-         discord_args,
-         quiet,
-         true,
-      )
-      .is_ok()
-      {
-         true
-      } else {
-         if let Ok(rollback_lock) = UpdateLock::acquire(home)
-            && query_exe_version(&outcome.target).as_deref() == Some(new_ver.as_str())
-            && rollback_exe_locked(&rollback_lock, &outcome.target).is_ok()
-            && let Some(restored_ver) = query_exe_version(&outcome.target)
-         {
-            write_version_beside(&outcome.target, &restored_ver);
-         }
-         false
       }
    }
 
@@ -2930,7 +3201,6 @@ mod windows {
    }
 
    fn check_existing_launcher(
-      home: &Path,
       me: &Path,
       existing_launcher: &Path,
       target_exe: Option<&Path>,
@@ -2954,20 +3224,9 @@ mod windows {
                no_runtime,
                discord_args,
                quiet,
-               false,
             )
          },
-         |check_ver| {
-            maybe_auto_update(
-               home,
-               check_ver,
-               existing_launcher,
-               target_exe,
-               no_runtime,
-               discord_args,
-               quiet,
-            )
-         },
+         |_| false,
       )
    }
 
@@ -2993,7 +3252,6 @@ mod windows {
                   no_runtime,
                   discord_args,
                   quiet,
-                  false,
                )?;
                return Ok(None);
             },
@@ -3016,13 +3274,12 @@ mod windows {
       discord_args: &[OsString],
       quiet: bool,
    ) -> misstep::Result<Option<(PathBuf, PathBuf, Option<PathBuf>)>> {
-      validate_bundled_client(me)?;
+      let overlay = open_validated_overlay(me)?;
       let home_renamed = refresh_install_case(home)?;
       let existing_launcher = home.join("NyaaCord.exe");
       let had_launcher = existing_launcher.is_file();
       if had_launcher
          && check_existing_launcher(
-            home,
             me,
             &existing_launcher,
             target_exe,
@@ -3050,33 +3307,44 @@ mod windows {
       };
 
       let will_replace = launcher_differs(me, &existing_launcher);
-      let mut tx =
-         begin_bundled_client_sync_locked(lock, me, home, !explicit_target, will_replace)?;
-      let (launcher, dll, shortcuts_changed) = install_self(&mut tx, home, me)?;
+      let mut tx = begin_client_sync_with_overlay(
+         lock,
+         me,
+         home,
+         overlay,
+         !explicit_target,
+         will_replace,
+      )?;
+      let (launcher, dll, shortcuts_changed) = install_self(&mut tx, home, me, will_replace)?;
       let bundled_exe = tx.commit();
       if shortcuts_changed || home_renamed {
          refresh_shortcuts(&launcher, false);
       }
-
-      if !had_launcher
-         && maybe_auto_update(
-            home,
-            VERSION,
-            &launcher,
-            target_exe,
-            no_runtime,
-            discord_args,
-            quiet,
-         )
-      {
-         return Ok(None);
-      }
       Ok(Some((launcher, dll, bundled_exe)))
+   }
+
+   fn set_restart_env(
+      launcher: &Path,
+      quiet: bool,
+      no_runtime: bool,
+      target_exe: Option<&Path>,
+      explicit_dll: Option<&Path>,
+   ) {
+      let restart_args = build_restart_args(quiet, no_runtime, target_exe, explicit_dll);
+      // SAFETY: launcher is single-threaded here; Discord and its Ctrl+R restart script
+      // inherit these variables with the rest of the environment.
+      unsafe {
+         env::set_var("SUNBIRD_RESTART_EXE", launcher);
+         env::set_var("SUNBIRD_RESTART_ARGS", restart_args);
+         if no_runtime {
+            env::set_var("SUNBIRD_GATE_ONLY", "1");
+         }
+      }
    }
 
    fn cmd_launch(
       explicit_dll: Option<PathBuf>,
-      target_exe: Option<PathBuf>,
+      target_exe: Option<&Path>,
       no_runtime: bool,
       discord_args: &[OsString],
       ui: &Ui,
@@ -3084,9 +3352,14 @@ mod windows {
       let local = local_app_data()?;
       let home = install_home_in(&local);
       let me = env::current_exe().context("resolving current executable")?;
+      let auto_update_env = env::var("NYAACORD_AUTO_UPDATE").ok();
+      let restart_exe_env = env::var_os("SUNBIRD_RESTART_EXE");
       let env_discord = env::var_os("NYAACORD_DISCORD_EXE");
       let explicit_target =
          target_exe.is_some() || env_discord.as_deref().is_some_and(|val| !val.is_empty());
+      let restart_explicit_dll = explicit_dll
+         .as_deref()
+         .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
 
       let (managed_exe, dll, bundled_exe) = if let Some(path) = explicit_dll {
          (None, path, None)
@@ -3095,7 +3368,7 @@ mod windows {
             &home,
             &me,
             explicit_target,
-            target_exe.as_deref(),
+            target_exe,
             no_runtime,
             discord_args,
             ui.quiet,
@@ -3106,7 +3379,12 @@ mod windows {
          (Some(launcher), dll, bundled_exe)
       };
 
-      let exe = resolve_discord_exe_with(target_exe, env_discord, bundled_exe, &local);
+      let exe = resolve_discord_exe_with(
+         target_exe.map(Path::to_path_buf),
+         env_discord,
+         bundled_exe,
+         &local,
+      );
       if !exe.is_file() {
          bail!(
             "Discord Phoenix is not installed at {}. Download the full NyaaCord executable or pass --target-exe.",
@@ -3141,22 +3419,42 @@ mod windows {
          return Ok(());
       }
 
-      if let Some(launcher) = managed_exe {
+      let restart_exe = managed_exe
+         .as_deref()
+         .filter(|path| path.is_file())
+         .unwrap_or(&me);
+      let restart_target_exe =
+         target_exe.map(|path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+
+      if let Some(launcher) = managed_exe.as_deref() {
          // SAFETY: launcher is single-threaded here; child `Discord.exe` inherits this path.
-         unsafe { env::set_var("NYAACORD_MANAGED_EXE", &launcher) };
+         unsafe { env::set_var("NYAACORD_MANAGED_EXE", launcher) };
       }
       // SAFETY: launcher is single-threaded here; child `Discord.exe` inherits this version.
       unsafe { env::set_var("NYAACORD_VERSION", VERSION) };
-      if no_runtime {
-         // SAFETY: launcher is single-threaded here; child opens only the access gate.
-         unsafe { env::set_var("SUNBIRD_GATE_ONLY", "1") };
-      }
+      set_restart_env(
+         restart_exe,
+         ui.quiet,
+         no_runtime,
+         restart_target_exe.as_deref(),
+         restart_explicit_dll.as_deref(),
+      );
 
       let pid = spawn_injected_discord(&exe, &app, &dll, discord_args)?;
       ui.info(&format!(
          "Started Discord (pid {pid}) with {}",
          dll.display()
       ));
+      if let Some(launcher) = managed_exe.as_deref()
+         && should_spawn_background_update(
+            auto_update_env.as_deref(),
+            &me,
+            restart_exe_env.as_deref(),
+            true,
+         )
+      {
+         spawn_background_auto_update(launcher);
+      }
       Ok(())
    }
 
@@ -3174,13 +3472,14 @@ mod windows {
             let local = local_app_data()?;
             let home = install_home_in(&local);
             let me = env::current_exe().context("resolving current executable")?;
-            validate_bundled_client(&me)?;
+            let overlay = open_validated_overlay(&me)?;
             refresh_install_case(&home)?;
             fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
             let lock = acquire_install_lock(&home)?;
             let will_replace = launcher_differs(&me, &home.join("NyaaCord.exe"));
-            let mut tx = begin_bundled_client_sync_locked(lock, &me, &home, true, will_replace)?;
-            let (launcher, dll, _) = install_self(&mut tx, &home, &me)?;
+            let mut tx =
+               begin_client_sync_with_overlay(lock, &me, &home, overlay, true, will_replace)?;
+            let (launcher, dll, _) = install_self(&mut tx, &home, &me, will_replace)?;
             let bundled = tx.commit();
             refresh_shortcuts(&launcher, false);
             ui.info(&format!("Installed NyaaCord {VERSION}"));
@@ -3205,13 +3504,23 @@ mod windows {
             force,
          } => cmd_update(target, repo, api, timeout, force, ui),
          Mode::Rollback { target } => cmd_rollback(target, ui),
+         Mode::BackgroundUpdate => {
+            cmd_background_update();
+            Ok(())
+         },
          Mode::Uninstall => cmd_uninstall(ui),
          Mode::Launch {
             explicit_dll,
             target_exe,
             no_runtime,
             discord_args,
-         } => cmd_launch(explicit_dll, target_exe, no_runtime, &discord_args, ui),
+         } => cmd_launch(
+            explicit_dll,
+            target_exe.as_deref(),
+            no_runtime,
+            &discord_args,
+            ui,
+         ),
       }
    }
 }
@@ -3338,6 +3647,138 @@ mod tests {
          cmdline,
          r#""C:\Program Files\Discord Phoenix\Discord.exe" --flag "arg with spaces" "say \"hello\"" "C:\trailing slash\\" """#
       );
+   }
+
+   /// Splits a Windows command line according to MSVCRT / `CommandLineToArgvW` rules.
+   fn split_windows_cmdline(cmdline: &str) -> Vec<OsString> {
+      let mut out = Vec::new();
+      let chars: Vec<char> = cmdline.chars().collect();
+      let mut i = 0;
+      while i < chars.len() {
+         while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+            i += 1;
+         }
+         if i >= chars.len() {
+            break;
+         }
+         let mut arg = String::new();
+         let mut in_quotes = false;
+         while i < chars.len() {
+            if !in_quotes && matches!(chars[i], ' ' | '\t') {
+               break;
+            }
+            if chars[i] == '\\' {
+               let start = i;
+               while i < chars.len() && chars[i] == '\\' {
+                  i += 1;
+               }
+               let slashes = i - start;
+               if i < chars.len() && chars[i] == '"' {
+                  for _ in 0..slashes / 2 {
+                     arg.push('\\');
+                  }
+                  if slashes % 2 == 1 {
+                     arg.push('"');
+                  } else {
+                     in_quotes = !in_quotes;
+                  }
+                  i += 1;
+               } else {
+                  for _ in 0..slashes {
+                     arg.push('\\');
+                  }
+               }
+            } else if chars[i] == '"' {
+               in_quotes = !in_quotes;
+               i += 1;
+            } else {
+               arg.push(chars[i]);
+               i += 1;
+            }
+         }
+         out.push(OsString::from(arg));
+      }
+      out
+   }
+
+   #[test]
+   fn builds_windows_restart_args_for_relaunch() {
+      assert_eq!(build_restart_args(false, false, None, None), "--");
+      assert_eq!(
+         build_restart_args(true, true, None, None),
+         "--quiet --no-runtime --"
+      );
+      assert_eq!(
+         build_restart_args(
+            false,
+            true,
+            Some(Path::new(r"C:\My Discord\Discord.exe")),
+            Some(Path::new(r"C:\dev build\phoenix.dll")),
+         ),
+         r#"--no-runtime --target-exe "C:\My Discord\Discord.exe" "C:\dev build\phoenix.dll" --"#
+      );
+      assert_eq!(
+         build_restart_args(
+            false,
+            false,
+            None,
+            Some(Path::new(r"C:\a b\phoenix.dll")),
+         ),
+         r#""C:\a b\phoenix.dll" --"#
+      );
+
+      // Simulate PowerShell's `"$env:SUNBIRD_RESTART_ARGS $arguments"` across repeated Ctrl+R reloads.
+      let tricky_exe = Path::new(r"C:\Users\Alice & Bob's (1) $x\Discord\Discord.exe");
+      let tricky_dll = Path::new(r"C:\Users\Alice & Bob's (1) $x\dev\phoenix.dll");
+      let restart_args = build_restart_args(true, true, Some(tricky_exe), Some(tricky_dll));
+      let combined = format!(r#"{restart_args} --start-minimized --url="discord://a b""#);
+      let reparsed = parse_args(split_windows_cmdline(&combined)).expect("reparse restart");
+      assert_eq!(
+         reparsed,
+         CliOptions {
+            mode: Mode::Launch {
+               explicit_dll: Some(tricky_dll.to_path_buf()),
+               target_exe: Some(tricky_exe.to_path_buf()),
+               no_runtime: true,
+               discord_args: os_args(&["--start-minimized", "--url=discord://a b"]),
+            },
+            quiet: true,
+         }
+      );
+      let Mode::Launch {
+         explicit_dll,
+         target_exe,
+         no_runtime,
+         ..
+      } = reparsed.mode
+      else {
+         panic!("expected launch mode");
+      };
+      assert_eq!(
+         build_restart_args(
+            reparsed.quiet,
+            no_runtime,
+            target_exe.as_deref(),
+            explicit_dll.as_deref(),
+         ),
+         restart_args
+      );
+   }
+
+   #[test]
+   fn detects_restart_relaunch_only_for_matching_launcher() {
+      let installed = Path::new("/tmp/NyaaCord/NyaaCord.exe");
+      let downloaded = Path::new("/tmp/Downloads/NyaaCord-x86_64.exe");
+      assert!(is_restart_relaunch_for(
+         installed,
+         Some(installed.as_os_str())
+      ));
+      assert!(!is_restart_relaunch_for(
+         downloaded,
+         Some(installed.as_os_str())
+      ));
+      assert!(!is_restart_relaunch_for(installed, Some(OsStr::new(""))));
+      assert!(!is_restart_relaunch_for(installed, None));
    }
 
    fn build_fake_pe64(cert_bytes: Option<&[u8]>, overlay: &[u8]) -> Vec<u8> {
@@ -4265,6 +4706,284 @@ mod tests {
       assert!(!version_needs_sync(&root, "0.2.2"));
       assert!(!should_refresh_shortcuts(false, false));
       assert!(should_refresh_shortcuts(true, false));
+
+      let _ = std::fs::remove_dir_all(&root);
+   }
+
+   fn sha256_bytes(data: &[u8]) -> String {
+      let mut hasher = phoenix_updater::sha256::Hasher::new();
+      hasher.update(data);
+      hasher.finalize_hex()
+   }
+
+   #[test]
+   fn embedded_compile_time_sha256_matches_payload() {
+      assert_eq!(
+         sha256_bytes(embedded::EMBEDDED_DLL),
+         embedded::EMBEDDED_DLL_SHA256
+      );
+      assert_eq!(
+         sha256_bytes(embedded::EMBEDDED_PLUGINS),
+         embedded::EMBEDDED_PLUGINS_SHA256
+      );
+   }
+
+   #[test]
+   fn reuses_validated_overlay_without_reopening_exe() {
+      let root = unique_sibling(&std::env::temp_dir(), "nyaacord-single-pass-test", "dir");
+      std::fs::create_dir_all(&root).expect("create root");
+      let home = root.join("home");
+      let exe = root.join("bundle.exe");
+
+      let (payload, want_stamp) = build_pe_with_zip(&[
+         (CLIENT_EXE_NAME, b"discord-single-pass"),
+         ("resources/app.txt", b"hello"),
+      ]);
+      std::fs::write(&exe, payload).expect("write bundle");
+
+      let overlay = open_validated_overlay_with(&exe, true).expect("open overlay");
+      assert_eq!(
+         overlay.as_ref().map(|ov| ov.stamp.as_str()),
+         Some(want_stamp.as_str())
+      );
+
+      // Removing the source path on Unix proves sync reads only the already-open overlay handle.
+      #[cfg(unix)]
+      {
+         std::fs::remove_file(&exe).expect("unlink bundle while overlay is open");
+         assert!(!exe.exists());
+      }
+
+      std::fs::create_dir_all(&home).expect("create home");
+      let lock = acquire_install_lock(&home).expect("acquire lock");
+      let tx = begin_client_sync_with_overlay(lock, &exe, &home, overlay, true, true)
+         .expect("sync from parsed overlay");
+      let discord = tx.commit().expect("committed discord exe");
+      assert_eq!(
+         std::fs::read(&discord).expect("read extracted discord"),
+         b"discord-single-pass"
+      );
+      assert_eq!(
+         std::fs::read_to_string(home.join(CLIENT_DIR_NAME).join(CLIENT_STAMP_FILE))
+            .expect("read stamp")
+            .trim(),
+         want_stamp
+      );
+
+      let _ = std::fs::remove_dir_all(&root);
+   }
+
+   fn run_asset_sync_with_counter(
+      home: &Path,
+      assets: &EmbeddedAssets<'_>,
+   ) -> (bool, usize) {
+      let lock = acquire_install_lock(home).expect("acquire lock");
+      let mut tx = ClientTransaction::unchanged(lock, home, home.join(CLIENT_DIR_NAME), None);
+      let hash_calls = std::cell::Cell::new(0_usize);
+      let (_, changed) = sync_embedded_assets_with(&mut tx, home, assets, |path| {
+         hash_calls.set(hash_calls.get() + 1);
+         phoenix_updater::sha256::sha256_file(path).ok()
+      })
+      .expect("sync embedded assets");
+      tx.commit();
+      (changed, hash_calls.get())
+   }
+
+   #[test]
+   fn skips_rehashing_cached_dll_and_refreshes_on_drift() {
+      let root = unique_sibling(&std::env::temp_dir(), "nyaacord-dll-cache-test", "dir");
+      let home = root.join("home");
+      std::fs::create_dir_all(&home).expect("create home");
+
+      let dll_v1 = b"phoenix-dll-payload-v1";
+      let dll_v1_sha = sha256_bytes(dll_v1);
+      let plugins_v1 = b"{\"clear-urls\":\"1\"}";
+      let plugins_v1_sha = sha256_bytes(plugins_v1);
+      let assets_v1 = EmbeddedAssets {
+         version: "0.2.3",
+         dll_bytes: dll_v1,
+         dll_sha256: &dll_v1_sha,
+         plugins_bytes: plugins_v1,
+         plugins_sha256: &plugins_v1_sha,
+      };
+
+      // Initial install writes files and stamp without hashing missing files.
+      let (changed, hashes) = run_asset_sync_with_counter(&home, &assets_v1);
+      assert!(changed);
+      assert_eq!(hashes, 0);
+
+      // Warm startup matches version.txt + size + mtime + stamp with zero file hashes.
+      let (changed, hashes) = run_asset_sync_with_counter(&home, &assets_v1);
+      assert!(!changed);
+      assert_eq!(hashes, 0);
+
+      // Missing phoenix.dll is replaced immediately without hashing.
+      let dll_path = home.join("phoenix.dll");
+      std::fs::remove_file(&dll_path).expect("remove dll");
+      let (changed, hashes) = run_asset_sync_with_counter(&home, &assets_v1);
+      assert!(changed);
+      assert_eq!(hashes, 0);
+      assert_eq!(std::fs::read(&dll_path).expect("restored dll"), dll_v1);
+
+      // Size-mismatched phoenix.dll is replaced immediately without hashing.
+      std::fs::write(&dll_path, b"short").expect("write wrong-size dll");
+      let (changed, hashes) = run_asset_sync_with_counter(&home, &assets_v1);
+      assert!(changed);
+      assert_eq!(hashes, 0);
+      assert_eq!(std::fs::read(&dll_path).expect("replaced dll"), dll_v1);
+
+      // Same-size tampered phoenix.dll with drifted mtime triggers hash check and replacement.
+      let tampered = b"TAMPERED-dll-payload!!";
+      assert_eq!(tampered.len(), dll_v1.len());
+      std::fs::write(&dll_path, tampered).expect("write tampered dll");
+      let mut stamp = read_asset_stamp(&home).expect("read stamp");
+      stamp.dll.as_mut().expect("dll meta").mtime_secs =
+         stamp.dll.as_ref().expect("dll meta").mtime_secs.wrapping_sub(5);
+      std::fs::write(
+         home.join(ASSET_STAMP_FILE),
+         serde_json::to_vec(&stamp).expect("encode stamp"),
+      )
+      .expect("write drifted stamp");
+      let (changed, hashes) = run_asset_sync_with_counter(&home, &assets_v1);
+      assert!(changed);
+      assert_eq!(hashes, 1);
+      assert_eq!(std::fs::read(&dll_path).expect("repaired dll"), dll_v1);
+
+      let _ = std::fs::remove_dir_all(&root);
+   }
+
+   #[test]
+   fn refreshes_dll_on_version_or_digest_change_and_rolls_back_stamp() {
+      let root = unique_sibling(&std::env::temp_dir(), "nyaacord-dll-upgrade-test", "dir");
+      let home = root.join("home");
+      std::fs::create_dir_all(&home).expect("create home");
+
+      let dll_v1 = b"phoenix-dll-payload-v1";
+      let dll_v1_sha = sha256_bytes(dll_v1);
+      let plugins = b"{\"clear-urls\":\"1\"}";
+      let plugins_sha = sha256_bytes(plugins);
+      let assets_v1 = EmbeddedAssets {
+         version: "0.2.3",
+         dll_bytes: dll_v1,
+         dll_sha256: &dll_v1_sha,
+         plugins_bytes: plugins,
+         plugins_sha256: &plugins_sha,
+      };
+      run_asset_sync_with_counter(&home, &assets_v1);
+
+      // Background update may update version.txt before the new launcher runs.
+      // Same-size new DLL must still miss the stamp cache and replace phoenix.dll.
+      std::fs::write(home.join("version.txt"), "0.2.4\n").expect("pre-write version");
+      let dll_v2 = b"phoenix-dll-payload-v2";
+      let dll_v2_sha = sha256_bytes(dll_v2);
+      assert_eq!(dll_v2.len(), dll_v1.len());
+      let assets_v2 = EmbeddedAssets {
+         version: "0.2.4",
+         dll_bytes: dll_v2,
+         dll_sha256: &dll_v2_sha,
+         plugins_bytes: plugins,
+         plugins_sha256: &plugins_sha,
+      };
+      let (changed, hashes) = run_asset_sync_with_counter(&home, &assets_v2);
+      assert!(changed);
+      assert_eq!(hashes, 2);
+      assert_eq!(std::fs::read(home.join("phoenix.dll")).expect("dll v2"), dll_v2);
+
+      // Subsequent launch hits the warm fast path with zero hashes.
+      let (changed, hashes) = run_asset_sync_with_counter(&home, &assets_v2);
+      assert!(!changed);
+      assert_eq!(hashes, 0);
+
+      // Uncommitted upgrade transaction rolls back both phoenix.dll and .assets-stamp.json.
+      let dll_v3 = b"phoenix-dll-payload-v3";
+      let dll_v3_sha = sha256_bytes(dll_v3);
+      let assets_v3 = EmbeddedAssets {
+         version: "0.2.5",
+         dll_bytes: dll_v3,
+         dll_sha256: &dll_v3_sha,
+         plugins_bytes: plugins,
+         plugins_sha256: &plugins_sha,
+      };
+      {
+         let lock = acquire_install_lock(&home).expect("acquire lock");
+         let mut tx = ClientTransaction::unchanged(lock, &home, home.join(CLIENT_DIR_NAME), None);
+         sync_embedded_assets_with(&mut tx, &home, &assets_v3, |path| {
+            phoenix_updater::sha256::sha256_file(path).ok()
+         })
+         .expect("stage v3");
+         assert_eq!(std::fs::read(home.join("phoenix.dll")).expect("temp v3"), dll_v3);
+      }
+      assert_eq!(std::fs::read(home.join("phoenix.dll")).expect("restored v2"), dll_v2);
+      assert_eq!(
+         read_asset_stamp(&home).expect("restored stamp").version,
+         "0.2.4"
+      );
+
+      let _ = std::fs::remove_dir_all(&root);
+   }
+
+   #[test]
+   fn controls_background_update_policy_and_lock() {
+      assert_eq!(
+         parse_args(os_args(&["--background-update"])).expect("background-update"),
+         CliOptions {
+            mode: Mode::BackgroundUpdate,
+            quiet: true,
+         }
+      );
+
+      let installed = Path::new("/tmp/NyaaCord/NyaaCord.exe");
+      let other = Path::new("/tmp/Downloads/NyaaCord-x86_64.exe");
+      assert!(should_spawn_background_update(None, installed, None, true));
+      assert!(should_spawn_background_update(
+         Some("1"),
+         installed,
+         None,
+         true
+      ));
+      assert!(!should_spawn_background_update(
+         Some("0"),
+         installed,
+         None,
+         true
+      ));
+      assert!(!should_spawn_background_update(
+         Some(" 0 "),
+         installed,
+         None,
+         true
+      ));
+      assert!(!should_spawn_background_update(
+         None,
+         installed,
+         Some(installed.as_os_str()),
+         true
+      ));
+      assert!(should_spawn_background_update(
+         None,
+         other,
+         Some(installed.as_os_str()),
+         true
+      ));
+      assert!(!should_spawn_background_update(None, installed, None, false));
+
+      let root = unique_sibling(&std::env::temp_dir(), "nyaacord-bg-lock-test", "dir");
+      let home = root.join("home");
+      let lock1 = AutoUpdateLock::try_acquire(&home)
+         .expect("first lock acquire")
+         .expect("lock1 acquired");
+      assert!(
+         AutoUpdateLock::try_acquire(&home)
+            .expect("overlapping acquire")
+            .is_none(),
+         "overlapping background update must skip without blocking"
+      );
+      drop(lock1);
+      assert!(
+         AutoUpdateLock::try_acquire(&home)
+            .expect("reacquire after drop")
+            .is_some()
+      );
 
       let _ = std::fs::remove_dir_all(&root);
    }

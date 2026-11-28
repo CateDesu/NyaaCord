@@ -27,14 +27,15 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
    discord::{
-      Authorization, DiscordError, RequestAction, api_path, observe_request, run_response_hooks,
-      session_request, take_response, track_response, watch_response,
+      Authorization, DiscordError, RequestAction, ResponseBody, api_base, api_path,
+      matching_request_hooks, record_session_refs, run_response_hooks_shared, session_request,
+      take_response, track_response, watch_response,
    },
    fetch::{self, Request, Response},
 };
 use phoenix_sigs::{
    desktop,
-   http::{DesktopHttpTransport, POLL_RESULT_SIZE, RequestLayout},
+   http::{self, DesktopHttpTransport, RequestLayout},
 };
 
 /// Standard HTTP/1.x `http::header::StandardHeader` names in discriminant
@@ -254,15 +255,15 @@ struct RawPinnedFuture {
 }
 
 #[repr(C)]
-struct RawPollResult {
+struct BufferedResult {
    headers: [u64; 12],
    body: RawVec,
    status: u16,
    _pad: [u8; 6],
 }
-const _: () = assert!(size_of::<RawPollResult>() == POLL_RESULT_SIZE);
+const _: () = assert!(size_of::<BufferedResult>() == http::BUFFERED_RESULT_SIZE);
 
-impl RawPollResult {
+impl BufferedResult {
    const PENDING_TAG: u64 = u64::MAX - 1;
    const ERR_TAG: u64 = u64::MAX;
 
@@ -275,12 +276,30 @@ impl RawPollResult {
    }
 }
 
+/// `poll`'s result on builds that stream the body: `u64::MAX` pending, 2 an
+/// error, and the response otherwise, whose status sits at the offset
+/// [`http::ResponseLayout::Streamed`] gives.
+#[repr(C)]
+struct StreamedResult {
+   tag: u64,
+   _response: [u64; 46],
+   /// 1 for the boxed stream that follows.
+   body_kind: u64,
+   body: RawPinnedFuture,
+   _tail: [u64; 7],
+}
+const _: () = assert!(
+   size_of::<StreamedResult>() == http::STREAMED_RESULT_SIZE
+      && std::mem::offset_of!(StreamedResult, body_kind) == http::STREAMED_BODY
+);
+
 // `send` and `poll` are Rust-ABI trait methods, declared Rust ABI here so the
 // same lowering applies on Win64 and SysV: `send` returns its pointer pair
-// (`Pin<Box<dyn Future>>`) in RAX:RDX, and `poll` returns the 128-byte
-// `RawPollResult` through a hidden sret pointer in the first argument register.
+// (`Pin<Box<dyn Future>>`) in RAX:RDX, and `poll` returns its result through a
+// hidden sret pointer in the first argument register.
 type SendFn = unsafe fn(*const c_void, *mut u8) -> RawPinnedFuture;
-type PollFn = unsafe fn(*mut c_void, *mut c_void) -> RawPollResult;
+type BufferedPollFn = unsafe fn(*mut c_void, *mut c_void) -> BufferedResult;
+type StreamedPollFn = unsafe fn(*mut c_void, *mut c_void) -> StreamedResult;
 type HostAllocFn = unsafe extern "C" fn(usize, usize) -> *mut u8;
 pub type HostDeallocFn = unsafe extern "C" fn(*mut u8, usize, usize);
 
@@ -289,12 +308,18 @@ pub fn host_dealloc() -> Option<HostDeallocFn> {
    INSTALLED.get().and_then(|inst| inst.host_dealloc)
 }
 
+/// The original `poll`, by how it returns the response.
+#[derive(Clone, Copy)]
+enum Poll {
+   Buffered(BufferedPollFn),
+   Streamed { poll: StreamedPollFn, status: usize },
+}
+
 struct Installed {
    send: SendFn,
    request: RequestLayout,
-   poll: PollFn,
-   /// Whether the poll slots are swapped, so responses reach `poll_detour`.
-   responses: bool,
+   /// `None` when `poll` is left alone, so responses never reach the plugins.
+   poll: Option<Poll>,
    host_alloc: Option<HostAllocFn>,
    host_dealloc: Option<HostDeallocFn>,
 }
@@ -313,8 +338,7 @@ static OWNED_BYTES_VTABLE: RawBytesVtable = RawBytesVtable {
    drop: owned_bytes_drop,
 };
 
-fn make_owned_bytes(data: Vec<u8>) -> RawBytes {
-   let arc = Arc::new(data);
+fn make_owned_bytes_arc(arc: Arc<Vec<u8>>) -> RawBytes {
    let ptr = arc.as_ptr();
    let len = arc.len();
    let raw = Arc::into_raw(arc).cast_mut().cast::<()>();
@@ -324,6 +348,10 @@ fn make_owned_bytes(data: Vec<u8>) -> RawBytes {
       len,
       data: AtomicPtr::new(raw),
    }
+}
+
+fn make_owned_bytes(data: Vec<u8>) -> RawBytes {
+   make_owned_bytes_arc(Arc::new(data))
 }
 
 unsafe fn owned_bytes_clone(data: &AtomicPtr<()>, ptr: *const u8, len: usize) -> RawBytes {
@@ -439,14 +467,37 @@ pub fn install(image: &Image<'static>) {
          return;
       },
    };
-   let responses = found.poll_fits();
+   let poll = match found.response {
+      // SAFETY: `poll_fn` returns the result `layout` describes.
+      Ok(http::ResponseLayout::Buffered) => Some(Poll::Buffered(unsafe {
+         std::mem::transmute::<usize, BufferedPollFn>(found.poll_fn)
+      })),
+      // SAFETY: as above; `body_stream` wraps chunks with `make_owned_bytes`
+      // (whose `to_vec` requires `host_alloc`) and frees Discord's boxed
+      // stream with `host_dealloc`.
+      Ok(http::ResponseLayout::Streamed { status })
+         if found.host_alloc.is_some() && found.host_dealloc.is_some() =>
+      {
+         Some(Poll::Streamed {
+            poll: unsafe { std::mem::transmute::<usize, StreamedPollFn>(found.poll_fn) },
+            status,
+         })
+      },
+      Ok(http::ResponseLayout::Streamed { .. }) => {
+         log::warn!("discord desktop: hooked HTTP send, response hooks off: host allocator missing");
+         None
+      },
+      Err(ref err) => {
+         log::warn!("discord desktop: hooked HTTP send, response hooks off: {err}");
+         None
+      },
+   };
    // SAFETY: `DesktopHttpTransport::locate` verified every target against
    // `.pdata`, and the trampoline replays `send`'s prologue.
    let installed = Installed {
       send: unsafe { std::mem::transmute::<usize, SendFn>(trampoline) },
       request,
-      poll: unsafe { std::mem::transmute::<usize, PollFn>(found.poll_fn) },
-      responses: responses.is_ok(),
+      poll,
       host_alloc: found
          .host_alloc
          .map(|addr| unsafe { std::mem::transmute::<usize, HostAllocFn>(addr) }),
@@ -457,18 +508,19 @@ pub fn install(image: &Image<'static>) {
    if INSTALLED.set(installed).is_err() {
       return;
    }
-   if let Err(err) = responses {
-      log::warn!("discord desktop: hooked HTTP send, response hooks off: {err}");
-      return;
-   }
+   let detour = match poll {
+      None => return,
+      Some(Poll::Buffered(_)) => buffered_poll_detour as *const () as usize,
+      Some(Poll::Streamed { .. }) => streamed_poll_detour as *const () as usize,
+   };
 
    let polls = found
       .poll_slots
       .iter()
-      .map(|&slot| (slot, poll_detour as *const () as usize))
+      .map(|&slot| (slot, detour))
       .collect::<Vec<_>>();
    // SAFETY: every poll slot is an aligned `.rdata` vtable entry pointing to
-   // `poll_fn`, and `poll_detour` matches its Rust ABI.
+   // `poll_fn`, and the detour matches its Rust ABI and result.
    match unsafe { image.swap_words(&polls) } {
       Ok(_) => {
          log::info!(
@@ -531,26 +583,22 @@ unsafe fn read_method(raw: &RawMethod) -> Cow<'static, str> {
 
 /// # Safety
 ///
-/// Reads header `(name, value)` pairs from the host's `http::HeaderMap`.
-unsafe fn read_headers(map: &RawHeaderMap) -> Vec<(String, String)> {
-   if map.entries_ptr.is_null() || map.entries_len == 0 || map.entries_len > 256 {
-      return Vec::new();
-   }
-   // SAFETY: `entries_ptr` holds `entries_len` initialized `RawHeaderBucket`s.
-   let buckets = unsafe { slice::from_raw_parts(map.entries_ptr, map.entries_len) };
-   let mut out = Vec::with_capacity(buckets.len());
-   for bucket in buckets {
+/// Iterates borrowed header `(name, value)` pairs from the host's
+/// `http::HeaderMap` without allocating.
+unsafe fn header_iter(map: &RawHeaderMap) -> impl Iterator<Item = (&str, &str)> + Clone {
+   let buckets = if map.entries_ptr.is_null() || map.entries_len == 0 || map.entries_len > 256 {
+      &[][..]
+   } else {
+      // SAFETY: `entries_ptr` holds `entries_len` initialized `RawHeaderBucket`s.
+      unsafe { slice::from_raw_parts(map.entries_ptr, map.entries_len) }
+   };
+   buckets.iter().filter_map(|bucket| {
       // SAFETY: all buckets come from the host HeaderMap.
-      let Some(name) = (unsafe { header_name(bucket) }) else {
-         continue;
-      };
+      let name = unsafe { header_name(bucket) }?;
       // SAFETY: `bucket.value` is a live `HeaderValue` starting with `Bytes`.
-      let val_bytes = unsafe { read_bytes(&bucket.value) };
-      if let Ok(value) = str::from_utf8(val_bytes) {
-         out.push((name.to_owned(), value.to_owned()));
-      }
-   }
-   out
+      let value = str::from_utf8(unsafe { read_bytes(&bucket.value) }).ok()?;
+      Some((name, value))
+   })
 }
 
 unsafe fn header_name(bucket: &RawHeaderBucket) -> Option<&str> {
@@ -611,14 +659,18 @@ unsafe fn replace_content_length(map: &mut RawHeaderMap, len: usize) {
    }
 }
 
-fn is_multipart_request(headers: &[(String, String)], body: &[u8]) -> bool {
-   headers.iter().any(|(name, value)| {
+/// # Safety
+///
+/// Reads headers from a live `RawHeaderMap`.
+unsafe fn has_multipart_content_type(map: &RawHeaderMap) -> bool {
+   // SAFETY: caller supplies a live `RawHeaderMap`.
+   unsafe { header_iter(map) }.any(|(name, value)| {
       name.eq_ignore_ascii_case("content-type")
          && value
             .trim_start()
             .get(..10)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("multipart/"))
-   }) || (body.starts_with(b"--") && multipart_payload(body).is_some())
+   })
 }
 
 unsafe fn send_detour(self_ptr: *const c_void, req: *mut u8) -> RawPinnedFuture {
@@ -633,15 +685,23 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut u8) -> RawPinnedFuture 
          // SAFETY: `req` is a live owned `TransportRequest` passed by
          // `libdiscord_http`, laid out as `locate` read from `send`.
          let req_ref = unsafe { RawTransportRequest::at(req, installed.request) };
+         // SAFETY: reading live URL and method fields of `req_ref`.
+         let url = unsafe { read_str(req_ref.url) }.unwrap_or_default();
+         // Fast skip non-API calls (CDN media, avatars, emoji, attachments)
+         // before touching headers or request bodies.
+         if api_base(url).is_none() {
+            return;
+         }
+         // SAFETY: reading live session headers without cloning.
+         record_session_refs(url, unsafe { header_iter(req_ref.headers) });
+         let Some(path) = api_path(url) else {
+            return;
+         };
+         // SAFETY: reading live method field of `req_ref`.
+         let method = unsafe { read_method(req_ref.method) };
          let tags = installed.request.body_tags;
          let is_bytes_body =
             req_ref.body.tag == tags.bytes || Some(req_ref.body.tag) == tags.chunked;
-         // SAFETY: reading live fields of `req_ref`.
-         let url = unsafe { read_str(req_ref.url) }
-            .unwrap_or_default()
-            .to_owned();
-         let method = unsafe { read_method(req_ref.method) }.into_owned();
-         let headers = unsafe { read_headers(req_ref.headers) };
          let body = if is_bytes_body {
             // SAFETY: both decoded byte-backed body variants start with a live Bytes.
             unsafe { read_bytes(&req_ref.body.bytes) }
@@ -649,39 +709,57 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut u8) -> RawPinnedFuture 
             &[]
          };
 
-         let action = if is_bytes_body && is_multipart_request(&headers, body) {
-            observe_multipart(&method, &url, &headers, body)
-         } else {
-            observe(&method, &url, &headers, body)
-         };
-         match action {
-            RequestAction::Drop => {
-               // Zeroing `url.len` keeps the host's `String` capacity/pointer
-               // intact so `Url::parse("")` fails cleanly with zero network I/O
-               // and the host drops every owned field with its own allocator.
-               req_ref.url.len = 0;
-               return;
-            },
-            RequestAction::Replace(new_body) if installed.host_alloc.is_some() => {
-               let new_len = new_body.len();
-               if is_bytes_body && !req_ref.body.bytes.vtable.is_null() {
-                  let replacement = make_owned_bytes(new_body);
-                  // SAFETY: these variants both own the leading Bytes.
-                  unsafe { replace_bytes(&mut req_ref.body.bytes, replacement) };
-               } else if req_ref.body.tag == tags.empty {
-                  req_ref.body.bytes = make_owned_bytes(new_body);
-                  req_ref.body.tag = tags.bytes;
-               } else {
+         phoenix_runtime::remote::record_http(
+            &method,
+            path.split('?').next().unwrap_or(path),
+            body.len(),
+         );
+
+         let send_channel = (crate::js::ui::has_send_interceptors()
+            && method.eq_ignore_ascii_case("POST"))
+            .then(|| send_channel_id(path))
+            .flatten();
+         let matched_request = matching_request_hooks(&method, path);
+
+         if send_channel.is_some() || !matched_request.is_empty() {
+            let action = observe_request_body(
+               &method,
+               path,
+               send_channel,
+               &matched_request,
+               req_ref.headers,
+               is_bytes_body,
+               body,
+            );
+            match action {
+               RequestAction::Drop => {
+                  // Zeroing `url.len` keeps the host's `String` capacity/pointer
+                  // intact so `Url::parse("")` fails cleanly with zero network I/O
+                  // and the host drops every owned field with its own allocator.
+                  req_ref.url.len = 0;
                   return;
-               }
-               // SAFETY: request headers are still exclusively owned by this call.
-               unsafe { replace_content_length(req_ref.headers, new_len) };
-            },
-            RequestAction::Pass | RequestAction::Replace(_) => {},
+               },
+               RequestAction::Replace(new_body) if installed.host_alloc.is_some() => {
+                  let new_len = new_body.len();
+                  if is_bytes_body && !req_ref.body.bytes.vtable.is_null() {
+                     let replacement = make_owned_bytes(new_body);
+                     // SAFETY: these variants both own the leading Bytes.
+                     unsafe { replace_bytes(&mut req_ref.body.bytes, replacement) };
+                  } else if req_ref.body.tag == tags.empty {
+                     req_ref.body.bytes = make_owned_bytes(new_body);
+                     req_ref.body.tag = tags.bytes;
+                  } else {
+                     return;
+                  }
+                  // SAFETY: request headers are still exclusively owned by this call.
+                  unsafe { replace_content_length(req_ref.headers, new_len) };
+               },
+               RequestAction::Pass | RequestAction::Replace(_) => {},
+            }
          }
 
-         if installed.responses {
-            watched = watch_response(&method, &url);
+         if installed.poll.is_some() {
+            watched = watch_response(&method, url);
          }
       }))
       .is_err()
@@ -701,12 +779,15 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut u8) -> RawPinnedFuture 
    future
 }
 
-unsafe fn poll_detour(future: *mut c_void, cx: *mut c_void) -> RawPollResult {
+unsafe fn buffered_poll_detour(future: *mut c_void, cx: *mut c_void) -> BufferedResult {
    let installed = INSTALLED
       .get()
-      .expect("poll_detour only runs after INSTALLED is set");
+      .expect("poll detours only run after INSTALLED is set");
+   let Some(Poll::Buffered(poll)) = installed.poll else {
+      unreachable!("the buffered detour is only swapped in for a buffered poll");
+   };
    // SAFETY: forward to original `SendFuture::poll`.
-   let mut result = unsafe { (installed.poll)(future, cx) };
+   let mut result = unsafe { poll(future, cx) };
 
    if result.is_pending() {
       return result;
@@ -714,6 +795,7 @@ unsafe fn poll_detour(future: *mut c_void, cx: *mut c_void) -> RawPollResult {
 
    if let Some(in_flight) = take_response(future.addr() as u64)
       && result.is_ok()
+      && in_flight.has_live_hooks()
       && panic::catch_unwind(AssertUnwindSafe(|| {
          let old_body = if result.body.len == 0 || result.body.ptr.is_null() {
             Vec::new()
@@ -722,14 +804,16 @@ unsafe fn poll_detour(future: *mut c_void, cx: *mut c_void) -> RawPollResult {
             unsafe { slice::from_raw_parts(result.body.ptr, result.body.len) }.to_vec()
          };
          let orig_len = old_body.len();
-         let (new_status, new_body) =
-            run_response_hooks(in_flight, i32::from(result.status), old_body);
+         let (new_status, outcome) =
+            run_response_hooks_shared(in_flight, i32::from(result.status), Arc::new(old_body));
          if let Ok(status) = u16::try_from(new_status) {
             result.status = status;
          }
-         // SAFETY: `result.body` is owned by the Ready response being returned.
-         unsafe {
-            replace_host_vec(&mut result.body, orig_len, &new_body, installed);
+         if let ResponseBody::Replaced(new_body) = outcome {
+            // SAFETY: `result.body` is owned by the Ready response being returned.
+            unsafe {
+               replace_host_vec(&mut result.body, orig_len, &new_body, installed);
+            }
          }
       }))
       .is_err()
@@ -738,6 +822,1047 @@ unsafe fn poll_detour(future: *mut c_void, cx: *mut c_void) -> RawPollResult {
    }
 
    result
+}
+
+unsafe fn streamed_poll_detour(future: *mut c_void, cx: *mut c_void) -> StreamedResult {
+   const PENDING: u64 = u64::MAX;
+   const ERR: u64 = 2;
+   const STREAM_BODY: u64 = 1;
+
+   let installed = INSTALLED
+      .get()
+      .expect("poll detours only run after INSTALLED is set");
+   let Some(Poll::Streamed { poll, status }) = installed.poll else {
+      unreachable!("the streamed detour is only swapped in for a streamed poll");
+   };
+   // SAFETY: forward to original `SendFuture::poll`.
+   let mut result = unsafe { poll(future, cx) };
+   if result.tag == PENDING {
+      return result;
+   }
+   let Some(in_flight) = take_response(future.addr() as u64)
+      .filter(|in_flight| result.tag != ERR && in_flight.has_live_hooks())
+   else {
+      return result;
+   };
+   // SAFETY: `locate` saw `poll` store the `u16` status at `status`, inside the
+   // result.
+   let status = i32::from(unsafe {
+      ptr::from_ref(&result)
+         .byte_add(status)
+         .cast::<u16>()
+         .read_unaligned()
+   });
+   if result.body_kind == STREAM_BODY
+      && !result.body.data.is_null()
+      && !result.body.vtable.is_null()
+   {
+      result.body = body_stream::wrap(result.body, in_flight, status);
+   } else {
+      body_stream::dispatch_detached(in_flight, status, Vec::new());
+   }
+   result
+}
+
+/// A response body stream that collects Discord's chunks, dispatches response
+/// hooks off Discord's Tokio worker threads without blocking `poll_next`, and
+/// yields the final body as one chunk once woken. The status is already
+/// Discord's by then, so hooks change only the body.
+mod body_stream {
+   use std::{
+      collections::VecDeque,
+      ffi::c_void,
+      mem,
+      panic::{self, AssertUnwindSafe},
+      ptr, slice,
+      sync::{
+         Arc, Condvar, Mutex, OnceLock, PoisonError,
+         atomic::{AtomicBool, AtomicPtr, Ordering},
+      },
+      task::{Context, Waker},
+      thread,
+      time::{Duration, Instant},
+   };
+
+   use phoenix_runtime::discord::{
+      InFlight, ResponseBody, ResponseResponder, dispatch_response_hooks, run_response_hooks_shared,
+   };
+
+   use crate::discord::{
+      INSTALLED, RawBytes, RawPinnedFuture, make_owned_bytes, make_owned_bytes_arc,
+   };
+
+   const RESPONSE_HOOK_TIMEOUT: Duration = Duration::from_secs(4);
+
+   /// `Poll<Option<Result<Bytes, Error>>>`.
+   #[repr(C)]
+   struct Item {
+      tag: u64,
+      bytes: RawBytes,
+   }
+   const CHUNK: u64 = 0;
+   const END: u64 = 2;
+   const PENDING: u64 = u64::MAX;
+
+   /// A `dyn Stream` vtable, whose methods are Rust ABI like `poll`.
+   #[repr(C)]
+   struct Vtable {
+      drop: Option<unsafe fn(*mut c_void)>,
+      size: usize,
+      align: usize,
+      poll_next: unsafe fn(*mut c_void, *mut c_void) -> Item,
+      size_hint: unsafe fn(*const c_void) -> (usize, Option<usize>),
+   }
+
+   struct HookJobState {
+      waker: Option<Waker>,
+      result: Option<ResponseBody>,
+      settled: bool,
+   }
+
+   struct HookJob {
+      state: Mutex<HookJobState>,
+      finished: AtomicBool,
+   }
+
+   impl HookJob {
+      fn new(waker: Waker) -> Arc<Self> {
+         Arc::new(Self {
+            state: Mutex::new(HookJobState {
+               waker: Some(waker),
+               result: None,
+               settled: false,
+            }),
+            finished: AtomicBool::new(false),
+         })
+      }
+
+      fn is_finished(&self) -> bool {
+         self.finished.load(Ordering::Acquire)
+      }
+
+      fn finish_if_pending(&self, outcome: ResponseBody) -> bool {
+         let (completed, waker) = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.settled {
+               (false, None)
+            } else {
+               state.settled = true;
+               state.result = Some(outcome);
+               self.finished.store(true, Ordering::Release);
+               (true, state.waker.take())
+            }
+         };
+         if let Some(waker) = waker
+            && panic::catch_unwind(AssertUnwindSafe(move || waker.wake())).is_err()
+         {
+            log::error!("discord desktop: response waker panicked");
+         }
+         completed
+      }
+
+      fn cancel(&self) {
+         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+         state.settled = true;
+         state.waker = None;
+         state.result = None;
+         self.finished.store(true, Ordering::Release);
+         mem::drop(state);
+      }
+
+      fn poll_result(&self, cx: *mut c_void) -> Option<ResponseBody> {
+         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+         if let Some(outcome) = state.result.take() {
+            return Some(outcome);
+         }
+         if !state.settled && !cx.is_null() {
+            // SAFETY: Discord passes a live `&mut std::task::Context<'_>` to `poll_next`.
+            let waker = unsafe { &*cx.cast::<Context<'_>>() }.waker();
+            match &mut state.waker {
+               Some(existing) => existing.clone_from(waker),
+               None => state.waker = Some(waker.clone()),
+            }
+         }
+         None
+      }
+   }
+
+   enum HookWork {
+      Tracked {
+         in_flight: InFlight,
+         status: i32,
+         body: Arc<Vec<u8>>,
+         job: Arc<HookJob>,
+         deadline: Instant,
+      },
+      Detached {
+         in_flight: InFlight,
+         status: i32,
+         body: Arc<Vec<u8>>,
+      },
+   }
+
+   struct HookDispatcher {
+      queue: Mutex<VecDeque<HookWork>>,
+      wake: Condvar,
+   }
+
+   impl HookDispatcher {
+      fn global() -> &'static Self {
+         static DISPATCHER: OnceLock<HookDispatcher> = OnceLock::new();
+         DISPATCHER.get_or_init(|| Self {
+            queue: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+         })
+      }
+
+      fn ensure_started() -> Option<&'static Self> {
+         static READY: AtomicBool = AtomicBool::new(false);
+         static START_LOCK: Mutex<()> = Mutex::new(());
+         let dispatcher = Self::global();
+         if READY.load(Ordering::Acquire) {
+            return Some(dispatcher);
+         }
+         let _guard = START_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+         if READY.load(Ordering::Acquire) {
+            return Some(dispatcher);
+         }
+         match thread::Builder::new()
+            .name("phoenix-resp".to_owned())
+            .spawn(move || dispatcher.run_loop())
+         {
+            Ok(_) => {
+               READY.store(true, Ordering::Release);
+               Some(dispatcher)
+            },
+            Err(err) => {
+               log::error!("discord desktop: response dispatcher spawn failed: {err}");
+               None
+            },
+         }
+      }
+
+      fn push(&self, work: HookWork) {
+         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+         queue.push_back(work);
+         mem::drop(queue);
+         self.wake.notify_one();
+      }
+
+      fn run_loop(&self) {
+         loop {
+            let work = {
+               let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+               loop {
+                  if let Some(work) = queue.pop_front() {
+                     break work;
+                  }
+                  queue = self
+                     .wake
+                     .wait(queue)
+                     .unwrap_or_else(PoisonError::into_inner);
+               }
+            };
+            match work {
+               HookWork::Tracked {
+                  in_flight,
+                  status,
+                  body,
+                  job,
+                  deadline,
+               } => {
+                  if job.is_finished() {
+                     continue;
+                  }
+                  let method = in_flight.method().to_owned();
+                  let path = in_flight.path().to_owned();
+                  if Instant::now() >= deadline {
+                     if job.finish_if_pending(ResponseBody::Unchanged) {
+                        log::warn!(
+                           "discord onResponse: {method} {path} timed out, delivering original"
+                        );
+                     }
+                     continue;
+                  }
+                  let done_job = Arc::clone(&job);
+                  let responder = ResponseResponder::new(status, move |_status, outcome| {
+                     let _ = done_job.finish_if_pending(outcome);
+                  });
+                  let ran = panic::catch_unwind(AssertUnwindSafe(move || {
+                     dispatch_response_hooks(in_flight, status, body, responder);
+                  }));
+                  if ran.is_err() {
+                     log::error!("discord desktop: response hook dispatch panicked");
+                     let _ = job.finish_if_pending(ResponseBody::Unchanged);
+                  } else if !job.is_finished() {
+                     TimeoutQueue::schedule(deadline, method, path, job);
+                  }
+               },
+               HookWork::Detached {
+                  in_flight,
+                  status,
+                  body,
+               } => {
+                  let responder = ResponseResponder::new(status, |_status, _outcome| {});
+                  if panic::catch_unwind(AssertUnwindSafe(move || {
+                     dispatch_response_hooks(in_flight, status, body, responder);
+                  }))
+                  .is_err()
+                  {
+                     log::error!("discord desktop: detached response hook panicked");
+                  }
+               },
+            }
+         }
+      }
+   }
+
+   struct TimeoutEntry {
+      deadline: Instant,
+      method: String,
+      path: String,
+      job: Arc<HookJob>,
+   }
+
+   struct TimeoutQueue {
+      entries: Mutex<Vec<TimeoutEntry>>,
+      wake: Condvar,
+   }
+
+   impl TimeoutQueue {
+      fn global() -> &'static Self {
+         static QUEUE: OnceLock<TimeoutQueue> = OnceLock::new();
+         QUEUE.get_or_init(|| Self {
+            entries: Mutex::new(Vec::new()),
+            wake: Condvar::new(),
+         })
+      }
+
+      fn ensure_started() -> Option<&'static Self> {
+         static READY: AtomicBool = AtomicBool::new(false);
+         static START_LOCK: Mutex<()> = Mutex::new(());
+         let queue = Self::global();
+         if READY.load(Ordering::Acquire) {
+            return Some(queue);
+         }
+         let _guard = START_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+         if READY.load(Ordering::Acquire) {
+            return Some(queue);
+         }
+         match thread::Builder::new()
+            .name("phoenix-resp-timer".to_owned())
+            .spawn(move || queue.run_loop())
+         {
+            Ok(_) => {
+               READY.store(true, Ordering::Release);
+               Some(queue)
+            },
+            Err(err) => {
+               log::error!("discord desktop: response timer spawn failed: {err}");
+               None
+            },
+         }
+      }
+
+      fn schedule(deadline: Instant, method: String, path: String, job: Arc<HookJob>) {
+         let Some(queue) = Self::ensure_started() else {
+            let _ = job.finish_if_pending(ResponseBody::Unchanged);
+            return;
+         };
+         let mut entries = queue.entries.lock().unwrap_or_else(PoisonError::into_inner);
+         entries.push(TimeoutEntry {
+            deadline,
+            method,
+            path,
+            job,
+         });
+         mem::drop(entries);
+         queue.wake.notify_one();
+      }
+
+      fn run_loop(&self) {
+         loop {
+            let expired = {
+               let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+               loop {
+                  entries.retain(|entry| !entry.job.is_finished());
+                  let now = Instant::now();
+                  let mut ready = Vec::new();
+                  let mut next_deadline: Option<Instant> = None;
+                  let mut idx = 0;
+                  while idx < entries.len() {
+                     if entries[idx].deadline <= now {
+                        ready.push(entries.swap_remove(idx));
+                     } else {
+                        next_deadline = Some(next_deadline.map_or(entries[idx].deadline, |prev| {
+                           prev.min(entries[idx].deadline)
+                        }));
+                        idx += 1;
+                     }
+                  }
+                  if !ready.is_empty() {
+                     break ready;
+                  }
+                  entries = match next_deadline {
+                     Some(deadline) => {
+                        let wait = deadline.saturating_duration_since(now);
+                        let (guard, _) = self
+                           .wake
+                           .wait_timeout(entries, wait)
+                           .unwrap_or_else(PoisonError::into_inner);
+                        guard
+                     },
+                     None => self
+                        .wake
+                        .wait(entries)
+                        .unwrap_or_else(PoisonError::into_inner),
+                  };
+               }
+            };
+            for entry in expired {
+               let _ = panic::catch_unwind(AssertUnwindSafe(move || {
+                  if entry.job.finish_if_pending(ResponseBody::Unchanged) {
+                     log::warn!(
+                        "discord onResponse: {} {} timed out, delivering original",
+                        entry.method,
+                        entry.path
+                     );
+                  }
+               }));
+            }
+         }
+      }
+   }
+
+   enum State {
+      Collecting {
+         body: Vec<u8>,
+         in_flight: Option<InFlight>,
+      },
+      RunningHooks {
+         pending: Arc<HookJob>,
+         original: Arc<Vec<u8>>,
+      },
+      Done,
+   }
+
+   struct Wrapped {
+      inner: RawPinnedFuture,
+      status: i32,
+      state: State,
+   }
+
+   // Size 0 keeps Discord from freeing the box with its allocator, `drop`
+   // frees it with ours.
+   static VTABLE: Vtable = Vtable {
+      drop: Some(drop),
+      size: 0,
+      align: 1,
+      poll_next,
+      size_hint,
+   };
+
+   pub fn wrap(inner: RawPinnedFuture, in_flight: InFlight, status: i32) -> RawPinnedFuture {
+      let wrapped = Box::new(Wrapped {
+         inner,
+         status,
+         state: State::Collecting {
+            body: Vec::new(),
+            in_flight: Some(in_flight),
+         },
+      });
+      RawPinnedFuture {
+         data: Box::into_raw(wrapped).cast(),
+         vtable: (&raw const VTABLE).cast(),
+      }
+   }
+
+   pub fn dispatch_detached(in_flight: InFlight, status: i32, body: Vec<u8>) {
+      if let Some(dispatcher) = HookDispatcher::ensure_started() {
+         dispatcher.push(HookWork::Detached {
+            in_flight,
+            status,
+            body: Arc::new(body),
+         });
+      }
+   }
+
+   const fn inner_vtable(wrapped: &Wrapped) -> &'static Vtable {
+      // SAFETY: `inner` is Discord's own body stream, whose vtable has this
+      // layout.
+      unsafe { &*wrapped.inner.vtable.cast::<Vtable>() }
+   }
+
+   fn drop_chunk(item: Item) {
+      let bytes = item.bytes;
+      if !bytes.vtable.is_null() {
+         // SAFETY: the chunk is ours to drop, once, through its own vtable.
+         unsafe { ((*bytes.vtable).drop)(bytes.data.into_inner(), bytes.ptr, bytes.len) };
+      }
+   }
+
+   const fn end() -> Item {
+      Item {
+         tag: END,
+         bytes: RawBytes {
+            vtable: ptr::null(),
+            ptr: ptr::null(),
+            len: 0,
+            data: AtomicPtr::new(ptr::null_mut()),
+         },
+      }
+   }
+
+   const fn pending_item() -> Item {
+      Item {
+         tag: PENDING,
+         bytes: RawBytes {
+            vtable: ptr::null(),
+            ptr: ptr::null(),
+            len: 0,
+            data: AtomicPtr::new(ptr::null_mut()),
+         },
+      }
+   }
+
+   fn chunk_or_end(outcome: ResponseBody, original: Arc<Vec<u8>>) -> Item {
+      match outcome {
+         ResponseBody::Unchanged => {
+            if original.is_empty() {
+               end()
+            } else {
+               Item {
+                  tag: CHUNK,
+                  bytes: make_owned_bytes_arc(original),
+               }
+            }
+         },
+         ResponseBody::Replaced(body) => {
+            if body.is_empty() {
+               end()
+            } else {
+               Item {
+                  tag: CHUNK,
+                  bytes: make_owned_bytes(body),
+               }
+            }
+         },
+      }
+   }
+
+   unsafe fn poll_next(this: *mut c_void, cx: *mut c_void) -> Item {
+      // SAFETY: Discord polls the box `wrap` made.
+      let wrapped = unsafe { &mut *this.cast::<Wrapped>() };
+      match &mut wrapped.state {
+         State::Done => return end(),
+         State::RunningHooks { pending, .. } => {
+            let Some(outcome) = pending.poll_result(cx) else {
+               return pending_item();
+            };
+            let State::RunningHooks { original, .. } = mem::replace(&mut wrapped.state, State::Done)
+            else {
+               unreachable!();
+            };
+            return chunk_or_end(outcome, original);
+         },
+         State::Collecting { .. } => {},
+      }
+
+      loop {
+         // SAFETY: the inner stream is polled with Discord's own context.
+         let item = unsafe { (inner_vtable(wrapped).poll_next)(wrapped.inner.data, cx) };
+         match item.tag {
+            CHUNK => {
+               let bytes = &item.bytes;
+               if bytes.len > 0
+                  && !bytes.ptr.is_null()
+                  && let State::Collecting { body, .. } = &mut wrapped.state
+               {
+                  // SAFETY: a chunk's `Bytes` holds `len` bytes at `ptr`.
+                  body.extend_from_slice(unsafe { slice::from_raw_parts(bytes.ptr, bytes.len) });
+               }
+               drop_chunk(item);
+            },
+            END => {
+               let State::Collecting { body, in_flight } =
+                  mem::replace(&mut wrapped.state, State::Done)
+               else {
+                  return end();
+               };
+               let original = Arc::new(body);
+               let Some(in_flight) = in_flight.filter(InFlight::has_live_hooks) else {
+                  return chunk_or_end(ResponseBody::Unchanged, original);
+               };
+               if cx.is_null() {
+                  let status = wrapped.status;
+                  let body_for_hooks = Arc::clone(&original);
+                  let outcome = panic::catch_unwind(AssertUnwindSafe(move || {
+                     run_response_hooks_shared(in_flight, status, body_for_hooks).1
+                  }))
+                  .unwrap_or(ResponseBody::Unchanged);
+                  return chunk_or_end(outcome, original);
+               }
+               let Some(dispatcher) = HookDispatcher::ensure_started() else {
+                  return chunk_or_end(ResponseBody::Unchanged, original);
+               };
+               // SAFETY: Discord passes a live `&mut std::task::Context<'_>` to `poll_next`.
+               let waker = unsafe { &*cx.cast::<Context<'_>>() }.waker().clone();
+               let job = HookJob::new(waker);
+               wrapped.state = State::RunningHooks {
+                  pending: Arc::clone(&job),
+                  original: Arc::clone(&original),
+               };
+               dispatcher.push(HookWork::Tracked {
+                  in_flight,
+                  status: wrapped.status,
+                  body: original,
+                  job,
+                  deadline: Instant::now() + RESPONSE_HOOK_TIMEOUT,
+               });
+               return pending_item();
+            },
+            PENDING => return item,
+            _ => {
+               wrapped.state = State::Done;
+               return item;
+            },
+         }
+      }
+   }
+
+   const unsafe fn size_hint(_this: *const c_void) -> (usize, Option<usize>) {
+      (0, None)
+   }
+
+   unsafe fn drop(this: *mut c_void) {
+      // SAFETY: `this` is the box `wrap` leaked, dropped once.
+      let mut wrapped = unsafe { Box::from_raw(this.cast::<Wrapped>()) };
+      match mem::replace(&mut wrapped.state, State::Done) {
+         State::Collecting {
+            body,
+            in_flight: Some(in_flight),
+         } => {
+            // Discord drops bodies it never reads, like a DELETE's 204, so the
+            // hooks still see the response off Tokio's thread.
+            if in_flight.has_live_hooks() {
+               dispatch_detached(in_flight, wrapped.status, body);
+            }
+         },
+         State::RunningHooks { pending, .. } => {
+            pending.cancel();
+         },
+         State::Collecting {
+            in_flight: None, ..
+         }
+         | State::Done => {},
+      }
+      if !wrapped.inner.vtable.is_null() && !wrapped.inner.data.is_null() {
+         let vtable = inner_vtable(&wrapped);
+         if let Some(drop_inner) = vtable.drop {
+            // SAFETY: drops Discord's stream in place, once.
+            unsafe { drop_inner(wrapped.inner.data) };
+         }
+         if vtable.size > 0
+            && vtable.align.is_power_of_two()
+            && let Some(dealloc) = INSTALLED.get().and_then(|inst| inst.host_dealloc)
+         {
+            // SAFETY: Discord boxed the stream with its own allocator at this
+            // size and alignment.
+            unsafe { dealloc(wrapped.inner.data.cast(), vtable.size, vtable.align) };
+         }
+      }
+   }
+
+   #[cfg(test)]
+   mod tests {
+      use std::{
+         collections::VecDeque,
+         sync::atomic::AtomicUsize,
+         task::Wake,
+      };
+
+      use super::*;
+      use crate::discord::read_bytes;
+
+      struct FakeStream {
+         items: VecDeque<Item>,
+         dropped: bool,
+      }
+
+      unsafe fn fake_poll(this: *mut c_void, _cx: *mut c_void) -> Item {
+         let state = unsafe { &mut *this.cast::<FakeStream>() };
+         state.items.pop_front().unwrap_or_else(end)
+      }
+
+      unsafe fn fake_drop(this: *mut c_void) {
+         let state = unsafe { &mut *this.cast::<FakeStream>() };
+         state.dropped = true;
+      }
+
+      static FAKE_VTBL: Vtable = Vtable {
+         drop: Some(fake_drop),
+         size: 0,
+         align: 1,
+         poll_next: fake_poll,
+         size_hint,
+      };
+
+      static NO_DROP_VTBL: Vtable = Vtable {
+         drop: None,
+         size: 0,
+         align: 1,
+         poll_next: fake_poll,
+         size_hint,
+      };
+
+      struct CountWaker {
+         wakes: AtomicUsize,
+      }
+
+      impl Wake for CountWaker {
+         fn wake(self: Arc<Self>) {
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+         }
+
+         fn wake_by_ref(self: &Arc<Self>) {
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+         }
+      }
+
+      fn make_counting_waker() -> (Arc<CountWaker>, Waker) {
+         let counter = Arc::new(CountWaker {
+            wakes: AtomicUsize::new(0),
+         });
+         let waker = Waker::from(Arc::clone(&counter));
+         (counter, waker)
+      }
+
+      #[test]
+      fn collects_chunks_and_yields_single_body_then_end() {
+         let mut fake = FakeStream {
+            items: VecDeque::from([
+               Item {
+                  tag: CHUNK,
+                  bytes: make_owned_bytes(b"hello ".to_vec()),
+               },
+               Item {
+                  tag: PENDING,
+                  bytes: end().bytes,
+               },
+               Item {
+                  tag: CHUNK,
+                  bytes: make_owned_bytes(b"world".to_vec()),
+               },
+               end(),
+            ]),
+            dropped: false,
+         };
+         let wrapped = Box::into_raw(Box::new(Wrapped {
+            inner: RawPinnedFuture {
+               data: (&raw mut fake).cast(),
+               vtable: (&raw const FAKE_VTBL).cast(),
+            },
+            status: 200,
+            state: State::Collecting {
+               body: Vec::new(),
+               in_flight: None,
+            },
+         }))
+         .cast::<c_void>();
+
+         unsafe {
+            assert_eq!(poll_next(wrapped, ptr::null_mut()).tag, PENDING);
+            let merged = poll_next(wrapped, ptr::null_mut());
+            assert_eq!(merged.tag, CHUNK);
+            assert_eq!(read_bytes(&merged.bytes), b"hello world");
+            drop_chunk(merged);
+            assert_eq!(poll_next(wrapped, ptr::null_mut()).tag, END);
+            drop(wrapped);
+         }
+         assert!(fake.dropped);
+      }
+
+      #[test]
+      fn error_clears_partial_body_and_null_drop_vtable_is_safe() {
+         let mut fake = FakeStream {
+            items: VecDeque::from([
+               Item {
+                  tag: CHUNK,
+                  bytes: make_owned_bytes(b"partial".to_vec()),
+               },
+               Item {
+                  tag: 1,
+                  bytes: end().bytes,
+               },
+            ]),
+            dropped: false,
+         };
+         let wrapped = Box::into_raw(Box::new(Wrapped {
+            inner: RawPinnedFuture {
+               data: (&raw mut fake).cast(),
+               vtable: (&raw const NO_DROP_VTBL).cast(),
+            },
+            status: 200,
+            state: State::Collecting {
+               body: Vec::new(),
+               in_flight: None,
+            },
+         }))
+         .cast::<c_void>();
+
+         unsafe {
+            let err = poll_next(wrapped, ptr::null_mut());
+            assert_eq!(err.tag, 1);
+            assert!(
+               matches!((*wrapped.cast::<Wrapped>()).state, State::Done),
+               "error must discard partial chunks and suppress drop-time hooks"
+            );
+            assert_eq!(poll_next(wrapped, ptr::null_mut()).tag, END);
+            drop(wrapped);
+         }
+         assert!(!fake.dropped);
+      }
+
+      #[test]
+      fn poll_next_is_non_blocking_and_wakes_waker_on_completion() {
+         let mut fake = FakeStream {
+            items: VecDeque::new(),
+            dropped: false,
+         };
+         let (counter, waker) = make_counting_waker();
+         let mut cx = Context::from_waker(&waker);
+         let job = HookJob::new(waker.clone());
+         let original = Arc::new(b"original".to_vec());
+         let wrapped = Box::into_raw(Box::new(Wrapped {
+            inner: RawPinnedFuture {
+               data: (&raw mut fake).cast(),
+               vtable: (&raw const FAKE_VTBL).cast(),
+            },
+            status: 200,
+            state: State::RunningHooks {
+               pending: Arc::clone(&job),
+               original,
+            },
+         }))
+         .cast::<c_void>();
+
+         unsafe {
+            // While hooks are still in flight, poll_next returns PENDING immediately.
+            assert_eq!(poll_next(wrapped, (&raw mut cx).cast()).tag, PENDING);
+            assert_eq!(counter.wakes.load(Ordering::SeqCst), 0);
+
+            // Background worker finishes with rewritten body and wakes the waker.
+            assert!(job.finish_if_pending(ResponseBody::Replaced(b"rewritten".to_vec())));
+            assert_eq!(counter.wakes.load(Ordering::SeqCst), 1);
+
+            // Re-poll yields the rewritten body once, then END.
+            let chunk = poll_next(wrapped, (&raw mut cx).cast());
+            assert_eq!(chunk.tag, CHUNK);
+            assert_eq!(read_bytes(&chunk.bytes), b"rewritten");
+            drop_chunk(chunk);
+            assert_eq!(poll_next(wrapped, (&raw mut cx).cast()).tag, END);
+            drop(wrapped);
+         }
+         assert!(fake.dropped);
+      }
+
+      #[test]
+      fn hook_job_replaces_waker_and_ignores_late_timeout_after_poll() {
+         let (c1, w1) = make_counting_waker();
+         let job = HookJob::new(w1);
+
+         // Re-polling with a fresh waker before completion replaces the stored waker.
+         let (c2, w2) = make_counting_waker();
+         let mut cx = Context::from_waker(&w2);
+         assert!(job.poll_result((&raw mut cx).cast()).is_none());
+
+         assert!(job.finish_if_pending(ResponseBody::Replaced(b"ok".to_vec())));
+         assert_eq!(c1.wakes.load(Ordering::SeqCst), 0);
+         assert_eq!(c2.wakes.load(Ordering::SeqCst), 1);
+
+         let outcome = job
+            .poll_result((&raw mut cx).cast())
+            .expect("completed job must yield result");
+         assert!(matches!(outcome, ResponseBody::Replaced(ref bytes) if bytes == b"ok"));
+
+         // A timeout firing after poll_result consumed the result must not settle again.
+         assert!(!job.finish_if_pending(ResponseBody::Unchanged));
+         assert_eq!(c2.wakes.load(Ordering::SeqCst), 1);
+         assert!(job.poll_result((&raw mut cx).cast()).is_none());
+      }
+
+      #[test]
+      fn poll_next_unchanged_reuses_original_arc_without_copying() {
+         let mut fake = FakeStream {
+            items: VecDeque::new(),
+            dropped: false,
+         };
+         let (counter, waker) = make_counting_waker();
+         let mut cx = Context::from_waker(&waker);
+         let job = HookJob::new(waker.clone());
+         let original = Arc::new(b"same-bytes".to_vec());
+         let original_ptr = original.as_ptr();
+         let wrapped = Box::into_raw(Box::new(Wrapped {
+            inner: RawPinnedFuture {
+               data: (&raw mut fake).cast(),
+               vtable: (&raw const FAKE_VTBL).cast(),
+            },
+            status: 200,
+            state: State::RunningHooks {
+               pending: Arc::clone(&job),
+               original,
+            },
+         }))
+         .cast::<c_void>();
+
+         unsafe {
+            assert!(job.finish_if_pending(ResponseBody::Unchanged));
+            assert_eq!(counter.wakes.load(Ordering::SeqCst), 1);
+            let chunk = poll_next(wrapped, (&raw mut cx).cast());
+            assert_eq!(chunk.tag, CHUNK);
+            assert_eq!(chunk.bytes.ptr, original_ptr);
+            assert_eq!(read_bytes(&chunk.bytes), b"same-bytes");
+            drop_chunk(chunk);
+            assert_eq!(poll_next(wrapped, (&raw mut cx).cast()).tag, END);
+            drop(wrapped);
+         }
+         assert!(fake.dropped);
+      }
+
+      #[test]
+      fn drop_while_pending_cancels_cleanly_and_drops_inner_stream() {
+         let mut fake = FakeStream {
+            items: VecDeque::new(),
+            dropped: false,
+         };
+         let (counter, waker) = make_counting_waker();
+         let mut cx = Context::from_waker(&waker);
+         let job = HookJob::new(waker.clone());
+         let wrapped = Box::into_raw(Box::new(Wrapped {
+            inner: RawPinnedFuture {
+               data: (&raw mut fake).cast(),
+               vtable: (&raw const FAKE_VTBL).cast(),
+            },
+            status: 200,
+            state: State::RunningHooks {
+               pending: Arc::clone(&job),
+               original: Arc::new(b"pending".to_vec()),
+            },
+         }))
+         .cast::<c_void>();
+
+         unsafe {
+            assert_eq!(poll_next(wrapped, (&raw mut cx).cast()).tag, PENDING);
+            // Drop stream before the background worker completes.
+            drop(wrapped);
+         }
+         assert!(fake.dropped);
+         assert!(job.is_finished());
+
+         // Late completion from worker must be ignored and must not wake dead task.
+         assert!(!job.finish_if_pending(ResponseBody::Replaced(b"late".to_vec())));
+         assert_eq!(counter.wakes.load(Ordering::SeqCst), 0);
+
+         // Polling a cancelled job does not retain a new waker.
+         assert!(job.poll_result((&raw mut cx).cast()).is_none());
+         assert!(
+            job.state
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .waker
+               .is_none()
+         );
+      }
+
+      #[test]
+      fn end_dispatches_non_blocking_and_wakes_with_real_in_flight() {
+         struct HookGuard(u64);
+         impl Drop for HookGuard {
+            fn drop(&mut self) {
+               phoenix_runtime::discord::remove_response_hook(self.0);
+            }
+         }
+
+         let mut fake = FakeStream {
+            items: VecDeque::from([
+               Item {
+                  tag: CHUNK,
+                  bytes: make_owned_bytes(b"payload".to_vec()),
+               },
+               end(),
+            ]),
+            dropped: false,
+         };
+         let hook_id = 990_001;
+         phoenix_runtime::discord::add_response_hook(
+            hook_id,
+            "body-stream-test".to_owned(),
+            phoenix_runtime::discord::RequestFilter {
+               method: Some("GET".to_owned()),
+               path_prefix: Some("/body-stream-test".to_owned()),
+               path_suffix: None,
+               path_includes: None,
+            },
+         );
+         let _guard = HookGuard(hook_id);
+         let in_flight = phoenix_runtime::discord::watch_response(
+            "GET",
+            "https://discord.com/api/v9/body-stream-test",
+         )
+         .expect("watched response");
+
+         let (counter, waker) = make_counting_waker();
+         let mut cx = Context::from_waker(&waker);
+         let wrapped = wrap(
+            RawPinnedFuture {
+               data: (&raw mut fake).cast(),
+               vtable: (&raw const FAKE_VTBL).cast(),
+            },
+            in_flight,
+            200,
+         );
+
+         unsafe {
+            assert_eq!(poll_next(wrapped.data, (&raw mut cx).cast()).tag, PENDING);
+            let start = Instant::now();
+            while counter.wakes.load(Ordering::SeqCst) == 0 {
+               assert!(
+                  start.elapsed() < Duration::from_secs(2),
+                  "waker was never woken after background dispatch"
+               );
+               thread::sleep(Duration::from_millis(2));
+            }
+            let chunk = poll_next(wrapped.data, (&raw mut cx).cast());
+            assert_eq!(chunk.tag, CHUNK);
+            assert_eq!(read_bytes(&chunk.bytes), b"payload");
+            drop_chunk(chunk);
+            assert_eq!(poll_next(wrapped.data, (&raw mut cx).cast()).tag, END);
+            drop(wrapped.data);
+         }
+         assert!(fake.dropped);
+      }
+
+      #[test]
+      fn timeout_queue_wakes_pending_job_with_original_body() {
+         let (counter, waker) = make_counting_waker();
+         let job = HookJob::new(waker);
+         TimeoutQueue::schedule(
+            Instant::now() + Duration::from_millis(25),
+            "GET".to_owned(),
+            "/timeout-test".to_owned(),
+            Arc::clone(&job),
+         );
+         let start = Instant::now();
+         while counter.wakes.load(Ordering::SeqCst) == 0 {
+            assert!(
+               start.elapsed() < Duration::from_secs(2),
+               "timeout queue did not wake pending hook job"
+            );
+            thread::sleep(Duration::from_millis(2));
+         }
+         assert_eq!(job.poll_result(ptr::null_mut()), Some(ResponseBody::Unchanged));
+      }
+   }
 }
 
 /// Replaces `vec`'s contents with `new_body` while staying 100% compatible
@@ -807,94 +1932,76 @@ pub fn send_channel_id(path: &str) -> Option<&str> {
 
 /// Desktop has no composer hook, so `phoenix.messages.onSend` runs on the
 /// request that posts a message, before the shared request hooks.
-fn observe(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> RequestAction {
-   let channel = api_path(url)
-      .filter(|_| method.eq_ignore_ascii_case("POST"))
-      .and_then(send_channel_id);
-   let sent = channel.map_or(RequestAction::Pass, |channel| {
-      phoenix_runtime::engine().map_or(RequestAction::Pass, |engine| {
-         crate::js::ui::intercept_send_body(&engine, channel, body)
-      })
-   });
+fn observe_matched(
+   method: &str,
+   path: &str,
+   send_channel: Option<&str>,
+   matched_request: &[u64],
+   body: &[u8],
+) -> RequestAction {
+   let sent = send_channel
+      .filter(|_| crate::js::ui::has_send_interceptors())
+      .map_or(RequestAction::Pass, |channel| {
+         phoenix_runtime::engine().map_or(RequestAction::Pass, |engine| {
+            crate::js::ui::intercept_send_body(&engine, channel, body)
+         })
+      });
    match sent {
-      RequestAction::Pass => observe_request(method, url, headers, body),
+      RequestAction::Pass if matched_request.is_empty() => RequestAction::Pass,
+      RequestAction::Pass => phoenix_runtime::intercept_request(matched_request, method, path, body),
       RequestAction::Drop => RequestAction::Drop,
-      RequestAction::Replace(sent) => match observe_request(method, url, headers, &sent) {
-         RequestAction::Pass => RequestAction::Replace(sent),
-         hooked => hooked,
+      RequestAction::Replace(sent) if matched_request.is_empty() => RequestAction::Replace(sent),
+      RequestAction::Replace(sent) => {
+         match phoenix_runtime::intercept_request(matched_request, method, path, &sent) {
+            RequestAction::Pass => RequestAction::Replace(sent),
+            hooked => hooked,
+         }
       },
    }
 }
 
 fn multipart_payload(body: &[u8]) -> Option<Range<usize>> {
-   let opening = body.get(..body.len().min(256))?;
-   let boundary_end = opening.windows(2).position(|line| line == b"\r\n")?;
-   let boundary = opening[..boundary_end].strip_prefix(b"--")?;
-   if boundary.is_empty() || !boundary.iter().all(u8::is_ascii_graphic) {
-      return None;
-   }
-   let mut marker = b"\r\n--".to_vec();
-   marker.extend_from_slice(boundary);
-   let mut start = boundary_end + 2;
-   loop {
-      let header_end = start
-         + body
-            .get(start..)?
-            .get(..(body.len() - start).min(8192))?
-            .windows(4)
-            .position(|end| end == b"\r\n\r\n")?;
-      let payload_start = header_end + 4;
-      let tail = body.get(payload_start..)?;
-      let delimiter = tail
-         .windows(marker.len())
-         .enumerate()
-         .find_map(|(offset, window)| {
-            (window == marker
-               && matches!(
-                  tail.get(offset + marker.len()..offset + marker.len() + 2),
-                  Some(b"--" | b"\r\n")
-               ))
-            .then_some(offset)
-         })?;
-      let header = String::from_utf8_lossy(body.get(start..header_end)?);
-      let is_payload = header.lines().any(|line| {
-         line.split_once(':').is_some_and(|(name, value)| {
-            name.eq_ignore_ascii_case("content-disposition")
-               && value.split(';').skip(1).any(|field| {
-                  field.split_once('=').is_some_and(|(key, val)| {
-                     key.trim().eq_ignore_ascii_case("name")
-                        && matches!(val.trim(), "\"payload_json\"" | "payload_json")
-                  })
-               })
-         })
-      });
-      if is_payload {
-         return Some(payload_start..payload_start + delimiter);
-      }
-      let after_marker = payload_start + delimiter + marker.len();
-      if body.get(after_marker..after_marker + 2)? != b"\r\n" {
-         return None;
-      }
-      start = after_marker + 2;
-   }
+   phoenix_runtime::discord::multipart_payload(body)
 }
 
-fn observe_multipart(
+fn observe_request_body(
    method: &str,
-   url: &str,
-   headers: &[(String, String)],
+   path: &str,
+   send_channel: Option<&str>,
+   matched_request: &[u64],
+   headers: &RawHeaderMap,
+   is_bytes_body: bool,
    body: &[u8],
 ) -> RequestAction {
-   let Some(payload) = (method.eq_ignore_ascii_case("POST")
-      || method.eq_ignore_ascii_case("PATCH"))
-   .then(|| multipart_payload(body))
-   .flatten() else {
-      return match observe_request(method, url, headers, &[]) {
+   if !is_bytes_body {
+      return observe_matched(method, path, send_channel, matched_request, body);
+   }
+   // SAFETY: `headers` is a live `RawHeaderMap` owned by the outgoing request.
+   let multipart_header = unsafe { has_multipart_content_type(headers) };
+   let is_post_or_patch =
+      method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("PATCH");
+   let (is_multipart, payload) = if multipart_header {
+      (true, is_post_or_patch.then(|| multipart_payload(body)).flatten())
+   } else if body.starts_with(b"--") {
+      let found = multipart_payload(body);
+      (found.is_some(), is_post_or_patch.then_some(found).flatten())
+   } else {
+      (false, None)
+   };
+
+   if !is_multipart {
+      return observe_matched(method, path, send_channel, matched_request, body);
+   }
+   let Some(payload) = payload else {
+      if matched_request.is_empty() {
+         return RequestAction::Pass;
+      }
+      return match phoenix_runtime::intercept_request(matched_request, method, path, &[]) {
          RequestAction::Drop => RequestAction::Drop,
          _ => RequestAction::Pass,
       };
    };
-   match observe(method, url, headers, &body[payload.clone()]) {
+   match observe_matched(method, path, send_channel, matched_request, &body[payload.clone()]) {
       RequestAction::Replace(json) => {
          let mut rewritten = Vec::with_capacity(body.len() - payload.len() + json.len());
          rewritten.extend_from_slice(&body[..payload.start]);

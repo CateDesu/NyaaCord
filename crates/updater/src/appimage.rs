@@ -385,10 +385,26 @@ fn query_appimage_offset(path: &Path) -> Result<u64, Error> {
       });
    }
 
-   let mut child = cmd.spawn().map_err(|source| Error::InvalidAppImage {
-      path: path.to_path_buf(),
-      reason: format!("failed to run --appimage-offset: {source}"),
-   })?;
+   let mut child = {
+      let mut attempt = 0_u8;
+      loop {
+         match cmd.spawn() {
+            Ok(child) => break child,
+            Err(source)
+               if source.raw_os_error() == Some(libc::ETXTBSY) && attempt < 5 =>
+            {
+               attempt += 1;
+               thread::sleep(Duration::from_millis(20));
+            },
+            Err(source) => {
+               return Err(Error::InvalidAppImage {
+                  path: path.to_path_buf(),
+                  reason: format!("failed to run --appimage-offset: {source}"),
+               });
+            },
+         }
+      }
+   };
 
    let stdout_handle = child.stdout.take().map(|mut pipe| {
       thread::spawn(move || {

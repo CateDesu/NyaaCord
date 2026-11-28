@@ -55,28 +55,40 @@ pub struct GatewayEntry {
 /// The walk crosses either a flat `{name_ptr, name_len, handler}` table
 /// (Android) or `libdiscord`'s 40-byte per-domain descriptor table (Desktop),
 /// plus any separate [`DOMAIN_SEED`] slice (`READY_SUPPLEMENTAL`, etc.).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct GatewayRegistry {
    entries: Vec<GatewayEntry>,
    by_name: HashMap<String, EventId>,
 }
 
 impl GatewayRegistry {
+   /// Rebuilds a registry from pre-resolved entries.
+   #[must_use]
+   pub fn from_entries(entries: Vec<GatewayEntry>) -> Self {
+      let by_name = entries
+         .iter()
+         .enumerate()
+         .map(|(index, entry)| (entry.name.clone(), EventId(index)))
+         .collect();
+      Self { entries, by_name }
+   }
+
    pub fn locate(image: &Image<'_>) -> Result<Self, Error> {
+      #[cfg(target_arch = "x86_64")]
+      if let Some(cached) = crate::desktop::cached_gateway(image) {
+         return Ok(cached);
+      }
+      Self::locate_uncached(image)
+   }
+
+   pub(crate) fn locate_uncached(image: &Image<'_>) -> Result<Self, Error> {
       let mut entries = locate_primary(image)?;
       match walk_flat(image, DOMAIN_SEED) {
          Ok(domain) => merge_entries(&mut entries, domain),
          Err(Error::NotFound { .. }) => {},
          Err(err) => return Err(err),
       }
-
-      let by_name = entries
-         .iter()
-         .enumerate()
-         .map(|(index, entry)| (entry.name.clone(), EventId(index)))
-         .collect();
-
-      Ok(Self { entries, by_name })
+      Ok(Self::from_entries(entries))
    }
 
    #[must_use]
@@ -277,21 +289,18 @@ fn table_entries(image: &Image<'_>, key: &str, field: usize) -> Vec<(usize, usiz
    } else {
       field
    };
+   let strings: std::collections::HashSet<usize> =
+      image.find_bytes(key.as_bytes()).into_iter().collect();
    let mut out = Vec::new();
-   for string in image.find_bytes_iter(key.as_bytes()) {
-      for slot in image.pointers_to(string) {
-         if image.read_usize(slot + ptr_size) != Some(key.len()) {
-            continue;
-         }
-         let Some(code) = image.read_usize(slot + field) else {
-            continue;
-         };
-         if image.is_function(code) {
-            out.push((slot, code));
-         }
+   for (slot, _) in image.pointers_to_any(&strings) {
+      if image.read_usize(slot + ptr_size) != Some(key.len()) {
+         continue;
       }
-      if !out.is_empty() {
-         break;
+      let Some(code) = image.read_usize(slot + field) else {
+         continue;
+      };
+      if image.is_function(code) {
+         out.push((slot, code));
       }
    }
    // Keep compile-time constants referenced on 64-bit targets.

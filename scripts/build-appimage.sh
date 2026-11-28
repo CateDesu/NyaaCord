@@ -13,6 +13,7 @@ DEFAULT_PLUGINS=(
    global-badges
    message-latency
    message-logger
+   no-gift-button
    no-profile-themes
    no-reply-mention
    silent-typing
@@ -30,7 +31,7 @@ Options:
   --version <ver>       Version to embed (default: NYAACORD_VERSION or Cargo.toml workspace version)
   --client <path>       Base Discord Phoenix AppImage (default: DISCORD_PHOENIX_APPIMAGE or auto-detect)
   --out <path>          Output AppImage path (default: dist/NyaaCord-x86_64.AppImage)
-  --comp <gzip|zstd>    SquashFS compression algorithm (default: gzip)
+  --comp <auto|gzip|zstd> SquashFS compression algorithm (default: auto, zstd when supported else gzip)
   --skip-cargo          Reuse existing target/release/libphoenix.so and target/release/nyaacord-updater
   -h, --help            Show this help message
 EOF
@@ -119,6 +120,28 @@ check_mksquashfs_comp() {
    rm -rf "$probe_dir"
 }
 
+probe_zstd_support() {
+   local mksq_bin=$1
+   local runtime_bin=$2
+   local probe_dir
+   probe_dir=$(mktemp -d "${WORK:-/tmp}/zstd-probe.XXXXXX")
+   mkdir -p "$probe_dir/root"
+   printf 'ok\n' > "$probe_dir/root/probe.txt"
+   if ! "$mksq_bin" "$probe_dir/root" "$probe_dir/probe.sqfs" -noappend -comp zstd >/dev/null 2>&1; then
+      rm -rf "$probe_dir"
+      return 1
+   fi
+   cat "$runtime_bin" "$probe_dir/probe.sqfs" > "$probe_dir/probe.AppImage"
+   chmod +x "$probe_dir/probe.AppImage"
+   if (cd "$probe_dir" && env -u LD_PRELOAD -u APPIMAGE -u APPDIR -u OWD -u ARGV0 ./probe.AppImage --appimage-extract probe.txt >/dev/null 2>&1) &&
+      [ "$(cat "$probe_dir/squashfs-root/probe.txt" 2>/dev/null || true)" = "ok" ]; then
+      rm -rf "$probe_dir"
+      return 0
+   fi
+   rm -rf "$probe_dir"
+   return 1
+}
+
 normalize_version() {
    local raw=$1
    case "$raw" in
@@ -166,7 +189,7 @@ find_esbuild() {
 version=${NYAACORD_VERSION:-}
 client=${DISCORD_PHOENIX_APPIMAGE:-}
 out="$ROOT/dist/NyaaCord-x86_64.AppImage"
-comp="gzip"
+comp="auto"
 skip_cargo=0
 
 while [ "$#" -gt 0 ]; do
@@ -187,7 +210,7 @@ while [ "$#" -gt 0 ]; do
          shift 2
          ;;
       --comp)
-         [ "$#" -ge 2 ] || { echo "--comp requires gzip or zstd" >&2; exit 1; }
+         [ "$#" -ge 2 ] || { echo "--comp requires auto, gzip, or zstd" >&2; exit 1; }
          comp=$2
          shift 2
          ;;
@@ -208,13 +231,13 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$comp" in
-   gzip|zstd) ;;
+   auto|gzip|zstd) ;;
    xz)
       echo "Unsupported compression 'xz': base type2-runtime only supports gzip (zlib) and zstd" >&2
       exit 1
       ;;
    *)
-      echo "Unsupported compression '$comp': expected gzip or zstd" >&2
+      echo "Unsupported compression '$comp': expected auto, gzip, or zstd" >&2
       exit 1
       ;;
 esac
@@ -242,7 +265,11 @@ mksquashfs=$(find_mksquashfs) || {
    echo "mksquashfs not found. Install squashfs-tools or set MKSQUASHFS." >&2
    exit 1
 }
-check_mksquashfs_comp "$mksquashfs" "$comp"
+if [ "$comp" = "auto" ]; then
+   check_mksquashfs_comp "$mksquashfs" "gzip"
+else
+   check_mksquashfs_comp "$mksquashfs" "$comp"
+fi
 
 esbuild=$(find_esbuild) || {
    echo "Failed to locate or install esbuild." >&2
@@ -284,6 +311,18 @@ case "$offset" in
 esac
 
 head -c "$offset" "$client_exec" > "$WORK/runtime"
+if [ "$comp" = "auto" ]; then
+   if probe_zstd_support "$mksquashfs" "$WORK/runtime"; then
+      comp="zstd"
+   else
+      comp="gzip"
+   fi
+elif [ "$comp" = "zstd" ]; then
+   if ! probe_zstd_support "$mksquashfs" "$WORK/runtime"; then
+      echo "Base AppImage runtime does not support zstd SquashFS; use --comp gzip." >&2
+      exit 1
+   fi
+fi
 (cd "$WORK" && "$client_exec" --appimage-extract >/dev/null)
 
 APPDIR="$WORK/squashfs-root"
@@ -601,15 +640,22 @@ cur_data_dir=$(resolve_data_dir "${LIBDISCORD_DATA_DIR:-}" "${XDG_DATA_HOME:-}" 
 pids=
 patched=
 if [ -n "$cur_data_dir" ]; then
-   for p in /proc/[0-9]*; do
+   cand_pids=$( (env -u QUOTING_STYLE -u TIME_STYLE LC_ALL=C ls -ln /proc/[0-9]*/exe 2>/dev/null || true) | awk -v uid="$my_uid" -v self="$$" '
+      $3 == uid {
+         i = index($0, " /proc/")
+         if (!i) next
+         rest = substr($0, i + 7)
+         sep = index(rest, "/exe -> ")
+         if (!sep) next
+         pid = substr(rest, 1, sep - 1)
+         if (pid == self || pid !~ /^[0-9]+$/) next
+         target = substr(rest, sep + 8)
+         if (target ~ /\/discord-phoenix( \(deleted\))?$/) print pid
+      }
+   ' )
+   for pid in $cand_pids; do
+      p="/proc/$pid"
       [ -d "$p" ] || continue
-      pid=${p#/proc/}
-      [ "$pid" != "$$" ] || continue
-      exe=$(readlink "$p/exe" 2>/dev/null || true)
-      case "$exe" in
-         */discord-phoenix|*/discord-phoenix' (deleted)') ;;
-         *) continue ;;
-      esac
       p_uid=$(stat -c '%u' "$p" 2>/dev/null || true)
       [ "$p_uid" = "$my_uid" ] || continue
       p_env=$(tr '\0' '\n' < "$p/environ" 2>/dev/null || true)
@@ -672,8 +718,7 @@ case "$HERE" in
       ;;
 esac
 
-export LD_PRELOAD="$preload_lib${LD_PRELOAD:+:$LD_PRELOAD}"
-exec "$HERE/usr/bin/discord-phoenix" "$@"
+exec env LD_PRELOAD="$preload_lib${LD_PRELOAD:+:$LD_PRELOAD}" "$HERE/usr/bin/discord-phoenix" "$@"
 EOF
 chmod +x "$APPDIR/AppRun"
 

@@ -13,7 +13,7 @@ use std::{
    mem::MaybeUninit,
    ptr,
    sync::{
-      LazyLock, OnceLock, RwLock,
+      Arc, LazyLock, Mutex, OnceLock, RwLock,
       atomic::{AtomicUsize, Ordering},
       mpsc,
    },
@@ -23,7 +23,7 @@ use phoenix_hook::{image::Image, x86::Abi};
 use phoenix_sigs::desktop::{self, Dismiss, layout};
 
 use crate::{
-   gpui::{self, RawAnyElement, RawDiv, RcFnVtbl, Scratch, gpui_px},
+   gpui::{self, RawAnyElement, RawDiv, RcFnVtbl, Scratch, SharedString, gpui_px},
    modal,
 };
 
@@ -33,9 +33,24 @@ pub struct ComposerButtonMeta {
    pub id: u64,
    pub icon: String,
    pub label: String,
+   /// Optional desktop hover tooltip text; falls back to `label` when absent.
+   pub tooltip: Option<String>,
    /// Optional 32-bit ARGB icon tint (`0xAARRGGBB`).
    pub tint: Option<u32>,
    pub priority: i32,
+}
+
+impl ComposerButtonMeta {
+   /// Effective hover tooltip text for this button, falling back to `label`.
+   #[must_use]
+   pub fn tooltip_text(&self) -> &str {
+      self
+         .tooltip
+         .as_deref()
+         .map(str::trim)
+         .filter(|s| !s.is_empty())
+         .unwrap_or_else(|| self.label.trim())
+   }
 }
 
 type RawSvg = Scratch<{ layout::SCRATCH_CAP }>;
@@ -51,6 +66,10 @@ type ComposerRenderFn = unsafe extern "C" fn(
 ) -> *mut RawAnyElement;
 
 type DivIdFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *const u8, usize) -> *mut RawDiv;
+type TooltipWithPositionFn =
+   unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *mut SharedString, u8) -> *mut RawDiv;
+type StatefulIntoAnyFn =
+   unsafe extern "C" fn(*mut RawAnyElement, *mut RawDiv) -> *mut RawAnyElement;
 type ListenerPushFn = unsafe extern "C" fn(*mut c_void, *mut u8, *const RcFnVtbl);
 type IsHoveredFn = unsafe extern "C" fn(*const c_void, *const c_void) -> bool;
 
@@ -72,6 +91,11 @@ struct SvgSymbols {
    icon_table: usize,
 }
 
+struct TooltipSymbols {
+   tooltip_with_position: TooltipWithPositionFn,
+   stateful_into_any: StatefulIntoAnyFn,
+}
+
 struct ComposerSymbols {
    div_id: DivIdFn,
    element_id_offset: usize,
@@ -90,12 +114,42 @@ struct ComposerSymbols {
    mouse_down_listeners: usize,
    propagate_event: usize,
    svg: Option<SvgSymbols>,
+   tooltip: Option<TooltipSymbols>,
+}
+
+/// Static `"icons/<Name>.svg"` slice pointer inside Discord's `.rdata` Mana
+/// icon table, resolved once in `sync_buttons`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SvgPath {
+   ptr: *const u8,
+   len: usize,
+}
+
+// SAFETY: `ptr` points into Discord's static read-only Mana icon table.
+unsafe impl Send for SvgPath {}
+unsafe impl Sync for SvgPath {}
+
+/// Precomputed composer button state stored in an `Arc` slice so
+/// `composer_render_detour` does zero per-frame string/Vec cloning, zero
+/// `INTERNED` locking, zero `mana_icon_name()` work, and zero `argb_to_hsla`.
+struct PreparedComposerButton {
+   id: u64,
+   element_id: &'static str,
+   svg_path: Option<SvgPath>,
+   svg_rgba: u32,
+   fallback_badge: String,
+   fallback_text_hsla: [f32; 4],
+   bg_hsla: Option<[f32; 4]>,
+   tooltip: String,
+   meta: ComposerButtonMeta,
 }
 
 static ORIG_COMPOSER_RENDER: OnceLock<ComposerRenderFn> = OnceLock::new();
 static COMPOSER_SYM: OnceLock<ComposerSymbols> = OnceLock::new();
-static BUTTONS: LazyLock<RwLock<Vec<ComposerButtonMeta>>> =
-   LazyLock::new(|| RwLock::new(Vec::new()));
+static GIFT_SITE: OnceLock<usize> = OnceLock::new();
+static GIFT_HIDDEN: Mutex<bool> = Mutex::new(false);
+static BUTTONS: LazyLock<RwLock<Arc<[PreparedComposerButton]>>> =
+   LazyLock::new(|| RwLock::new(Arc::from([])));
 static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static CLICK_TX: OnceLock<mpsc::Sender<(u64, u64)>> = OnceLock::new();
 
@@ -109,6 +163,9 @@ struct ComposerPressData {
 
 const PHASE_BUBBLE: u8 = 0;
 const ALIGN_CENTER: u8 = 4;
+const TOOLTIP_POSITION_TOP: u8 = 0;
+const GIFT_SHOWN_OPCODE: [u8; 2] = [0x0F, 0x85];
+const GIFT_HIDDEN_OPCODE: [u8; 2] = [0x90, 0xE9];
 const DEFAULT_ICON_RGBA: u32 = 0xB5BA_C1FF;
 const ICON_SIZE_PX: f32 = 20.0;
 const BUTTON_SIZE_PX: f32 = 30.0;
@@ -172,8 +229,14 @@ fn dispatch_click(button_id: u64, channel_id: u64) {
          .name("nyaacord-composer-btn".to_owned())
          .spawn(move || {
             for (btn_id, ch_id) in rx {
-               if let Some(engine) = phoenix_runtime::engine() {
-                  crate::js::ui::invoke_composer_button(&engine, btn_id, ch_id);
+               if std::panic::catch_unwind(|| {
+                  if let Some(engine) = phoenix_runtime::engine() {
+                     crate::js::ui::invoke_composer_button(&engine, btn_id, ch_id);
+                  }
+               })
+               .is_err()
+               {
+                  log::error!("desktop composer: click handler panicked");
                }
             }
          });
@@ -182,16 +245,70 @@ fn dispatch_click(button_id: u64, channel_id: u64) {
    let _ = tx.send((button_id, channel_id));
 }
 
-/// Installs the inline detour on `ChatComposer::render` during `prepare()`.
-/// Logs a warning and leaves composer buttons inactive if locators fail.
+fn install_gift_site(image: &Image<'static>, pre_gift: Option<usize>) {
+   if GIFT_SITE.get().is_some() {
+      return;
+   }
+   let found = pre_gift.map_or_else(|| desktop::composer_gift(image), Ok);
+   match found {
+      Ok(site) => {
+         let _ = GIFT_SITE.set(site);
+         log::info!("desktop composer: gift branch at {site:#x}");
+      },
+      Err(err) => {
+         log::warn!("desktop composer: gift button {err}, leaving it shown");
+      },
+   }
+}
+
+fn resolve_composer(
+   image: &Image<'static>,
+   pre_gpui: Option<&desktop::Gpui>,
+   pre_composer: Option<desktop::Composer>,
+   div_layout: &desktop::DivLayout,
+) -> Option<desktop::Composer> {
+   if let Some(found) = pre_composer {
+      return Some(found);
+   }
+   let owned_gpui;
+   let gpui_addrs = if let Some(addrs) = pre_gpui {
+      addrs
+   } else if let Ok(addrs) = desktop::gpui(image) {
+      owned_gpui = addrs;
+      &owned_gpui
+   } else {
+      log::warn!("desktop composer: gpui builders unavailable, leaving composer buttons off");
+      return None;
+   };
+   match desktop::composer(image, gpui_addrs, div_layout) {
+      Ok(found) => Some(found),
+      Err(err) => {
+         log::warn!("desktop composer: {err}, leaving composer buttons off");
+         None
+      },
+   }
+}
+
+/// Installs the inline detour on `ChatComposer::render` and locates the gift
+/// button branch during `prepare()`. Logs a warning and leaves features
+/// inactive if locators fail.
+#[allow(dead_code, reason = "entry point kept alongside install_resolved")]
 pub fn install(image: &Image<'static>) {
+   install_resolved(image, None, None, None);
+}
+
+/// Installs composer hooks, reusing pre-resolved GPUI, Composer, and gift RVAs
+/// when supplied by `prepare()`.
+pub fn install_resolved(
+   image: &Image<'static>,
+   pre_gpui: Option<&desktop::Gpui>,
+   pre_composer: Option<desktop::Composer>,
+   pre_gift: Option<usize>,
+) {
+   install_gift_site(image, pre_gift);
    if ORIG_COMPOSER_RENDER.get().is_some() {
       return;
    }
-   let Ok(gpui_addrs) = desktop::gpui(image) else {
-      log::warn!("desktop composer: gpui builders unavailable, leaving composer buttons off");
-      return;
-   };
    let Some(gpui_layout) = gpui::layout() else {
       log::warn!("desktop composer: gpui layouts unavailable, leaving composer buttons off");
       return;
@@ -200,12 +317,8 @@ pub fn install(image: &Image<'static>) {
       log::warn!("desktop composer: div_push_any unavailable, leaving composer buttons off");
       return;
    }
-   let found = match desktop::composer(image, &gpui_addrs, &gpui_layout.div) {
-      Ok(found) => found,
-      Err(err) => {
-         log::warn!("desktop composer: {err}, leaving composer buttons off");
-         return;
-      },
+   let Some(found) = resolve_composer(image, pre_gpui, pre_composer, &gpui_layout.div) else {
+      return;
    };
 
    let Dismiss {
@@ -245,10 +358,21 @@ pub fn install(image: &Image<'static>) {
             icon_from_name: std::mem::transmute::<usize, IconFromNameFn>(s.icon_from_name),
             icon_table: s.icon_table,
          }),
+         tooltip: found.tooltip.map(|tip| TooltipSymbols {
+            tooltip_with_position: std::mem::transmute::<usize, TooltipWithPositionFn>(
+               tip.tooltip_with_position,
+            ),
+            stateful_into_any: std::mem::transmute::<usize, StatefulIntoAnyFn>(
+               tip.stateful_into_any,
+            ),
+         }),
       }
    };
 
    let _ = COMPOSER_SYM.set(symbols);
+   if ACTIVE_COUNT.load(Ordering::Acquire) > 0 {
+      refresh_prepared_buttons();
+   }
    let prologue = desktop::Prologues::of(Abi::of(image)).row;
    // SAFETY: `desktop::composer` verified the entry prologue for `hook_entry`.
    let orig = match unsafe {
@@ -269,20 +393,151 @@ pub fn install(image: &Image<'static>) {
    let _ =
       ORIG_COMPOSER_RENDER.set(unsafe { std::mem::transmute::<usize, ComposerRenderFn>(orig) });
    log::info!(
-      "desktop composer: hooked render at {:#x} (svg={})",
+      "desktop composer: hooked render at {:#x} (svg={}, tooltip={})",
       found.render,
-      found.svg.is_some()
+      found.svg.is_some(),
+      found.tooltip.is_some()
    );
+}
+
+/// Hides or restores the chat composer Nitro Gift button dynamically.
+pub fn set_gift_hidden(hidden: bool) {
+   let mut guard = GIFT_HIDDEN
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+   if *guard == hidden {
+      return;
+   }
+   let (Some(&site), Some(state)) = (GIFT_SITE.get(), phoenix_runtime::state()) else {
+      *guard = hidden;
+      return;
+   };
+   if site % 8 == 7 {
+      log::warn!(
+         "desktop composer: gift button site {site:#x} crosses 8-byte boundary, refusing patch"
+      );
+      return;
+   }
+   let opcode = if hidden {
+      GIFT_HIDDEN_OPCODE
+   } else {
+      GIFT_SHOWN_OPCODE
+   };
+   let expected_before = if hidden {
+      GIFT_SHOWN_OPCODE
+   } else {
+      GIFT_HIDDEN_OPCODE
+   };
+   let Some(current) = <crate::os::Os as crate::os::DesktopOs>::read_memory(site, 2) else {
+      log::warn!("desktop composer: gift button site {site:#x} unreadable");
+      return;
+   };
+   if current.as_slice() == opcode {
+      *guard = hidden;
+      return;
+   }
+   if current.as_slice() != expected_before {
+      log::warn!("desktop composer: unexpected gift opcode at {site:#x}: {current:02x?}");
+      return;
+   }
+   // SAFETY: `desktop::composer_gift` verified `site` is a `jne rel32` whose
+   // two opcode bytes stay inside one 8-byte word, so `write_code` swaps them
+   // atomically.
+   match unsafe { state.image.write_code(site, &opcode) } {
+      Ok(()) => {
+         *guard = hidden;
+         drop(guard);
+         modal::force_redraw();
+      },
+      Err(err) => {
+         drop(guard);
+         log::warn!("desktop composer: gift button toggle failed: {err}");
+      },
+   }
+}
+
+#[cfg(test)]
+pub fn is_gift_hidden() -> bool {
+   *GIFT_HIDDEN
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+pub fn snapshot_buttons() -> Vec<ComposerButtonMeta> {
+   let guard = BUTTONS
+      .read()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+   guard.iter().map(|btn| btn.meta.clone()).collect()
+}
+
+const DEFAULT_FALLBACK_TEXT_HSLA: [f32; 4] = [0.60, 0.05, 0.78, 1.0];
+
+fn prepare_buttons(
+   mut buttons: Vec<ComposerButtonMeta>,
+   svg: Option<&SvgSymbols>,
+) -> Arc<[PreparedComposerButton]> {
+   sort_buttons(&mut buttons);
+   buttons
+      .into_iter()
+      .enumerate()
+      .map(|(slot_index, meta)| {
+         let element_id = gpui::intern_str(&format!("nyaacord-composer-btn-{slot_index}"));
+         // SAFETY: `svg` holds Discord's resolved static `Icon::from_name` and
+         // read-only `.rdata` Mana icon table.
+         let svg_path = svg.and_then(|s| unsafe { resolve_svg_path(s, &meta.icon) });
+         let svg_rgba = meta.tint.map_or(DEFAULT_ICON_RGBA, argb_to_rgba);
+         let fallback_badge = fallback_badge_text(&meta.label);
+         let tint_hsla = meta.tint.map(gpui::argb_to_hsla);
+         let fallback_text_hsla = tint_hsla.unwrap_or(DEFAULT_FALLBACK_TEXT_HSLA);
+         let bg_hsla = tint_hsla.map(|mut bg| {
+            bg[3] = 0.18;
+            bg
+         });
+         let tooltip = meta.tooltip_text().to_owned();
+         PreparedComposerButton {
+            id: meta.id,
+            element_id,
+            svg_path,
+            svg_rgba,
+            fallback_badge,
+            fallback_text_hsla,
+            bg_hsla,
+            tooltip,
+            meta,
+         }
+      })
+      .collect::<Vec<_>>()
+      .into()
+}
+
+fn refresh_prepared_buttons() {
+   let existing: Vec<ComposerButtonMeta> = {
+      let guard = BUTTONS
+         .read()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      guard.iter().map(|btn| btn.meta.clone()).collect()
+   };
+   if existing.is_empty() {
+      return;
+   }
+   let svg = COMPOSER_SYM.get().and_then(|sym| sym.svg.as_ref());
+   let prepared = prepare_buttons(existing, svg);
+   let mut guard = BUTTONS
+      .write()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+   *guard = prepared;
 }
 
 /// Replaces the active composer buttons in deterministic `(priority, id)` order
 /// and requests a GPUI redraw.
-pub fn sync_buttons(mut buttons: Vec<ComposerButtonMeta>) {
-   sort_buttons(&mut buttons);
-   let count = buttons.len();
-   if let Ok(mut guard) = BUTTONS.write() {
-      *guard = buttons;
-   }
+pub fn sync_buttons(buttons: Vec<ComposerButtonMeta>) {
+   let svg = COMPOSER_SYM.get().and_then(|sym| sym.svg.as_ref());
+   let prepared = prepare_buttons(buttons, svg);
+   let count = prepared.len();
+   *BUTTONS
+      .write()
+      .unwrap_or_else(std::sync::PoisonError::into_inner) = prepared;
    ACTIVE_COUNT.store(count, Ordering::Release);
    modal::force_redraw();
 }
@@ -346,7 +601,7 @@ const fn argb_to_rgba(argb: u32) -> u32 {
 
 /// Looks up Discord's static `"icons/<Name>.svg"` slice via `Icon::from_name`
 /// and the static Mana icon table.
-unsafe fn resolve_svg_path(svg: &SvgSymbols, icon: &str) -> Option<(*const u8, usize)> {
+unsafe fn resolve_svg_path(svg: &SvgSymbols, icon: &str) -> Option<SvgPath> {
    let name = mana_icon_name(icon)?;
    // SAFETY: `icon_from_name` takes a borrowed UTF-8 slice and returns `u16`
    // (`0xFFFF` on miss).
@@ -368,29 +623,25 @@ unsafe fn resolve_svg_path(svg: &SvgSymbols, icon: &str) -> Option<(*const u8, u
       if ptr.is_null() || len == 0 || len > 128 {
          return None;
       }
-      Some((ptr, len))
+      Some(SvgPath { ptr, len })
    }
 }
 
-/// Builds a native GPUI `Svg` `AnyElement` for `btn` when its icon resolves in
-/// Discord's Mana icon table.
-fn build_svg_icon(svg: &SvgSymbols, btn: &ComposerButtonMeta) -> Option<RawAnyElement> {
-   // SAFETY: calls Discord's resolved `Icon::from_name` and `gpui::Svg`
-   // builders into `SCRATCH_CAP`-sized buffers verified by `sigs`.
+/// Builds a native GPUI `Svg` `AnyElement` from a pre-resolved Mana SVG path
+/// using uninitialized ping-pong `sret` buffers (avoiding 8 KiB zeroing).
+fn build_svg_icon(svg: &SvgSymbols, path: SvgPath, rgba: u32) -> RawAnyElement {
+   // SAFETY: calls Discord's resolved `gpui::Svg` builders into two alternating
+   // `SCRATCH_CAP`-sized uninitialized `sret` slots verified by `sigs`.
    unsafe {
-      let (path_ptr, path_len) = resolve_svg_path(svg, &btn.icon)?;
-      let mut s0 = RawSvg::zeroed();
-      (svg.svg_new)(&raw mut s0, svg.caller_loc as *const c_void);
-      let mut s1 = RawSvg::zeroed();
-      (svg.svg_path)(&raw mut s1, &raw mut s0, path_ptr, path_len);
-      let mut s2 = RawSvg::zeroed();
-      (svg.svg_size)(&raw mut s2, &raw mut s1, ICON_SIZE_PX);
-      let rgba = btn.tint.map_or(DEFAULT_ICON_RGBA, argb_to_rgba);
-      let mut s3 = RawSvg::zeroed();
-      (svg.svg_text_color)(&raw mut s3, &raw mut s2, rgba);
+      let mut a = MaybeUninit::<RawSvg>::uninit();
+      let mut b = MaybeUninit::<RawSvg>::uninit();
+      (svg.svg_new)(a.as_mut_ptr(), svg.caller_loc as *const c_void);
+      (svg.svg_path)(b.as_mut_ptr(), a.as_mut_ptr(), path.ptr, path.len);
+      (svg.svg_size)(a.as_mut_ptr(), b.as_mut_ptr(), ICON_SIZE_PX);
+      (svg.svg_text_color)(b.as_mut_ptr(), a.as_mut_ptr(), rgba);
       let mut out = MaybeUninit::<RawAnyElement>::uninit();
-      (svg.svg_into_any)(out.as_mut_ptr(), &raw mut s3);
-      Some(out.assume_init())
+      (svg.svg_into_any)(out.as_mut_ptr(), b.as_mut_ptr());
+      out.assume_init()
    }
 }
 
@@ -453,31 +704,36 @@ fn fallback_badge_text(label: &str) -> String {
 /// Builds one clickable GPUI composer toolbar button element.
 fn build_composer_button(
    sym: &ComposerSymbols,
-   slot_index: usize,
-   btn: &ComposerButtonMeta,
+   btn: &PreparedComposerButton,
    channel_id: u64,
 ) -> Option<RawAnyElement> {
+   let svg_spec = sym.svg.as_ref().zip(btn.svg_path);
+   let can_build = if svg_spec.is_some() {
+      gpui::supports_push_any()
+   } else {
+      gpui::supports_accessories()
+   };
+   if !can_build {
+      return None;
+   }
+
    let mut div = gpui::h_row(0.0, false)?;
-   // Assign a stable, bounded unique GPUI `ElementId` per slot so siblings
-   // never collide and interned strings remain O(active buttons).
-   let id_str = gpui::intern_str(&format!("nyaacord-composer-btn-{slot_index}"));
-   let mut with_id = RawDiv::zeroed();
-   // SAFETY: `div_id` moves `div` into `with_id` with a static element ID.
+   let mut with_id = RawDiv::uninit();
+   // SAFETY: `div_id` moves `div` into `with_id` with a pre-interned static ID.
    unsafe {
       (sym.div_id)(
          &raw mut with_id,
          &raw mut div,
-         id_str.as_ptr(),
-         id_str.len(),
+         btn.element_id.as_ptr(),
+         btn.element_id.len(),
       );
    }
    div = with_id;
 
-   let svg_child = sym.svg.as_ref().and_then(|svg| build_svg_icon(svg, btn));
-   let is_svg = svg_child.is_some();
-   let mut content = match svg_child {
-      Some(elem) => elem,
-      None => gpui::str_to_any(&fallback_badge_text(&btn.label))?,
+   let is_svg = svg_spec.is_some();
+   let mut content = match svg_spec {
+      Some((svg, path)) => build_svg_icon(svg, path, btn.svg_rgba),
+      None => gpui::str_to_any(&btn.fallback_badge)?,
    };
 
    gpui::style_div(&mut div, |s| {
@@ -492,12 +748,9 @@ fn build_composer_button(
          s.length(s.at.padding[1], gpui_px(8.0));
          s.length(s.at.padding[3], gpui_px(8.0));
          s.length(s.at.font_size, gpui_px(12.0));
-         let text_hsla = btn.tint.map_or([0.60, 0.05, 0.78, 1.0], gpui::argb_to_hsla);
-         s.hsla(s.at.text_color, text_hsla);
+         s.hsla(s.at.text_color, btn.fallback_text_hsla);
       }
-      if let Some(argb) = btn.tint {
-         let mut bg = gpui::argb_to_hsla(argb);
-         bg[3] = 0.18;
+      if let Some(bg) = btn.bg_hsla {
          s.solid_background(bg);
       }
    });
@@ -510,8 +763,32 @@ fn build_composer_button(
    }
 
    let mut out = MaybeUninit::<RawAnyElement>::uninit();
-   gpui::write_any(div, out.as_mut_ptr());
-   // SAFETY: `write_any` initialized `out` via `Div::into_any_element`.
+   if let Some(tip) = &sym.tooltip {
+      if !btn.tooltip.is_empty() {
+         let mut tip_ss = SharedString::from_str(&btn.tooltip);
+         let mut with_tip = RawDiv::uninit();
+         // SAFETY: `tooltip_with_position` moves `div` and takes ownership of
+         // `tip_ss` once, attaching Mana's native hover and tooltip handlers
+         // onto `div`'s existing `Interactivity`.
+         unsafe {
+            (tip.tooltip_with_position)(
+               &raw mut with_tip,
+               &raw mut div,
+               &raw mut tip_ss,
+               TOOLTIP_POSITION_TOP,
+            );
+         }
+         div = with_tip;
+      }
+      // SAFETY: `div` is a `Stateful<Div>` after `div_id`, matching
+      // `Stateful<Div>::into_any_element`.
+      unsafe {
+         (tip.stateful_into_any)(out.as_mut_ptr(), &raw mut div);
+      }
+   } else {
+      gpui::write_any(div, out.as_mut_ptr());
+   }
+   // SAFETY: `out` was initialized by `stateful_into_any` or `write_any`.
    Some(unsafe { out.assume_init() })
 }
 
@@ -700,8 +977,8 @@ fn inject_buttons(sret: *mut RawAnyElement, channel_id: u64) {
       return;
    };
    let snapshot = match BUTTONS.read() {
-      Ok(guard) => guard.clone(),
-      Err(poisoned) => poisoned.into_inner().clone(),
+      Ok(guard) => Arc::clone(&*guard),
+      Err(poisoned) => Arc::clone(&*poisoned.into_inner()),
    };
    if snapshot.is_empty() {
       return;
@@ -715,24 +992,16 @@ fn inject_buttons(sret: *mut RawAnyElement, channel_id: u64) {
       return;
    };
 
-   let mut built: Vec<RawAnyElement> = Vec::with_capacity(snapshot.len());
-   for (slot_idx, btn) in snapshot.iter().enumerate() {
-      if let Some(elem) = build_composer_button(sym, slot_idx, btn, channel_id) {
-         built.push(elem);
-      }
-   }
-   if built.is_empty() {
-      return;
-   }
-
    // SAFETY: `toolbar_div` is a live `Div` inside `sret`; we push each built
    // element using Discord's own `SmallVec::push` (which handles inline->heap
    // spilling) and then rotate the appended elements directly before `emoji_idx`.
    unsafe {
       let sv_ptr = toolbar_div.add(sym.children_off);
       let mut pushed = 0usize;
-      for mut elem in built {
-         if gpui::push_any_to_smallvec(sv_ptr.cast::<c_void>(), &mut elem) {
+      for btn in snapshot.iter() {
+         if let Some(mut elem) = build_composer_button(sym, btn, channel_id)
+            && gpui::push_any_to_smallvec(sv_ptr.cast::<c_void>(), &mut elem)
+         {
             pushed += 1;
          }
       }
@@ -807,6 +1076,7 @@ mod tests {
             id: 3,
             icon: "res://ic_mana_image_spoiler".to_owned(),
             label: "Spoiler".to_owned(),
+            tooltip: None,
             tint: None,
             priority: 10,
          },
@@ -814,6 +1084,7 @@ mod tests {
             id: 2,
             icon: "res://ic_mana_chat_eye".to_owned(),
             label: "Silent Typing".to_owned(),
+            tooltip: Some("Silent Typing: On".to_owned()),
             tint: Some(0xFF58_65F2),
             priority: 0,
          },
@@ -821,6 +1092,7 @@ mod tests {
             id: 1,
             icon: "res://ic_mana_chat_dots".to_owned(),
             label: "First".to_owned(),
+            tooltip: None,
             tint: None,
             priority: 0,
          },
@@ -828,5 +1100,89 @@ mod tests {
       sort_buttons(&mut buttons);
       let ids: Vec<u64> = buttons.iter().map(|b| b.id).collect();
       assert_eq!(ids, vec![1, 2, 3]);
+   }
+
+   #[test]
+   fn tooltip_text_prefers_explicit_tooltip_and_falls_back_to_label() {
+      let with_explicit = ComposerButtonMeta {
+         id: 1,
+         icon: "res://ic_mana_chat_eye".to_owned(),
+         label: "Silent Typing".to_owned(),
+         tooltip: Some("  Silent Typing: On  ".to_owned()),
+         tint: None,
+         priority: 0,
+      };
+      assert_eq!(with_explicit.tooltip_text(), "Silent Typing: On");
+
+      let fallback_blank = ComposerButtonMeta {
+         tooltip: Some("   ".to_owned()),
+         ..with_explicit.clone()
+      };
+      assert_eq!(fallback_blank.tooltip_text(), "Silent Typing");
+
+      let fallback_none = ComposerButtonMeta {
+         tooltip: None,
+         label: "  Silent Typing: Off  ".to_owned(),
+         ..with_explicit
+      };
+      assert_eq!(fallback_none.tooltip_text(), "Silent Typing: Off");
+   }
+
+   #[test]
+   fn prepare_buttons_precomputes_ids_colors_tooltips_and_shares_arc_snapshot() {
+      let tint = 0xFF58_65F2;
+      let prepared = prepare_buttons(
+         vec![
+            ComposerButtonMeta {
+               id: 9,
+               icon: "res://ic_mana_image_spoiler".to_owned(),
+               label: "Spoiler Mode".to_owned(),
+               tooltip: None,
+               tint: None,
+               priority: 5,
+            },
+            ComposerButtonMeta {
+               id: 4,
+               icon: "res://ic_mana_chat_eye".to_owned(),
+               label: "Silent Typing".to_owned(),
+               tooltip: Some("  Silent Typing: On  ".to_owned()),
+               tint: Some(tint),
+               priority: 0,
+            },
+         ],
+         None,
+      );
+      assert_eq!(prepared.len(), 2);
+      assert_eq!(prepared[0].id, 4);
+      assert_eq!(prepared[0].element_id, "nyaacord-composer-btn-0");
+      assert_eq!(prepared[0].tooltip, "Silent Typing: On");
+      assert_eq!(prepared[0].svg_rgba, argb_to_rgba(tint));
+      assert_eq!(prepared[0].fallback_badge, "Silent");
+      let expected_hsla = gpui::argb_to_hsla(tint);
+      assert_eq!(
+         prepared[0].fallback_text_hsla.map(f32::to_bits),
+         expected_hsla.map(f32::to_bits)
+      );
+      assert_eq!(
+         prepared[0].bg_hsla.map(|h| h.map(f32::to_bits)),
+         Some([expected_hsla[0], expected_hsla[1], expected_hsla[2], 0.18].map(f32::to_bits))
+      );
+
+      assert_eq!(prepared[1].id, 9);
+      assert_eq!(prepared[1].element_id, "nyaacord-composer-btn-1");
+      assert_eq!(prepared[1].tooltip, "Spoiler Mode");
+      assert_eq!(prepared[1].svg_rgba, DEFAULT_ICON_RGBA);
+      assert_eq!(
+         prepared[1].fallback_text_hsla.map(f32::to_bits),
+         DEFAULT_FALLBACK_TEXT_HSLA.map(f32::to_bits)
+      );
+      assert_eq!(prepared[1].bg_hsla, None);
+
+      // Gift toggle state remains intact independently of button snapshots.
+      let before_gift = is_gift_hidden();
+      set_gift_hidden(!before_gift);
+      assert_eq!(is_gift_hidden(), !before_gift);
+      set_gift_hidden(before_gift);
+      assert_eq!(is_gift_hidden(), before_gift);
    }
 }

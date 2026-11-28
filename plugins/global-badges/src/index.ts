@@ -1,5 +1,5 @@
 // @description Shows user badges from other Discord client mods on profiles
-// @version 0.5.7
+// @version 0.5.8
 // @author iFlex0x, wolfieeeeeeee
 // @warning Fetches badges from Equibadges (badges.equicord.org)
 
@@ -17,20 +17,32 @@ const ART_OVERRIDES: Record<string, string> = {
 
 type Badge = { uri: string; name: string; source: string };
 
+let showCustom = true;
+let badgeVault = false;
+
 const settings = phoenix.settings.define({
   showCustom: {
     type: "switch",
     title: "Badge source",
     description: "Show where community badges came from in Badge Directory",
     default: true,
+    onChange(value) {
+      showCustom = value;
+    },
   },
   badgeVault: {
     type: "switch",
     title: "BadgeVault badges",
     description: "Show BadgeVault badges, which any user can make",
     default: false,
+    onChange(value) {
+      badgeVault = value;
+    },
   },
 });
+
+showCustom = settings.showCustom;
+badgeVault = settings.badgeVault;
 
 let users: Record<string, unknown> = {};
 let refreshAt = 0;
@@ -69,10 +81,9 @@ function badgeUrl(uri: string, animated = false): string {
   return `https://cdn.discordapp.com/badge-icons/phx_u_${toHex(uri)}${animated ? ".gif" : ".png"}`;
 }
 
-async function userIdFromPath(path: string): Promise<string | null> {
+function matchUserId(path: string): string | null {
   const m = path.match(/^\/users\/(@me|\d+)\/(?:profile|badges)(?:[?#]|$)/);
-  if (!m) return null;
-  return m[1] === "@me" ? ((await phoenix.discord.me())?.id ?? null) : m[1];
+  return m ? m[1] : null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -88,7 +99,7 @@ function parseBadges(entries: unknown): Badge[] {
     if (!isRecord(entry) || typeof entry.mod !== "string" ||
       typeof entry.badge !== "string" || typeof entry.tooltip !== "string") continue;
     const mod = entry.mod.trim().toLowerCase();
-    if (!mod || mod === "discord" || (mod === "badgevault" && !settings.badgeVault)) continue;
+    if (!mod || mod === "discord" || (mod === "badgevault" && !badgeVault)) continue;
     const source = providerNames.get(mod) ?? entry.mod.trim();
     const name = entry.tooltip.trim();
     const uri = ART_OVERRIDES[`${mod}:${name.toLowerCase()}`] ?? entry.badge.trim();
@@ -131,7 +142,7 @@ function readCache(): void {
   } catch {}
 }
 
-async function badgesFor(userId: string): Promise<Badge[]> {
+function badgesFor(userId: string): Badge[] {
   // Never hold a profile hook for the bulk download: the cached map covers
   // every restart after the first, and a cold start catches up next open.
   if (Date.now() >= refreshAt) void refreshUsers();
@@ -154,31 +165,49 @@ function displayName({ name, source }: Badge): string {
 readCache();
 if (Date.now() >= refreshAt) void refreshUsers();
 
+function injectProfileBadges(res: Phoenix.InterceptedResponse, userId: string): Phoenix.ResponseHookResult {
+  const extra = badgesFor(userId);
+  if (!extra.length) return;
+  const data = res.json<Record<string, unknown>>();
+  if (!isRecord(data)) return;
+  const existing = Array.isArray(data.badges) ? data.badges : [];
+  const injected = extra.map((b) => ({
+    id: String(badgeId(b.uri)),
+    description: displayName(b),
+    icon: `phx_u_${toHex(b.uri)}`,
+    simple_icon_url: b.uri,
+  }));
+  data.badges = [...injected, ...existing];
+  return { body: data };
+}
+
 phoenix.discord.onResponse(
   { method: "GET", pathPrefix: "/users/", pathSuffix: "/profile" },
-  async (res) => {
+  (res) => {
     if (res.status < 200 || res.status >= 300) return;
-    const userId = await userIdFromPath(res.path);
-    if (!userId) return;
-    const data = res.json<Record<string, unknown>>();
-    if (!isRecord(data)) return;
-    const extra = await badgesFor(userId);
-    if (!extra.length) return;
-    const existing = Array.isArray(data.badges) ? data.badges : [];
-    const injected = extra.map((b) => ({
-      id: String(badgeId(b.uri)),
-      description: displayName(b),
-      icon: `phx_u_${toHex(b.uri)}`,
-      simple_icon_url: b.uri,
-    }));
-    data.badges = [...injected, ...existing];
-    return { body: data };
+    const rawId = matchUserId(res.path);
+    if (!rawId) return;
+    if (rawId === "@me") {
+      return phoenix.discord
+        .me()
+        .catch(() => null)
+        .then((me) => {
+          if (me?.id) return injectProfileBadges(res, me.id);
+          const data = res.json<Record<string, unknown>>();
+          const userId =
+            isRecord(data) && isRecord(data.user) && typeof data.user.id === "string"
+              ? data.user.id
+              : null;
+          return userId ? injectProfileBadges(res, userId) : undefined;
+        });
+    }
+    return injectProfileBadges(res, rawId);
   }
 );
 
 phoenix.discord.onResponse(
   { method: "GET", pathPrefix: "/users/", pathSuffix: "/badges" },
-  async (res) => {
+  (res) => {
     // `/users/@me/badges` is the directory where you order and hide your own
     // badges, and saves back to Discord, which rejects ids it never issued.
     if (res.path.startsWith("/users/@me/")) return;
@@ -186,9 +215,9 @@ phoenix.discord.onResponse(
     // leaves the badge window erroring. Give it a 200 with ours instead.
     const noBadges = res.status === 404;
     if (!noBadges && (res.status < 200 || res.status >= 300)) return;
-    const userId = await userIdFromPath(res.path);
-    if (!userId) return;
-    const extra = await badgesFor(userId);
+    const userId = matchUserId(res.path);
+    if (!userId || userId === "@me") return;
+    const extra = badgesFor(userId);
     if (!extra.length) return;
     const data = noBadges ? {} : res.json<Record<string, unknown>>();
     if (!isRecord(data)) return;
@@ -196,8 +225,8 @@ phoenix.discord.onResponse(
     const injected = extra.map((b) => ({
       badge_id: badgeId(b.uri),
       name: displayName(b),
-      description: settings.showCustom ? `Badge from ${b.source}.` : "",
-      ...(settings.showCustom ? { info_label: b.source } : {}),
+      description: showCustom ? `Badge from ${b.source}.` : "",
+      ...(showCustom ? { info_label: b.source } : {}),
       rarity: 5,
       simple_icon_url: badgeUrl(b.uri),
       simple_icon_raster_url: badgeUrl(b.uri),

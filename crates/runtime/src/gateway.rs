@@ -17,12 +17,47 @@ use phoenix_sigs::{
 
 use crate::{Error, STATE, State, js::Before};
 
+/// Per-event active flags split by phase so before-only or after-only events
+/// skip acquiring `STATE.js` for the unused phase.
+struct HookFlags {
+   before: Vec<AtomicBool>,
+   after: Vec<AtomicBool>,
+}
+
+impl HookFlags {
+   fn new(len: usize) -> Self {
+      Self {
+         before: (0..len).map(|_| AtomicBool::new(false)).collect(),
+         after: (0..len).map(|_| AtomicBool::new(false)).collect(),
+      }
+   }
+
+   fn has_before(&self, index: usize) -> bool {
+      self.before[index].load(Ordering::Acquire)
+   }
+
+   fn has_after(&self, index: usize) -> bool {
+      self.after[index].load(Ordering::Acquire)
+   }
+
+   fn listened(&self, index: usize) -> bool {
+      self.has_before(index) || self.has_after(index)
+   }
+
+   /// Updates both phase flags for `index` and returns `(was_any, is_any)`.
+   fn set(&self, index: usize, before: bool, after: bool) -> (bool, bool) {
+      let prev_before = self.before[index].swap(before, Ordering::AcqRel);
+      let prev_after = self.after[index].swap(after, Ordering::AcqRel);
+      (prev_before || prev_after, before || after)
+   }
+}
+
 /// The registry's original handlers, in [`GatewayRegistry::iter`] order, and
 /// which events a plugin listens to.
 struct Gateway {
    registry: GatewayRegistry,
    originals: Vec<GatewayHandler>,
-   hooked: Vec<AtomicBool>,
+   hooks: HookFlags,
 }
 
 static GATEWAY: OnceLock<Gateway> = OnceLock::new();
@@ -72,19 +107,19 @@ pub fn swap(
             .map(|&slot| (slot + GATEWAY_HANDLER_FIELD, detour as *const () as usize))
       })
       .collect::<Vec<(usize, usize)>>();
-   let originals = registry
+   let originals: Vec<GatewayHandler> = registry
       .iter()
       // SAFETY: the registry walk only accepts entries whose handler starts a
       // function, and every registry handler has this ABI.
       .map(|(_, entry)| unsafe { std::mem::transmute::<usize, GatewayHandler>(entry.handler) })
       .collect();
-   let hooked = registry.iter().map(|_| AtomicBool::new(false)).collect();
+   let hooks = HookFlags::new(originals.len());
 
    GATEWAY
       .set(Gateway {
          registry,
          originals,
-         hooked,
+         hooks,
       })
       .map_err(|_| Error::AlreadyStarted)?;
    let gateway = GATEWAY.get().expect("GATEWAY was set above");
@@ -157,7 +192,7 @@ pub fn check_optimistic_delete(channel_id: u64, message_id: u64) -> bool {
    let Some(id) = gateway.registry.id("MESSAGE_DELETE") else {
       return false;
    };
-   if !gateway.hooked[id.index()].load(Ordering::Acquire) || IN_JS.get() {
+   if !gateway.hooks.has_before(id.index()) || IN_JS.get() {
       return false;
    }
    let Some(state) = STATE.get() else {
@@ -176,21 +211,29 @@ pub fn check_optimistic_delete(channel_id: u64, message_id: u64) -> bool {
 /// Its `after` hooks run before Phoenix applies it, and it cannot be dropped.
 pub fn intercept(event: EventId, data: &str) -> Option<String> {
    let gateway = GATEWAY.get()?;
-   if !gateway.hooked[event.index()].load(Ordering::Acquire) || IN_JS.get() {
+   let has_before = gateway.hooks.has_before(event.index());
+   let has_after = gateway.hooks.has_after(event.index());
+   if (!has_before && !has_after) || IN_JS.get() {
       return None;
    }
    let state = STATE.get()?;
    let name = &gateway.registry.entry(event).name;
-   let replaced = match run_js(state, |engine| engine.before(event, name, data))? {
-      Before::Keep => None,
-      Before::Drop => {
-         log::warn!("gateway: {name} cannot be dropped, it went through");
-         None
-      },
-      Before::Replace(json) => Some(json),
+   let replaced = if has_before {
+      match run_js(state, |engine| engine.before(event, name, data))? {
+         Before::Keep => None,
+         Before::Drop => {
+            log::warn!("gateway: {name} cannot be dropped, it went through");
+            None
+         },
+         Before::Replace(json) => Some(json),
+      }
+   } else {
+      None
    };
-   let applied = replaced.as_deref().unwrap_or(data);
-   run_js(state, |engine| engine.after(event, name, applied, true));
+   if gateway.hooks.has_after(event.index()) {
+      let applied = replaced.as_deref().unwrap_or(data);
+      run_js(state, |engine| engine.after(event, name, applied, true));
+   }
    replaced
 }
 
@@ -198,7 +241,7 @@ pub fn intercept(event: EventId, data: &str) -> Option<String> {
 pub fn listened(event: EventId) -> bool {
    GATEWAY
       .get()
-      .is_some_and(|gateway| gateway.hooked[event.index()].load(Ordering::Acquire))
+      .is_some_and(|gateway| gateway.hooks.listened(event.index()))
 }
 
 /// Runs `data` through Phoenix's own handler for `event` ahead of the next
@@ -236,24 +279,27 @@ fn flush(gateway: &Gateway, store: *mut c_void, ctx: *mut c_void, rest: [u64; RE
    }
 }
 
+/// Updates which hook phases are active for `event`.
+pub fn sync_hooks(event: EventId, before: bool, after: bool) {
+   let Some(gateway) = GATEWAY.get() else {
+      return;
+   };
+   let (was_any, is_any) = gateway.hooks.set(event.index(), before, after);
+   if !was_any && is_any {
+      log::info!("hooked {}", gateway.registry.entry(event).name);
+   } else if was_any && !is_any {
+      log::info!("unhooked {}", gateway.registry.entry(event).name);
+   }
+}
+
 /// Routes `event` through the plugins.
 pub fn install(event: EventId) {
-   let gateway = GATEWAY
-      .get()
-      .expect("start swaps the registry before plugins load");
-   if !gateway.hooked[event.index()].swap(true, Ordering::AcqRel) {
-      log::info!("hooked {}", gateway.registry.entry(event).name);
-   }
+   sync_hooks(event, true, true);
 }
 
 /// Sends `event` straight to Phoenix again once no plugin listens to it.
 pub fn uninstall(event: EventId) {
-   let gateway = GATEWAY
-      .get()
-      .expect("start swaps the registry before plugins load");
-   if gateway.hooked[event.index()].swap(false, Ordering::AcqRel) {
-      log::info!("unhooked {}", gateway.registry.entry(event).name);
-   }
+   sync_hooks(event, false, false);
 }
 
 unsafe extern "C" fn detour(
@@ -278,17 +324,18 @@ unsafe extern "C" fn detour(
       log::error!("gateway event without a registry entry, dropped");
       return HandlerResult::OK;
    };
-   crate::remote::record(&crate::remote::Trace::Gateway {
-      event: name,
-      bytes: data.map_or(0, str::len),
-   });
+   let static_name = gateway.registry.entry(id).name.as_str();
+   crate::remote::record_gateway(static_name, data.map_or(0, str::len));
    let original = gateway.originals[id.index()];
    // SAFETY: forwarded to the registry's own handler unchanged or with
    // replaced data.
    let call = |event: &GatewayEvent| unsafe { original(store, event, ctx) };
 
-   let listened = gateway.hooked[id.index()].load(Ordering::Acquire);
-   let (true, Some(state), Some(data), false) = (listened, STATE.get(), data, IN_JS.get()) else {
+   let has_before = gateway.hooks.has_before(id.index());
+   let has_after = gateway.hooks.has_after(id.index());
+   let (true, Some(state), Some(data), false) =
+      (has_before || has_after, STATE.get(), data, IN_JS.get())
+   else {
       return call(event);
    };
    HANDLING.set(Some(Handling {
@@ -297,7 +344,11 @@ unsafe extern "C" fn detour(
       rest: event.rest,
    }));
    let original_data = data;
-   let before = run_js(state, |engine| engine.before(id, name, data)).unwrap_or(Before::Keep);
+   let before = if has_before {
+      run_js(state, |engine| engine.before(id, name, data)).unwrap_or(Before::Keep)
+   } else {
+      Before::Keep
+   };
    let (result, data) = match &before {
       Before::Drop => {
          HANDLING.set(None);
@@ -318,7 +369,9 @@ unsafe extern "C" fn detour(
    if let (Before::Replace(json), "MESSAGE_CREATE" | "MESSAGE_UPDATE") = (&before, name) {
       remember_original(original_data, json);
    }
-   run_js(state, |engine| engine.after(id, name, data, result.is_ok()));
+   if gateway.hooks.has_after(id.index()) {
+      run_js(state, |engine| engine.after(id, name, data, result.is_ok()));
+   }
    HANDLING.set(None);
    result
 }
@@ -334,17 +387,31 @@ struct Posted<'a> {
 /// is empty whenever nothing is typed, so restoring from `""` would refill it
 /// after every send.
 fn remember_original(before: &str, after: &str) {
-   let (Ok(before), Ok(after)) = (
-      serde_json::from_str::<Posted<'_>>(before),
-      serde_json::from_str::<Posted<'_>>(after),
-   ) else {
+   if before == after {
+      return;
+   }
+   let Some(platform) = crate::platform() else {
       return;
    };
-   if let (Some(original), Some(shown)) = (before.content, after.content)
-      && original != shown
-      && !shown.trim().is_empty()
-      && let Some(platform) = crate::platform()
-   {
+   if !before.contains("\"content\"") || !after.contains("\"content\"") {
+      return;
+   }
+   let Ok(Posted {
+      content: Some(shown),
+   }) = serde_json::from_str::<Posted<'_>>(after)
+   else {
+      return;
+   };
+   if shown.trim().is_empty() {
+      return;
+   }
+   let Ok(Posted {
+      content: Some(original),
+   }) = serde_json::from_str::<Posted<'_>>(before)
+   else {
+      return;
+   };
+   if original != shown {
       platform.rewritten(original.into_owned(), shown.into_owned());
    }
 }
@@ -386,5 +453,38 @@ fn run_js<T>(
          log::error!("a gateway hook panicked, the event went through unmodified");
          None
       },
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn hook_flags_track_before_and_after_independently() {
+      let flags = HookFlags::new(2);
+      assert!(!flags.has_before(0));
+      assert!(!flags.has_after(0));
+      assert!(!flags.listened(0));
+
+      assert_eq!(flags.set(0, true, false), (false, true));
+      assert!(flags.has_before(0));
+      assert!(!flags.has_after(0));
+      assert!(flags.listened(0));
+      assert!(!flags.listened(1));
+
+      assert_eq!(flags.set(0, true, true), (true, true));
+      assert!(flags.has_before(0));
+      assert!(flags.has_after(0));
+
+      assert_eq!(flags.set(0, false, true), (true, true));
+      assert!(!flags.has_before(0));
+      assert!(flags.has_after(0));
+      assert!(flags.listened(0));
+
+      assert_eq!(flags.set(0, false, false), (true, false));
+      assert!(!flags.has_before(0));
+      assert!(!flags.has_after(0));
+      assert!(!flags.listened(0));
    }
 }

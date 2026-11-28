@@ -12,18 +12,81 @@
 //! badges render natively in both profile popouts and the Badge Directory.
 
 use std::{
+   collections::HashSet,
    ffi::c_void,
    panic::{self, AssertUnwindSafe},
    slice, str,
-   sync::OnceLock,
+   sync::{
+      LazyLock, OnceLock, PoisonError, RwLock,
+      atomic::{AtomicBool, Ordering},
+   },
 };
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::desktop;
 
-use crate::gpui;
-
 const MARKER: &str = "/badge-icons/phx_u_";
+const MAX_PINNED_URLS: usize = 4096;
+const MAX_PINNED_BYTES: usize = 1024 * 1024;
+
+/// Bounded process-lifetime badge URL interner.
+///
+/// `libdiscord_media::fetch` takes a borrowed `&str` and captures it inside an
+/// opaque returned `Future` whose drop we cannot observe. Pinned entries must
+/// never be freed, so memory stays bounded via hard entry and byte caps.
+#[derive(Default)]
+struct BadgeUrlPool {
+   urls: HashSet<&'static str>,
+   bytes: usize,
+}
+
+impl BadgeUrlPool {
+   fn intern_with_limits(
+      &mut self,
+      url: &str,
+      max_urls: usize,
+      max_bytes: usize,
+   ) -> Option<&'static str> {
+      if let Some(&existing) = self.urls.get(url) {
+         return Some(existing);
+      }
+      if self.urls.len() >= max_urls || self.bytes.saturating_add(url.len()) > max_bytes {
+         return None;
+      }
+      let leaked: &'static str = Box::leak(url.to_owned().into_boxed_str());
+      self.bytes += leaked.len();
+      self.urls.insert(leaked);
+      Some(leaked)
+   }
+}
+
+static BADGE_URLS: LazyLock<RwLock<BadgeUrlPool>> =
+   LazyLock::new(|| RwLock::new(BadgeUrlPool::default()));
+static WARNED_POOL_FULL: AtomicBool = AtomicBool::new(false);
+
+fn pin_badge_url(url: &str) -> Option<(*const u8, usize)> {
+   if let Some(&existing) = BADGE_URLS
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .urls
+      .get(url)
+   {
+      return Some((existing.as_ptr(), existing.len()));
+   }
+   let pinned = BADGE_URLS
+      .write()
+      .unwrap_or_else(PoisonError::into_inner)
+      .intern_with_limits(url, MAX_PINNED_URLS, MAX_PINNED_BYTES);
+   if let Some(pinned) = pinned {
+      return Some((pinned.as_ptr(), pinned.len()));
+   }
+   if !WARNED_POOL_FULL.swap(true, Ordering::Relaxed) {
+      log::warn!(
+         "desktop badges: URL pool cap reached ({MAX_PINNED_URLS} urls / {MAX_PINNED_BYTES} bytes)"
+      );
+   }
+   None
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -118,9 +181,9 @@ unsafe fn media_fetch_detour(
          let bytes = unsafe { slice::from_raw_parts(url_ptr, url_len) };
          let url = str::from_utf8(bytes).ok()?;
          let decoded = unwrap_badge_url(url)?;
-         // The returned future borrows `&str` across `.await` points, so intern
-         // it to `'static` lifetime (bounded by distinct badge URLs seen).
-         Some(gpui::intern_str(&decoded))
+         // Pin as a bounded process-lifetime slice so the returned future can
+         // safely borrow it across arbitrary awaits.
+         pin_badge_url(&decoded)
       }))
       .ok()
       .flatten()
@@ -128,18 +191,10 @@ unsafe fn media_fetch_detour(
       None
    };
 
-   if let Some(real_url) = rewritten {
-      // SAFETY: `real_url` is a `'static` UTF-8 string slice.
-      return unsafe {
-         orig(
-            this,
-            real_url.as_ptr(),
-            real_url.len(),
-            max_bytes,
-            extra0,
-            extra1,
-         )
-      };
+   if let Some((real_ptr, real_len)) = rewritten {
+      // SAFETY: `real_ptr..real_ptr + real_len` points to a `'static` string
+      // pinned in `BADGE_URLS` for the process lifetime.
+      return unsafe { orig(this, real_ptr, real_len, max_bytes, extra0, extra1) };
    }
    // SAFETY: forward untouched arguments to original `libdiscord_media::fetch`.
    unsafe { orig(this, url_ptr, url_len, max_bytes, extra0, extra1) }
@@ -181,5 +236,39 @@ mod tests {
          unwrap_badge_url("https://cdn.discordapp.com/badge-icons/normal.png"),
          None
       );
+   }
+
+   #[test]
+   fn badge_url_pool_deduplicates_and_enforces_static_caps() {
+      let mut pool = BadgeUrlPool::default();
+      let url0 = "https://badges.example/0.png";
+      let url1 = "https://badges.example/1.png";
+      let url2 = "https://badges.example/2.png";
+
+      let first = pool
+         .intern_with_limits(url0, 2, 128)
+         .expect("first url fits");
+      let repeat = pool
+         .intern_with_limits(url0, 2, 128)
+         .expect("repeat hits existing entry");
+      assert_eq!(first.as_ptr(), repeat.as_ptr());
+      assert_eq!(pool.urls.len(), 1);
+      assert_eq!(pool.bytes, url0.len());
+
+      let second = pool
+         .intern_with_limits(url1, 2, 128)
+         .expect("second url fits");
+      assert_eq!(second, url1);
+      assert_eq!(pool.urls.len(), 2);
+
+      // URL count cap rejects new entries while keeping existing static slices valid.
+      assert_eq!(pool.intern_with_limits(url2, 2, 128), None);
+      assert_eq!(pool.intern_with_limits(url0, 2, 128), Some(first));
+
+      // Byte cap also rejects oversized additions without evicting pinned pointers.
+      let mut byte_pool = BadgeUrlPool::default();
+      assert!(byte_pool.intern_with_limits(url0, 16, url0.len()).is_some());
+      assert_eq!(byte_pool.intern_with_limits(url1, 16, url0.len()), None);
+      assert_eq!(first, url0);
    }
 }

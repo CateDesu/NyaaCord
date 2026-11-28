@@ -4,6 +4,10 @@
 use std::{
    ffi::c_void,
    ptr,
+   sync::{
+      Mutex, PoisonError,
+      atomic::{AtomicPtr, Ordering},
+   },
 };
 
 use phoenix_runtime::fetch::{
@@ -135,12 +139,56 @@ fn os_err(url: &str, context: &str) -> FetchError {
    }
 }
 
+/// Shared process-wide `WinHTTP` session handle so TCP and TLS connection pools
+/// are reused across requests.
+fn shared_session(url: &str) -> Result<*mut c_void, FetchError> {
+   static SESSION: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+   static SESSION_INIT: Mutex<()> = Mutex::new(());
+
+   let existing = SESSION.load(Ordering::Acquire);
+   if !existing.is_null() {
+      return Ok(existing);
+   }
+   let guard = SESSION_INIT.lock().unwrap_or_else(PoisonError::into_inner);
+   let existing = SESSION.load(Ordering::Acquire);
+   if !existing.is_null() {
+      return Ok(existing);
+   }
+   let agent = wide("Sunbird");
+   // SAFETY: `agent` is NUL-terminated UTF-16 and `WinHttpOpen` session handles
+   // are thread-safe for concurrent `WinHttpConnect` calls for process lifetime.
+   let session = unsafe {
+      WinHttpOpen(
+         agent.as_ptr(),
+         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+         ptr::null(),
+         ptr::null(),
+         0,
+      )
+   };
+   if session.is_null() {
+      return Err(os_err(url, "WinHttpOpen"));
+   }
+   // SAFETY: `session` is a live session handle configured before publication.
+   unsafe {
+      WinHttpSetTimeouts(session, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS);
+   }
+   SESSION.store(session, Ordering::Release);
+   drop(guard);
+   Ok(session)
+}
+
 #[expect(
    clippy::too_many_lines,
    reason = "one WinHTTP request, opened to closed"
 )]
 pub fn send(request: &Request) -> Result<Response, FetchError> {
    let url = request.url.as_str();
+   if url.contains('\0') {
+      return Err(FetchError::NotHttp {
+         url: url.to_owned(),
+      });
+   }
    let wide_url = wide(url);
    let mut host_buf = vec![0u16; 256];
    let mut path_buf = vec![0u16; wide_url.len().max(256)];
@@ -192,31 +240,21 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
    full_path.extend_from_slice(&extra_buf[..parts.extra_info_len as usize]);
    full_path.push(0);
 
-   let agent = wide("Sunbird");
-   // SAFETY: WinHTTP session lifecycle managed by RAII `Handle`.
-   let session = Handle(unsafe {
-      WinHttpOpen(
-         agent.as_ptr(),
-         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-         ptr::null(),
-         ptr::null(),
-         0,
-      )
-   });
-   if session.0.is_null() {
-      return Err(os_err(url, "WinHttpOpen"));
-   }
-   // SAFETY: `session.0` is a live session handle.
-   unsafe {
-      WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS);
-   }
+   let session = shared_session(url)?;
 
-   // SAFETY: `host_buf` is NUL-terminated UTF-16.
-   let conn = Handle(unsafe { WinHttpConnect(session.0, host_buf.as_ptr(), parts.port, 0) });
+   // SAFETY: `session` is a live shared session handle and `host_buf` is
+   // NUL-terminated UTF-16.
+   let conn = Handle(unsafe { WinHttpConnect(session, host_buf.as_ptr(), parts.port, 0) });
    if conn.0.is_null() {
       return Err(os_err(url, "WinHttpConnect"));
    }
 
+   if request.method.contains('\0') {
+      return Err(FetchError::Platform {
+         url: url.to_owned(),
+         message: "the method has a NUL byte".to_owned(),
+      });
+   }
    let verb = wide(&request.method);
    let flags = if secure { WINHTTP_FLAG_SECURE } else { 0 };
    // SAFETY: `verb` and `full_path` are NUL-terminated UTF-16.
@@ -236,6 +274,12 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
    }
 
    for (name, value) in &request.headers {
+      if name.contains('\0') || value.contains('\0') {
+         return Err(FetchError::Platform {
+            url: url.to_owned(),
+            message: "bad header".to_owned(),
+         });
+      }
       let line = wide(&format!("{name}: {value}\r\n"));
       let len = u32::try_from(line.len().saturating_sub(1)).unwrap_or(0);
       // SAFETY: `req.0` is valid and `line` has `len` UTF-16 code units.

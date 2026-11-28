@@ -7,8 +7,10 @@ import { runInNewContext } from "node:vm";
 const gateway = { messageCreate: {}, messageUpdate: {} };
 const hooks = new Map();
 let send, request, response;
+const UNCHANGED = Symbol.for("phoenix.unchanged");
 const phoenix = {
   gateway,
+  unchanged: UNCHANGED,
   hook(event, { before }) { hooks.set(event, before); },
   messages: { onSend(handler) { send = handler; } },
   discord: {
@@ -63,9 +65,10 @@ test("cleans received messages, embed-only updates, replies, and forwarded messa
   assert.equal(message.message_snapshots[1].message.embeds[0].url, clean);
 
   const update = { embeds: [{ url: tracked }] };
-  hooks.get(gateway.messageUpdate)(update);
+  assert.equal(hooks.get(gateway.messageUpdate)(update), undefined);
   assert.equal(update.embeds[0].url, clean);
-  assert.doesNotThrow(() => hooks.get(gateway.messageUpdate)(null));
+  assert.equal(hooks.get(gateway.messageCreate)({ content: "plain text", embeds: [{ url: clean }] }), UNCHANGED);
+  assert.equal(hooks.get(gateway.messageUpdate)(null), UNCHANGED);
 });
 
 test("rewrites only changed message PATCH payloads", () => {

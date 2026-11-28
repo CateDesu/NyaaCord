@@ -11,14 +11,14 @@ use std::{
    net::{SocketAddr, TcpListener, TcpStream},
    path::Path,
    sync::{
-      LazyLock, Mutex, OnceLock, PoisonError,
+      LazyLock, Mutex, MutexGuard, OnceLock, PoisonError,
       atomic::{AtomicBool, Ordering},
    },
    thread,
    time::Duration,
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 
 use crate::{
@@ -30,10 +30,9 @@ pub const ADDR: &str = "127.0.0.1:4242";
 const MAX_BODY: usize = 4 << 20;
 const MAX_EVENTS_LOG: usize = 256;
 
+static SHELL: Mutex<Shell> = Mutex::new(Shell::Off);
 static ENABLED: AtomicBool = AtomicBool::new(false);
-static RUNNING: AtomicBool = AtomicBool::new(false);
-static BOUND_ADDR: OnceLock<String> = OnceLock::new();
-static EVENTS: Ring = Ring::new(MAX_EVENTS_LOG);
+static EVENTS: EventRing = EventRing::new(MAX_EVENTS_LOG);
 
 /// The last entries of a debug log, as JSON.
 pub struct Ring {
@@ -122,9 +121,178 @@ pub enum Trace<'a> {
    },
 }
 
+/// Compact debug event stored without serializing to JSON until `/events` runs.
+#[derive(Clone)]
+enum EventEntry {
+   Gateway {
+      event: &'static str,
+      bytes: usize,
+   },
+   Http {
+      method: String,
+      path: String,
+      bytes: usize,
+   },
+   Raw(Box<RawValue>),
+}
+
+impl EventEntry {
+   fn to_raw_value(&self) -> Result<Box<RawValue>, serde_json::Error> {
+      match self {
+         Self::Gateway { event, bytes } => serde_json::value::to_raw_value(&Trace::Gateway {
+            event,
+            bytes: *bytes,
+         }),
+         Self::Http {
+            method,
+            path,
+            bytes,
+         } => serde_json::value::to_raw_value(&Trace::Http {
+            method,
+            path,
+            bytes: *bytes,
+         }),
+         Self::Raw(raw) => Ok(raw.clone()),
+      }
+   }
+}
+
+impl Serialize for EventEntry {
+   fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      match self {
+         Self::Gateway { event, bytes } => Trace::Gateway {
+            event,
+            bytes: *bytes,
+         }
+         .serialize(serializer),
+         Self::Http {
+            method,
+            path,
+            bytes,
+         } => Trace::Http {
+            method,
+            path,
+            bytes: *bytes,
+         }
+         .serialize(serializer),
+         Self::Raw(raw) => raw.serialize(serializer),
+      }
+   }
+}
+
+/// Ring buffer for `/events` storing compact typed entries lazily serialized on
+/// poll.
+struct EventRing {
+   entries: LazyLock<Mutex<VecDeque<EventEntry>>>,
+   max: usize,
+}
+
+impl EventRing {
+   const fn new(max: usize) -> Self {
+      Self {
+         entries: LazyLock::new(|| Mutex::new(VecDeque::new())),
+         max,
+      }
+   }
+
+   fn push_entry(&self, entry: EventEntry) {
+      if self.max == 0 {
+         return;
+      }
+      let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+      if entries.len() == self.max {
+         entries.pop_front();
+      }
+      entries.push_back(entry);
+   }
+
+   fn push_raw(&self, entry: &impl Serialize) {
+      if !enabled() {
+         return;
+      }
+      let entry = match serde_json::value::to_raw_value(entry) {
+         Ok(entry) => entry,
+         Err(err) => {
+            log::warn!("remote: a debug entry did not serialize: {err}");
+            return;
+         },
+      };
+      self.push_entry(EventEntry::Raw(entry));
+   }
+
+   fn clear(&self) {
+      self
+         .entries
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .clear();
+   }
+
+   fn recent(&self, query: &str, default_limit: usize) -> Reply {
+      let filter = query_param(query, "match");
+      let limit = query_param(query, "limit")
+         .and_then(|limit| limit.parse::<usize>().ok())
+         .unwrap_or(default_limit);
+      filter.map_or_else(
+         || {
+            let selected = self
+               .entries
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .iter()
+               .rev()
+               .take(limit)
+               .cloned()
+               .collect::<Vec<_>>();
+            ok_json(&selected)
+         },
+         |needle| {
+            let snapshot = self
+               .entries
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .clone();
+            let mut matched = Vec::new();
+            for entry in snapshot.iter().rev() {
+               if matched.len() >= limit {
+                  break;
+               }
+               let Ok(raw) = entry.to_raw_value() else {
+                  continue;
+               };
+               if raw.get().contains(needle.as_str()) {
+                  matched.push(raw);
+               }
+            }
+            ok_json(&matched)
+         },
+      )
+   }
+}
+
 /// Records `trace` into the debug event log when the debug shell is on.
 pub fn record(trace: &impl Serialize) {
-   EVENTS.push(trace);
+   EVENTS.push_raw(trace);
+}
+
+/// Records a gateway trace without allocating JSON until `/events` is polled.
+pub fn record_gateway(event: &'static str, bytes: usize) {
+   if !enabled() {
+      return;
+   }
+   EVENTS.push_entry(EventEntry::Gateway { event, bytes });
+}
+
+/// Records an HTTP trace without serializing JSON until `/events` is polled.
+pub fn record_http(method: &str, path: &str, bytes: usize) {
+   if !enabled() {
+      return;
+   }
+   EVENTS.push_entry(EventEntry::Http {
+      method: method.to_owned(),
+      path: path.to_owned(),
+      bytes,
+   });
 }
 
 /// Empties the debug event log.
@@ -132,19 +300,65 @@ pub fn clear_events() {
    EVENTS.clear();
 }
 
-#[must_use]
-pub fn enabled() -> bool {
-   ENABLED.load(Ordering::Relaxed)
+/// The user's switch and the listener thread together. `Armed` is on without a
+/// listener and `Stopping` is off while the listener thread is still exiting.
+/// Only that thread leaves `Stopping`, so turning the shell back on before it
+/// notices keeps the same listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shell {
+   Off,
+   Armed,
+   Listening(SocketAddr),
+   Stopping(SocketAddr),
 }
 
+impl Shell {
+   const fn is_enabled(self) -> bool {
+      matches!(self, Self::Armed | Self::Listening(_))
+   }
+
+   const fn switch(self, on: bool) -> Self {
+      match (on, self) {
+         (true, Self::Off | Self::Armed) => Self::Armed,
+         (true, Self::Listening(addr) | Self::Stopping(addr)) => Self::Listening(addr),
+         (false, Self::Off | Self::Armed) => Self::Off,
+         (false, Self::Listening(addr) | Self::Stopping(addr)) => Self::Stopping(addr),
+      }
+   }
+}
+
+fn shell() -> MutexGuard<'static, Shell> {
+   SHELL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn update_shell(state: &mut Shell, next: Shell) {
+   *state = next;
+   ENABLED.store(next.is_enabled(), Ordering::Release);
+}
+
+#[must_use]
+pub fn enabled() -> bool {
+   ENABLED.load(Ordering::Acquire)
+}
+
+/// Flips the switch without starting a listener.
 pub fn set_flag(on: bool) {
-   ENABLED.store(on, Ordering::Relaxed);
+   let mut state = shell();
+   let next = state.switch(on);
+   update_shell(&mut state, next);
+   drop(state);
 }
 
 pub fn set_enabled(on: bool) {
-   ENABLED.store(on, Ordering::Relaxed);
-   if on {
-      ensure_started();
+   set_flag(on);
+   ensure_started();
+}
+
+fn bound() -> Option<SocketAddr> {
+   let state = *shell();
+   match state {
+      Shell::Listening(addr) | Shell::Stopping(addr) => Some(addr),
+      Shell::Off | Shell::Armed => None,
    }
 }
 
@@ -193,10 +407,7 @@ fn write_token_file() {
       return;
    };
    let expected_port = expected_shell_port();
-   let owns_port = BOUND_ADDR
-      .get()
-      .and_then(|addr| addr.parse::<SocketAddr>().ok())
-      .is_some_and(|addr| addr.port() == expected_port);
+   let owns_port = bound().is_some_and(|addr| addr.port() == expected_port);
    if !owns_port {
       return;
    }
@@ -220,7 +431,10 @@ fn write_token_file() {
 /// The dashboard's URL, with the token when one is required.
 #[must_use]
 pub fn dashboard_url() -> String {
-   let url = format!("http://{}/ui", bound_addr());
+   let url = bound().map_or_else(
+      || format!("http://{ADDR}/ui"),
+      |addr| format!("http://{addr}/ui"),
+   );
    match TOKEN.get() {
       Some(token) => format!("{url}?token={token}"),
       None => url,
@@ -272,13 +486,6 @@ fn token_given(req: &Request, token: &str) -> (bool, bool) {
    (in_query || elsewhere, in_query)
 }
 
-/// Returns the actual bound `host:port` of the localhost server, falling back
-/// to [`ADDR`] if not started yet.
-#[must_use]
-pub fn bound_addr() -> &'static str {
-   BOUND_ADDR.get().map_or(ADDR, String::as_str)
-}
-
 fn bind_localhost() -> std::io::Result<(TcpListener, SocketAddr)> {
    if let Some(port) = configured_shell_port() {
       let listener = TcpListener::bind(("127.0.0.1", port))?;
@@ -298,44 +505,60 @@ fn bind_localhost() -> std::io::Result<(TcpListener, SocketAddr)> {
 }
 
 pub fn ensure_started() {
-   if !enabled() {
-      return;
-   }
-   if RUNNING.swap(true, Ordering::AcqRel) {
+   let mut state = shell();
+   if !matches!(*state, Shell::Armed) {
       return;
    }
    let (listener, addr) = match bind_localhost() {
       Ok(bound) => bound,
       Err(err) => {
+         drop(state);
          log::error!("remote shell: bind 127.0.0.1 failed: {err}");
-         RUNNING.store(false, Ordering::Release);
          return;
       },
    };
-   let addr_str = addr.to_string();
-   let _ = BOUND_ADDR.set(addr_str.clone());
+   update_shell(&mut state, Shell::Listening(addr));
+   drop(state);
    write_token_file();
    let _ = listener.set_nonblocking(true);
-   log::info!("debug shell listening on http://{addr_str}");
+   log::info!("debug shell listening on http://{addr}");
 
-   thread::spawn(move || {
-      while enabled() {
-         match listener.accept() {
-            Ok((stream, _)) => {
-               thread::spawn(move || handle(stream));
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-               thread::sleep(Duration::from_millis(100));
-            },
-            Err(err) => {
-               log::warn!("remote shell accept: {err}");
-               thread::sleep(Duration::from_millis(250));
-            },
+   if let Err(err) = thread::Builder::new()
+      .name("phoenix-remote".to_owned())
+      .spawn(move || {
+         loop {
+            let mut state = shell();
+            if matches!(*state, Shell::Stopping(_)) {
+               drop(listener);
+               update_shell(&mut state, Shell::Off);
+               break;
+            }
+            drop(state);
+            match listener.accept() {
+               Ok((stream, _)) => {
+                  thread::spawn(move || handle(stream));
+               },
+               Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                  thread::sleep(Duration::from_millis(100));
+               },
+               Err(err) => {
+                  log::warn!("remote shell accept: {err}");
+                  thread::sleep(Duration::from_millis(250));
+               },
+            }
          }
+         log::info!("remote shell stopped");
+      })
+   {
+      let mut state = shell();
+      if *state == Shell::Listening(addr) {
+         update_shell(&mut state, Shell::Armed);
+      } else if *state == Shell::Stopping(addr) {
+         update_shell(&mut state, Shell::Off);
       }
-      log::info!("remote shell stopped");
-      RUNNING.store(false, Ordering::Release);
-   });
+      drop(state);
+      log::error!("remote shell: spawn failed: {err}");
+   }
 }
 
 /// A debug shell request.
@@ -782,10 +1005,7 @@ fn update_state() -> Reply {
       found: Option<Found>,
    }
 
-   // Read `busy` with Acquire ordering before `status` and `found` so any
-   // completed check/apply publishes its final state before clearing `busy`.
-   let busy = crate::update::busy();
-   let status = crate::update::status();
+   let (busy, status) = crate::update::snapshot();
    let found = crate::update::found().map(|found| Found {
       loader: found.loader,
       plugins: found.plugins,
@@ -887,6 +1107,7 @@ fn plugin_route(method: &str, rest: &str, body: &[u8]) -> Reply {
             return err("400 Bad Request", "expected JSON {key}");
          };
          crate::press(name, &req.key);
+         crate::refresh_settings();
          ok_json(&Done::Pressed(&req.key))
       },
       _ => err("404 Not Found", "unknown plugin route"),
@@ -1027,5 +1248,65 @@ mod tests {
       assert_eq!(parse_shell_port("0"), None);
       assert_eq!(parse_shell_port("65536"), None);
       assert_eq!(parse_shell_port("abc"), None);
+   }
+
+   #[test]
+   fn re_enabling_stopping_shell_keeps_existing_listener() {
+      let addr: SocketAddr = "127.0.0.1:4242".parse().unwrap();
+      assert_eq!(Shell::Off.switch(true), Shell::Armed);
+      assert_eq!(Shell::Armed.switch(false), Shell::Off);
+      assert_eq!(Shell::Listening(addr).switch(false), Shell::Stopping(addr));
+      assert_eq!(Shell::Stopping(addr).switch(true), Shell::Listening(addr));
+      assert!(!Shell::Off.is_enabled());
+      assert!(Shell::Armed.is_enabled());
+      assert!(Shell::Listening(addr).is_enabled());
+      assert!(!Shell::Stopping(addr).is_enabled());
+   }
+
+   #[test]
+   fn event_ring_serializes_typed_entries_lazily_on_poll() {
+      let ring = EventRing::new(3);
+      ring.push_entry(EventEntry::Gateway {
+         event: "MESSAGE_CREATE",
+         bytes: 42,
+      });
+      ring.push_entry(EventEntry::Http {
+         method: "POST".to_owned(),
+         path: "/channels/1/messages".to_owned(),
+         bytes: 17,
+      });
+      ring.push_entry(EventEntry::Gateway {
+         event: "PRESENCE_UPDATE",
+         bytes: 100,
+      });
+      ring.push_entry(EventEntry::Gateway {
+         event: "TYPING_START",
+         bytes: 12,
+      });
+
+      let (status, _, body) = ring.recent("", 10);
+      assert_eq!(status, "200 OK");
+      let entries: Vec<serde_json::Value> = serde_json::from_slice(&body).expect("valid json");
+      assert_eq!(entries.len(), 3);
+      assert_eq!(entries[0]["source"], "gateway");
+      assert_eq!(entries[0]["event"], "TYPING_START");
+      assert_eq!(entries[0]["bytes"], 12);
+      assert_eq!(entries[1]["event"], "PRESENCE_UPDATE");
+      assert_eq!(entries[2]["source"], "http");
+      assert_eq!(entries[2]["method"], "POST");
+      assert_eq!(entries[2]["path"], "/channels/1/messages");
+      assert_eq!(entries[2]["bytes"], 17);
+
+      let (_, _, filtered_body) = ring.recent("match=PRESENCE_UPDATE&limit=5", 10);
+      let filtered: Vec<serde_json::Value> =
+         serde_json::from_slice(&filtered_body).expect("filtered json");
+      assert_eq!(filtered.len(), 1);
+      assert_eq!(filtered[0]["event"], "PRESENCE_UPDATE");
+
+      let (_, _, limited_body) = ring.recent("limit=1", 10);
+      let limited: Vec<serde_json::Value> =
+         serde_json::from_slice(&limited_body).expect("limited json");
+      assert_eq!(limited.len(), 1);
+      assert_eq!(limited[0]["event"], "TYPING_START");
    }
 }

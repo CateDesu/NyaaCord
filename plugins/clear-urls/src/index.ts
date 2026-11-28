@@ -1,8 +1,8 @@
 // @description Removes tracking parameters from links you send and receive
-// @version 0.1.3
+// @version 0.1.4
 // @author amaanq
 
-const { gateway } = phoenix;
+const { gateway, unchanged } = phoenix;
 
 const TRACKERS = [
   /^utm_/,
@@ -13,6 +13,7 @@ const TRACKERS = [
 // Short parameter names are tracking only on these hosts. Elsewhere they are
 // often real parameters, such as a YouTube start time.
 const X = /(^|\.)(twitter\.com|x\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|fixvx\.com|xcancel\.com)$/;
+const X_PARAMS = new Set(["s", "t", "mx", "ct", "cn"]);
 const TIKTOK = /(^|\.)tiktok\.com$/;
 const YOUTUBE = /(^|\.)(youtube\.com|youtu\.be)$/;
 const SCOPED = new Map([
@@ -21,9 +22,9 @@ const SCOPED = new Map([
   ["si", /(^|\.)(youtube\.com|youtu\.be|spotify\.com|soundcloud\.com)$/],
 ]);
 
-const isTracker = (key: string, host: string) =>
-  (X.test(host) && ["s", "t", "mx", "ct", "cn"].includes(key))
-  || (TIKTOK.test(host) && (key === "s" || key === "t"))
+const isTracker = (key: string, host: string, isX: boolean, isTikTok: boolean) =>
+  (isX && X_PARAMS.has(key))
+  || (isTikTok && (key === "s" || key === "t"))
   || SCOPED.get(key)?.test(host)
   || TRACKERS.some((tracker) => tracker.test(key));
 
@@ -34,6 +35,8 @@ const clean = (url: string) => {
   const end = hash === -1 ? url.length : hash;
   const authority = url.slice(url.indexOf("//") + 2).split(/[/?#]/)[0];
   const host = authority.slice(authority.lastIndexOf("@") + 1).split(":")[0].toLowerCase().replace(/\.$/, "");
+  const isX = X.test(host);
+  const isTikTok = !isX && TIKTOK.test(host);
   const pairs = url.slice(query + 1, end).split("&");
   let stripped = false;
   const kept = pairs.filter((pair) => {
@@ -44,7 +47,7 @@ const clean = (url: string) => {
     } catch {
       return true;
     }
-    if (isTracker(key, host)) {
+    if (isTracker(key, host, isX, isTikTok)) {
       stripped = true;
       return false;
     }
@@ -95,7 +98,9 @@ const rewrite = (messages: unknown[]) => {
   return changed;
 };
 
-const before = (message: Message) => { rewrite([message]); };
+const before = (message: Message): symbol | void => {
+  if (!rewrite([message])) return unchanged;
+};
 phoenix.hook(gateway.messageCreate, { before });
 phoenix.hook(gateway.messageUpdate, { before });
 phoenix.messages.onSend((text) => {

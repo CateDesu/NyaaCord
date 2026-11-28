@@ -8,7 +8,7 @@ version.workspace = true
 [target.'cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
 flub               = { workspace = true }
 log                = { workspace = true }
-phoenix-hook       = { workspace = true }
+phoenix-hook       = { features = [ "disasm" ], workspace = true }
 phoenix-runtime    = { features = [ "sqlite" ], workspace = true }
 phoenix-sigs       = { workspace = true }
 phoenix-ui-desktop = { workspace = true }

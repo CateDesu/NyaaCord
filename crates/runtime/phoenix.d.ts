@@ -903,9 +903,10 @@ declare namespace Phoenix {
 
   interface Hooks<P> {
     /// Runs before the client's handler. Return a payload to replace it, `false` to drop the
-    /// event, or nothing to pass the (possibly mutated) payload on. The replacement is
-    /// re-serialized with JSON.stringify, so integers above 2^53 lose precision.
-    before?(payload: P): P | false | void;
+    /// event, `phoenix.unchanged` to leave it untouched without re-serializing, or nothing to
+    /// pass the (possibly mutated) payload on. The replacement is re-serialized with
+    /// JSON.stringify, so integers above 2^53 lose precision.
+    before?(payload: P): P | false | symbol | void;
     /// Runs after the client's handler with the payload it saw. `ok` is false when the handler
     /// returned an error.
     after?(payload: P, ok: boolean): void;
@@ -971,6 +972,8 @@ declare namespace Phoenix {
 
   interface Api {
     readonly gateway: Gateway;
+    /// Sentinel returned from a gateway `before` hook when the payload was not modified.
+    readonly unchanged?: symbol;
     /// Observes a hook point after the client handled it.
     on<P>(sig: Sig<P>, listener: (payload: P) => void): void;
     hook<P>(sig: Sig<P>, hooks: Hooks<P>): void;
@@ -1272,7 +1275,10 @@ declare namespace Phoenix {
 
   interface ButtonOptions {
     icon: Icon;
+    /// Accessible label, also shown as the hover tooltip on desktop when `tooltip` is omitted.
     label: string;
+    /// Optional hover tooltip text on desktop; defaults to `label`.
+    tooltip?: string;
     /// Optional 32-bit ARGB icon tint.
     tint?: number;
     priority?: number;
@@ -1282,6 +1288,8 @@ declare namespace Phoenix {
   interface ButtonPatch {
     icon?: Icon;
     label?: string;
+    /// Optional hover tooltip override on desktop; pass `null` to fall back to `label`.
+    tooltip?: string | null;
     /// 32-bit ARGB icon tint; pass `null` to reset to the default color.
     tint?: number | null;
   }
@@ -1381,8 +1389,9 @@ declare namespace Phoenix {
     /// working Back button/gesture, scrollable syntax-highlighted code sections, and action buttons.
     openPage(options: { title: string; sections: PageSection[] }): PageHandle;
     /// Hides every Phoenix view matching `accessibilityId` (e.g. `"composer.gift"` or
-    /// `"Record Voice Message"`) by omitting it from its parent's child list. Call the returned
-    /// function to restore it.
+    /// `"Record Voice Message"`) by omitting it from its parent's child list. On desktop,
+    /// `"composer.gift"` removes the Nitro Gift button from the chat box; other ids are no-ops.
+    /// Call the returned function to restore it.
     hide(accessibilityId: string): Remover;
     /// Observes or intercepts any Phoenix view event (e.g. `"rowDoubleTap"`, `"press"`),
     /// filtered by event name in Rust. With `intercept: true`, return `false` to pass the event

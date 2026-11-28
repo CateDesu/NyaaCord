@@ -16,12 +16,12 @@
 //!    tinted left accent bar — without ever modifying `message.content`.
 
 use std::{
-   collections::HashMap,
+   collections::{HashMap, HashSet},
    ffi::c_void,
    ptr,
    sync::{
-      LazyLock, OnceLock, RwLock,
-      atomic::{AtomicUsize, Ordering},
+      Arc, LazyLock, OnceLock, PoisonError, RwLock,
+      atomic::{AtomicU64, AtomicUsize, Ordering},
       mpsc,
    },
 };
@@ -61,6 +61,9 @@ type RenderRowFn = unsafe extern "C" fn(
    s6: u64,
 ) -> *mut RawAnyElement;
 
+/// Default muted HSLA color for accessory lines without an explicit `color`.
+const MUTED_HSLA: [f32; 4] = [0.60, 0.08, 0.62, 0.85];
+
 /// One rendered plugin message accessory line for Desktop GPUI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderedAccessory {
@@ -70,9 +73,171 @@ pub struct RenderedAccessory {
    pub tint: Option<u32>,
 }
 
+/// Precomputed accessory item stored in `CACHE` so GPUI render frames do zero
+/// `Vec`/`String` cloning and zero per-frame `argb_to_hsla` conversions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrecomputedAccessory {
+   pub priority: i32,
+   pub text: String,
+   pub color: Option<u32>,
+   pub color_hsla: [f32; 4],
+   pub tint: Option<u32>,
+   pub tint_rgba: Option<u32>,
+   pub tint_hsla: Option<[f32; 4]>,
+}
+
+impl PrecomputedAccessory {
+   fn from_rendered(item: RenderedAccessory) -> Self {
+      let color_hsla = item.color.map_or(MUTED_HSLA, gpui::argb_to_hsla);
+      let tint_rgba = item.tint.map(argb_to_rgba);
+      let tint_hsla = item.tint.map(gpui::argb_to_hsla);
+      Self {
+         priority: item.priority,
+         text: item.text,
+         color: item.color,
+         color_hsla,
+         tint: item.tint,
+         tint_rgba,
+         tint_hsla,
+      }
+   }
+
+   #[cfg(test)]
+   fn to_rendered(&self) -> RenderedAccessory {
+      RenderedAccessory {
+         priority: self.priority,
+         text: self.text.clone(),
+         color: self.color,
+         tint: self.tint,
+      }
+   }
+}
+
+static EMPTY_ACCESSORIES: LazyLock<Arc<[PrecomputedAccessory]>> =
+   LazyLock::new(|| Arc::from([]));
+
+fn precompute_items(mut items: Vec<RenderedAccessory>) -> Arc<[PrecomputedAccessory]> {
+   if items.is_empty() {
+      return Arc::clone(&EMPTY_ACCESSORIES);
+   }
+   items.sort_by_key(|a| a.priority);
+   items
+      .into_iter()
+      .map(PrecomputedAccessory::from_rendered)
+      .collect::<Vec<_>>()
+      .into()
+}
+
 enum CacheEntry {
-   Pending,
-   Ready(Vec<RenderedAccessory>),
+   Pending(u64),
+   Ready(Arc<[PrecomputedAccessory]>),
+}
+
+enum CacheLookup {
+   Missing,
+   PendingOrEmpty,
+   Ready(Arc<[PrecomputedAccessory]>),
+}
+
+struct CacheSlot {
+   entry: CacheEntry,
+   last_used: AtomicU64,
+}
+
+#[derive(Default)]
+struct Cache {
+   epoch: u64,
+   clock: AtomicU64,
+   entries: HashMap<u64, CacheSlot>,
+}
+
+impl Cache {
+   fn next_tick(&self) -> u64 {
+      self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+   }
+
+   fn touch(&self, slot: &CacheSlot) {
+      let tick = self.next_tick();
+      slot.last_used.store(tick, Ordering::Relaxed);
+   }
+
+   fn new_slot(&self, entry: CacheEntry) -> CacheSlot {
+      CacheSlot {
+         entry,
+         last_used: AtomicU64::new(self.next_tick()),
+      }
+   }
+
+   /// Evicts the oldest ~25% of entries by insertion/access order when the cache
+   /// reaches `max_entries`, avoiding a full cache wipe on active scroll views.
+   fn evict_if_full(&mut self, max_entries: usize) {
+      if self.entries.len() < max_entries {
+         return;
+      }
+      let evict = (max_entries / 4).max(1);
+      let target = max_entries.saturating_sub(evict);
+      let to_remove = self.entries.len().saturating_sub(target);
+      if to_remove == 0 {
+         return;
+      }
+      if to_remove >= self.entries.len() {
+         self.entries.clear();
+         return;
+      }
+      let mut order: Vec<(u64, u64)> = self
+         .entries
+         .iter()
+         .map(|(&mid, slot)| (slot.last_used.load(Ordering::Relaxed), mid))
+         .collect();
+      order.select_nth_unstable_by_key(to_remove, |&(tick, mid)| (tick, mid));
+      for &(_, mid) in &order[..to_remove] {
+         self.entries.remove(&mid);
+      }
+   }
+
+   fn mark_pending_in(&mut self, message_id: u64, max_entries: usize) -> bool {
+      if self.entries.contains_key(&message_id) {
+         return false;
+      }
+      self.evict_if_full(max_entries);
+      let epoch = self.epoch;
+      let slot = self.new_slot(CacheEntry::Pending(epoch));
+      self.entries.insert(message_id, slot);
+      true
+   }
+
+   fn lookup_slot(&self, message_id: u64) -> CacheLookup {
+      let Some(slot) = self.entries.get(&message_id) else {
+         return CacheLookup::Missing;
+      };
+      self.touch(slot);
+      match &slot.entry {
+         CacheEntry::Pending(_) => CacheLookup::PendingOrEmpty,
+         CacheEntry::Ready(items) if items.is_empty() => CacheLookup::PendingOrEmpty,
+         CacheEntry::Ready(items) => CacheLookup::Ready(Arc::clone(items)),
+      }
+   }
+
+   #[cfg(test)]
+   fn lookup_ready(&self, message_id: u64) -> Option<Arc<[PrecomputedAccessory]>> {
+      match self.lookup_slot(message_id) {
+         CacheLookup::Ready(items) => Some(items),
+         CacheLookup::Missing | CacheLookup::PendingOrEmpty => None,
+      }
+   }
+
+   fn collect_pending(&self, batch: &[u64]) -> Vec<(u64, u64)> {
+      let mut pending = Vec::with_capacity(batch.len());
+      for &mid in batch {
+         if let Some(slot) = self.entries.get(&mid)
+            && let CacheEntry::Pending(epoch) = slot.entry
+            && epoch == self.epoch
+         {
+            pending.push((mid, epoch));
+         }
+      }
+      pending
+   }
 }
 
 static ORIG_RENDER_ROW: OnceLock<RenderRowFn> = OnceLock::new();
@@ -82,11 +247,11 @@ static MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static BODY_MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static ROW_COLORS_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
-static CACHE: LazyLock<RwLock<HashMap<u64, CacheEntry>>> =
-   LazyLock::new(|| RwLock::new(HashMap::new()));
+static CACHE: LazyLock<RwLock<Cache>> = LazyLock::new(|| RwLock::new(Cache::default()));
 static WORKER_TX: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
 
 const MAX_CACHE_ENTRIES: usize = 8192;
+const MAX_WORKER_BATCH: usize = 64;
 
 pub fn set_active_count(count: usize) {
    ACTIVE_COUNT.store(count, Ordering::Release);
@@ -96,24 +261,151 @@ pub fn set_active_count(count: usize) {
 }
 
 pub fn clear_cache() {
-   if let Ok(mut map) = CACHE.write() {
-      map.clear();
+   let mut cache = CACHE.write().unwrap_or_else(PoisonError::into_inner);
+   cache.epoch = cache.epoch.wrapping_add(1);
+   cache.entries.clear();
+}
+
+pub fn cache_epoch() -> u64 {
+   CACHE
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .epoch
+}
+
+fn set_rendered_in(
+   cache: &mut Cache,
+   message_id: u64,
+   expected_epoch: Option<u64>,
+   items: Vec<RenderedAccessory>,
+   max_entries: usize,
+) -> bool {
+   if let Some(epoch) = expected_epoch
+      && cache.epoch != epoch
+   {
+      return false;
    }
+   let precomputed = precompute_items(items);
+   if !cache.entries.contains_key(&message_id) {
+      cache.evict_if_full(max_entries);
+   }
+   let prev_same = matches!(
+      cache.entries.get(&message_id).map(|slot| &slot.entry),
+      Some(CacheEntry::Ready(old)) if old.as_ref() == precomputed.as_ref()
+   );
+   let slot = cache.new_slot(CacheEntry::Ready(precomputed));
+   cache.entries.insert(message_id, slot);
+   !prev_same
 }
 
 /// Stores freshly evaluated accessories for `message_id` and requests a repaint
 /// of Discord's window so edits/deletes appear immediately.
-pub fn set_rendered(message_id: u64, mut items: Vec<RenderedAccessory>) {
-   items.sort_by_key(|a| a.priority);
-   let changed = CACHE.write().is_ok_and(|mut map| {
-      if map.len() > MAX_CACHE_ENTRIES {
-         map.clear();
-      }
-      let prev_same = matches!(map.get(&message_id), Some(CacheEntry::Ready(old)) if *old == items);
-      map.insert(message_id, CacheEntry::Ready(items));
-      !prev_same
-   });
+pub fn set_rendered(message_id: u64, items: Vec<RenderedAccessory>) {
+   let changed = {
+      let mut cache = CACHE.write().unwrap_or_else(PoisonError::into_inner);
+      set_rendered_in(&mut cache, message_id, None, items, MAX_CACHE_ENTRIES)
+   };
    if changed {
+      invalidate_discord_windows();
+   }
+}
+
+/// Stores asynchronously resolved accessories only if no `clear_cache` has
+/// invalidated `epoch` in the meantime.
+pub fn set_rendered_for_epoch(message_id: u64, epoch: u64, items: Vec<RenderedAccessory>) {
+   let changed = {
+      let mut cache = CACHE.write().unwrap_or_else(PoisonError::into_inner);
+      set_rendered_in(&mut cache, message_id, Some(epoch), items, MAX_CACHE_ENTRIES)
+   };
+   if changed {
+      invalidate_discord_windows();
+   }
+}
+
+fn finish_pending_in(
+   cache: &mut Cache,
+   mid: u64,
+   epoch: u64,
+   items: Vec<RenderedAccessory>,
+) -> bool {
+   if cache.epoch != epoch {
+      return false;
+   }
+   let precomputed = precompute_items(items);
+   let non_empty = !precomputed.is_empty();
+   let tick = cache.next_tick();
+   let Some(slot) = cache.entries.get_mut(&mid) else {
+      return false;
+   };
+   if !matches!(slot.entry, CacheEntry::Pending(entry_epoch) if entry_epoch == epoch) {
+      return false;
+   }
+   slot.entry = CacheEntry::Ready(precomputed);
+   slot.last_used.store(tick, Ordering::Relaxed);
+   non_empty
+}
+
+fn finish_pending_batch_in(
+   cache: &mut Cache,
+   results: Vec<(u64, u64, Vec<RenderedAccessory>)>,
+) -> bool {
+   let mut any_visible = false;
+   for (mid, epoch, items) in results {
+      if finish_pending_in(cache, mid, epoch, items) {
+         any_visible = true;
+      }
+   }
+   any_visible
+}
+
+#[cfg(test)]
+pub fn finish_pending(mid: u64, epoch: u64, items: Vec<RenderedAccessory>) -> bool {
+   CACHE
+      .write()
+      .is_ok_and(|mut cache| finish_pending_in(&mut cache, mid, epoch, items))
+}
+
+#[cfg(test)]
+pub fn mark_pending_for_test(mid: u64) -> u64 {
+   CACHE.write().map_or(0, |mut cache| {
+      let epoch = cache.epoch;
+      let slot = cache.new_slot(CacheEntry::Pending(epoch));
+      cache.entries.insert(mid, slot);
+      epoch
+   })
+}
+
+#[cfg(test)]
+pub fn cached_for_test(mid: u64) -> Option<Vec<RenderedAccessory>> {
+   let cache = CACHE.read().ok()?;
+   match &cache.entries.get(&mid)?.entry {
+      CacheEntry::Pending(_) => None,
+      CacheEntry::Ready(items) => Some(items.iter().map(PrecomputedAccessory::to_rendered).collect()),
+   }
+}
+
+fn process_worker_batch(batch: &[u64]) {
+   if ACTIVE_COUNT.load(Ordering::Acquire) == 0 || batch.is_empty() {
+      return;
+   }
+   let pending = CACHE
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .collect_pending(batch);
+   if pending.is_empty() {
+      return;
+   }
+   let results = phoenix_runtime::engine().map_or_else(Vec::new, |engine| {
+      crate::js::ui::render_accessories_batch(&engine, &pending)
+   });
+   if results.is_empty() {
+      return;
+   }
+   let any_visible = {
+      let mut cache = CACHE.write().unwrap_or_else(PoisonError::into_inner);
+      finish_pending_batch_in(&mut cache, results)
+   };
+   if any_visible {
       invalidate_discord_windows();
    }
 }
@@ -124,36 +416,28 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
       let _ = std::thread::Builder::new()
          .name("sunbird-msg-acc".to_owned())
          .spawn(move || {
+            let mut batch = Vec::new();
+            let mut seen = HashSet::new();
             while let Ok(id) = rx.recv() {
-               // Coalesce burst requests for the same message ID.
-               let mut batch = vec![id];
-               while let Ok(more) = rx.try_recv() {
-                  if !batch.contains(&more) {
+               // Coalesce burst requests for queued message IDs into one JS lock
+               // while capping each batch so rapid scrolling does not starve other hooks.
+               batch.clear();
+               seen.clear();
+               seen.insert(id);
+               batch.push(id);
+               while batch.len() < MAX_WORKER_BATCH
+                  && let Ok(more) = rx.try_recv()
+               {
+                  if seen.insert(more) {
                      batch.push(more);
                   }
                }
-               let mut any_visible = false;
-               for mid in batch {
-                  if ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
-                     break;
-                  }
-                  let mut items = phoenix_runtime::engine().map_or_else(Vec::new, |engine| {
-                     crate::js::ui::render_accessories(&engine, mid)
-                  });
-                  items.sort_by_key(|a| a.priority);
-                  let non_empty = !items.is_empty();
-                  if let Ok(mut map) = CACHE.write() {
-                     if map.len() > MAX_CACHE_ENTRIES {
-                        map.clear();
-                     }
-                     map.insert(mid, CacheEntry::Ready(items));
-                  }
-                  if non_empty {
-                     any_visible = true;
-                  }
-               }
-               if any_visible {
-                  invalidate_discord_windows();
+               if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                  process_worker_batch(&batch);
+               }))
+               .is_err()
+               {
+                  log::error!("desktop accessories: worker batch panicked");
                }
             }
          });
@@ -161,26 +445,20 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
    })
 }
 
-fn lookup_cached(message_id: u64) -> Option<Vec<RenderedAccessory>> {
-   if let Ok(map) = CACHE.read()
-      && let Some(entry) = map.get(&message_id)
-   {
-      return match entry {
-         CacheEntry::Pending => None,
-         CacheEntry::Ready(items) if items.is_empty() => None,
-         CacheEntry::Ready(items) => Some(items.clone()),
-      };
+fn lookup_cached(message_id: u64) -> Option<Arc<[PrecomputedAccessory]>> {
+   let lookup = CACHE
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .lookup_slot(message_id);
+   match lookup {
+      CacheLookup::Ready(items) => return Some(items),
+      CacheLookup::PendingOrEmpty => return None,
+      CacheLookup::Missing => {},
    }
-   let should_queue = CACHE.write().is_ok_and(|mut map| {
-      if map.contains_key(&message_id) {
-         return false;
-      }
-      if map.len() > MAX_CACHE_ENTRIES {
-         map.clear();
-      }
-      map.insert(message_id, CacheEntry::Pending);
-      true
-   });
+   let should_queue = CACHE
+      .write()
+      .unwrap_or_else(PoisonError::into_inner)
+      .mark_pending_in(message_id, MAX_CACHE_ENTRIES);
    if should_queue {
       let _ = ensure_worker().send(message_id);
    }
@@ -190,10 +468,11 @@ fn lookup_cached(message_id: u64) -> Option<Vec<RenderedAccessory>> {
 /// Fast read-only tint lookup for `build_body_detour` (called inside
 /// `MessageRow::render`). Cache misses are queued right afterward by
 /// `render_row_detour`, which triggers a repaint.
-fn lookup_cached_tint(message_id: u64) -> Option<u32> {
-   match CACHE.read().ok()?.get(&message_id)? {
-      CacheEntry::Ready(items) => items.iter().rev().find_map(|item| item.tint),
-      CacheEntry::Pending => None,
+fn lookup_cached_tint_rgba(message_id: u64) -> Option<u32> {
+   let cache = CACHE.read().unwrap_or_else(PoisonError::into_inner);
+   match &cache.entries.get(&message_id)?.entry {
+      CacheEntry::Ready(items) => items.iter().rev().find_map(|item| item.tint_rgba),
+      CacheEntry::Pending(_) => None,
    }
 }
 
@@ -219,7 +498,8 @@ pub fn invalidate_discord_windows() {
 // Anchor Locator & Inline Hook
 // ---------------------------------------------------------------------------
 
-/// Locates and hooks Discord's GPUI `MessageRow::render` from `DllMain`.
+/// Locates and hooks Discord's GPUI `MessageRow::render` during
+/// [`crate::prepare`].
 pub fn install(image: &Image<'static>) {
    if !gpui::supports_accessories() {
       log::warn!("desktop accessories: GPUI text/push primitives unavailable, skipping");
@@ -316,25 +596,24 @@ unsafe extern "C" fn build_body_detour(
    let Some(orig) = ORIG_BUILD_BODY.get().copied() else {
       return ptr::null_mut();
    };
-   if ACTIVE_COUNT.load(Ordering::Relaxed) == 0 || msg.is_null() || config.is_null() {
+   if ACTIVE_COUNT.load(Ordering::Acquire) == 0 || msg.is_null() || config.is_null() {
       // SAFETY: forwards all arguments verbatim to the original body builder.
       return unsafe { orig(msg, config, a2, a3, s0, s1) };
    }
 
-   let msg_off = BODY_MSG_ID_OFFSET.load(Ordering::Relaxed);
+   let msg_off = BODY_MSG_ID_OFFSET.load(Ordering::Acquire);
    // SAFETY: `msg` is Discord's live `&MessageViewData` and `msg_off` was
    // decoded from `build_message_body`'s own `message_id` read.
    let message_id = unsafe { ptr::read_unaligned(msg.cast::<u8>().add(msg_off).cast::<u64>()) };
-   let Some(argb) = (message_id != 0)
-      .then(|| lookup_cached_tint(message_id))
+   let Some(rgba) = (message_id != 0)
+      .then(|| lookup_cached_tint_rgba(message_id))
       .flatten()
    else {
       // SAFETY: no tint for this message; forward verbatim.
       return unsafe { orig(msg, config, a2, a3, s0, s1) };
    };
 
-   let rgba = argb_to_rgba(argb);
-   let base_off = ROW_COLORS_OFFSET.load(Ordering::Relaxed);
+   let base_off = ROW_COLORS_OFFSET.load(Ordering::Acquire);
    // SAFETY: `config` lives on `MessageRow::render`'s thread-local stack frame;
    // we temporarily override the two POD `u32` `0xRRGGBBAA` body text color
    // slots (`row_colors + 0x00` default and `+ 0x34` pending/muted) and restore
@@ -374,11 +653,11 @@ unsafe extern "C" fn render_row_detour(
    // `MessageRow::render`.
    let out = unsafe { orig(sret, row, a2, a3, s0, s1, s2, s3, s4, s5, s6) };
 
-   if ACTIVE_COUNT.load(Ordering::Relaxed) == 0 || row.is_null() || sret.is_null() {
+   if ACTIVE_COUNT.load(Ordering::Acquire) == 0 || row.is_null() || sret.is_null() {
       return out;
    }
 
-   let offset = MSG_ID_OFFSET.load(Ordering::Relaxed);
+   let offset = MSG_ID_OFFSET.load(Ordering::Acquire);
    // SAFETY: `row` is Discord's live `&MessageRow` and `offset` was decoded
    // from its `message-content-{id}` formatting read.
    let message_id = unsafe { row.cast::<u8>().add(offset).cast::<u64>().read_unaligned() };
@@ -390,22 +669,22 @@ unsafe extern "C" fn render_row_detour(
       return out;
    };
 
-   let mut lines = Vec::new();
-   let mut tint: Option<u32> = None;
-   for item in &items {
-      if item.tint.is_some() {
-         tint = item.tint;
+   let mut has_lines = false;
+   let mut tint_hsla: Option<[f32; 4]> = None;
+   for item in items.iter() {
+      if item.tint_hsla.is_some() {
+         tint_hsla = item.tint_hsla;
       }
       if !item.text.is_empty() {
-         lines.push((item.text.clone(), item.color));
+         has_lines = true;
       }
    }
-   if lines.is_empty() && tint.is_none() {
+   if !has_lines && tint_hsla.is_none() {
       return out;
    }
 
    let _ = std::panic::catch_unwind(|| {
-      gpui::wrap_with_accessories(sret, &lines, tint);
+      gpui::wrap_with_accessories(sret, &items, has_lines, tint_hsla);
    });
    out
 }
@@ -496,5 +775,196 @@ mod tests {
       assert_eq!(argb_to_rgba(0x8058_65F2), 0x5865_F280);
       assert_eq!(argb_to_rgba(0x00F2_3F43), 0xF23F_43FF);
       assert_eq!(argb_to_rgba(0), 0);
+   }
+
+   #[test]
+   fn finish_pending_preserves_ready_cleared_and_newer_epoch_entries() {
+      let item = |priority, text: &str| RenderedAccessory {
+         priority,
+         text: text.to_owned(),
+         color: None,
+         tint: None,
+      };
+      let mut cache = Cache {
+         epoch: 1,
+         clock: AtomicU64::new(0),
+         entries: HashMap::new(),
+      };
+
+      // Pending transitions to Ready sorted by priority with precomputed HSLA.
+      assert!(cache.mark_pending_in(1, MAX_CACHE_ENTRIES));
+      assert!(finish_pending_in(
+         &mut cache,
+         1,
+         1,
+         vec![item(2, "second"), item(1, "first")],
+      ));
+      let ready = cache.lookup_ready(1).expect("ready entry");
+      assert_eq!(
+         ready.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(),
+         vec!["first", "second"]
+      );
+      assert_eq!(
+         ready[0].color_hsla.map(f32::to_bits),
+         MUTED_HSLA.map(f32::to_bits)
+      );
+      // Repeated lookup returns the same Arc slice without cloning items.
+      let ready_again = cache.lookup_ready(1).expect("second lookup");
+      assert!(Arc::ptr_eq(&ready, &ready_again));
+
+      // A Ready entry populated by an async promise during drain is never clobbered.
+      let async_items = vec![item(1, "from-promise"), item(2, "sync-2")];
+      assert!(set_rendered_in(
+         &mut cache,
+         2,
+         Some(1),
+         async_items.clone(),
+         MAX_CACHE_ENTRIES,
+      ));
+      assert!(!finish_pending_in(&mut cache, 2, 1, vec![item(2, "sync-1")]));
+      let kept = cache.lookup_ready(2).expect("async entry preserved");
+      assert_eq!(
+         kept.iter().map(PrecomputedAccessory::to_rendered).collect::<Vec<_>>(),
+         async_items
+      );
+
+      // Cleared entries stay absent rather than caching stale worker items.
+      assert!(!finish_pending_in(&mut cache, 3, 1, vec![item(1, "stale")]));
+      assert!(!cache.entries.contains_key(&3));
+
+      // After clear_cache bumps the epoch and GPUI re-marks mid pending,
+      // a stale worker or async promise from epoch 1 cannot overwrite epoch 2.
+      cache.epoch = 2;
+      cache.entries.clear();
+      assert!(cache.mark_pending_in(4, MAX_CACHE_ENTRIES));
+      assert!(!finish_pending_in(
+         &mut cache,
+         4,
+         1,
+         vec![item(1, "stale-worker")],
+      ));
+      assert!(!set_rendered_in(
+         &mut cache,
+         4,
+         Some(1),
+         vec![item(1, "stale-async")],
+         MAX_CACHE_ENTRIES,
+      ));
+      assert!(matches!(
+         cache.entries.get(&4).map(|slot| &slot.entry),
+         Some(CacheEntry::Pending(2))
+      ));
+      assert!(finish_pending_in(&mut cache, 4, 2, vec![item(1, "fresh")]));
+      let fresh = cache.lookup_ready(4).expect("fresh entry");
+      assert_eq!(fresh.len(), 1);
+      assert_eq!(fresh[0].text, "fresh");
+   }
+
+   #[test]
+   fn partial_eviction_drops_oldest_quarter_and_keeps_recently_used_entries() {
+      let mut cache = Cache {
+         epoch: 1,
+         clock: AtomicU64::new(0),
+         entries: HashMap::new(),
+      };
+      let color = 0xFF58_65F2;
+      let tint = 0x80F2_3F43;
+      let make = |n: u64| {
+         vec![RenderedAccessory {
+            priority: 0,
+            text: format!("msg-{n}"),
+            color: Some(color),
+            tint: Some(tint),
+         }]
+      };
+
+      for id in 1..=8 {
+         assert!(set_rendered_in(&mut cache, id, None, make(id), 8));
+      }
+      assert_eq!(cache.entries.len(), 8);
+
+      // Touch entry 1 so it becomes the most recently accessed entry.
+      let touched = cache.lookup_ready(1).expect("entry 1 present");
+      assert_eq!(
+         touched[0].color_hsla.map(f32::to_bits),
+         gpui::argb_to_hsla(color).map(f32::to_bits)
+      );
+      assert_eq!(touched[0].tint_rgba, Some(argb_to_rgba(tint)));
+      assert_eq!(
+         touched[0].tint_hsla.map(|h| h.map(f32::to_bits)),
+         Some(gpui::argb_to_hsla(tint).map(f32::to_bits))
+      );
+
+      // Inserting a 9th entry evicts the oldest 25% (2 entries: ids 2 and 3),
+      // keeping touched id 1 and newer ids 4..=8 intact instead of wiping all 8.
+      assert!(cache.mark_pending_in(9, 8));
+      assert_eq!(cache.entries.len(), 7);
+      assert!(cache.entries.contains_key(&1));
+      assert!(!cache.entries.contains_key(&2));
+      assert!(!cache.entries.contains_key(&3));
+      for id in 4..=9 {
+         assert!(cache.entries.contains_key(&id), "expected id {id} retained");
+      }
+   }
+
+   #[test]
+   fn worker_batch_collects_and_commits_current_epoch_pending_entries() {
+      let mut cache = Cache {
+         epoch: 3,
+         clock: AtomicU64::new(0),
+         entries: HashMap::new(),
+      };
+      assert!(cache.mark_pending_in(10, MAX_CACHE_ENTRIES));
+      assert!(cache.mark_pending_in(20, MAX_CACHE_ENTRIES));
+      assert!(set_rendered_in(
+         &mut cache,
+         30,
+         Some(3),
+         vec![RenderedAccessory {
+            priority: 0,
+            text: "already-ready".to_owned(),
+            color: None,
+            tint: None,
+         }],
+         MAX_CACHE_ENTRIES,
+      ));
+
+      let pending = cache.collect_pending(&[10, 20, 30, 40]);
+      assert_eq!(pending, vec![(10, 3), (20, 3)]);
+
+      let any_visible = finish_pending_batch_in(
+         &mut cache,
+         vec![
+            (
+               10,
+               3,
+               vec![RenderedAccessory {
+                  priority: 0,
+                  text: "ok-10".to_owned(),
+                  color: None,
+                  tint: None,
+               }],
+            ),
+            (20, 3, Vec::new()),
+            // Stale epoch result in the same batch must be ignored.
+            (
+               10,
+               2,
+               vec![RenderedAccessory {
+                  priority: 0,
+                  text: "stale".to_owned(),
+                  color: None,
+                  tint: None,
+               }],
+            ),
+         ],
+      );
+      assert!(any_visible);
+      assert_eq!(cache.lookup_ready(10).expect("10 ready")[0].text, "ok-10");
+      assert!(cache.lookup_ready(20).is_none());
+      assert!(matches!(
+         cache.entries.get(&20).map(|slot| &slot.entry),
+         Some(CacheEntry::Ready(items)) if items.is_empty()
+      ));
    }
 }

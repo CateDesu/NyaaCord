@@ -1,35 +1,62 @@
 //! `phoenix.fetch` and `phoenix.discord`.
 
+use std::rc::Rc;
+
 use rquickjs::{Ctx, Exception, Function, Object, Value, function::Opt};
 
 use crate::{
    discord, fetch,
    js::{
-      background::{Settlement, in_background},
+      background::{Settlement, in_background, in_background_interactive, in_background_local},
       intercept::add_discord_hooks,
       state,
    },
    store,
 };
 
+fn response_object_from_text<'js>(
+   ctx: &Ctx<'js>,
+   status: i32,
+   text: String,
+) -> rquickjs::Result<Object<'js>> {
+   let object = Object::new(ctx.clone())?;
+   object.set("status", status)?;
+   object.set("ok", (200..300).contains(&status))?;
+   let body = Rc::new(text);
+   let json_body = Rc::clone(&body);
+   object.set(
+      "text",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+         rquickjs::String::from_str(ctx, body.as_str())
+      })?,
+   )?;
+   object.set(
+      "json",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+         ctx.json_parse(json_body.as_str())
+      })?,
+   )?;
+   Ok(object)
+}
+
 /// `{status, ok, text(), json()}`, a subset of the web's `Response`.
 pub fn response_object<'js>(
    ctx: &Ctx<'js>,
    response: &fetch::Response,
 ) -> rquickjs::Result<Object<'js>> {
-   let object = Object::new(ctx.clone())?;
-   object.set("status", response.status)?;
-   object.set("ok", (200..300).contains(&response.status))?;
    let text = String::from_utf8_lossy(&response.body).into_owned();
-   let json_text = text.clone();
-   object.set("text", Function::new(ctx.clone(), move || text.clone())?)?;
-   object.set(
-      "json",
-      Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-         ctx.json_parse(json_text.clone())
-      })?,
-   )?;
-   Ok(object)
+   response_object_from_text(ctx, response.status, text)
+}
+
+/// Moves an owned response body into `{status, ok, text(), json()}` without
+/// cloning valid UTF-8 bytes or duplicating storage between `text()` and `json()`.
+pub(super) fn response_object_owned<'js>(
+   ctx: &Ctx<'js>,
+   response: fetch::Response,
+) -> rquickjs::Result<Object<'js>> {
+   let text = String::from_utf8(response.body)
+      .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+   response_object_from_text(ctx, response.status, text)
 }
 
 /// A fetch-style `{method, headers, body}`. A body that is not a string is
@@ -152,14 +179,14 @@ pub fn discord_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Obj
                .get::<_, Option<String>>("responseType")?
                .unwrap_or_else(|| "code".to_owned()),
          };
-         in_background(&ctx, move || Settlement::Text(discord::authorize(&request)))
+         in_background_interactive(&ctx, move || Settlement::Text(discord::authorize(&request)))
       })?,
    )?;
    object.set(
       "me",
       Function::new(ctx.clone(), |ctx: Ctx<'js>| {
          let files = state().files_dir();
-         in_background(&ctx, move || {
+         in_background_local(&ctx, move || {
             Settlement::Json(store::database(&files).and_then(|db| store::meta(&db, "me")))
          })
       })?,
@@ -203,4 +230,34 @@ pub fn discord_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Obj
       )?;
    }
    Ok(object)
+}
+
+#[cfg(test)]
+mod tests {
+   use rquickjs::{Context, Function, Runtime};
+
+   use super::*;
+
+   #[test]
+   fn response_object_shares_body_across_text_and_json() {
+      let runtime = Runtime::new().expect("runtime");
+      let context = Context::full(&runtime).expect("context");
+      context.with(|ctx| {
+         let response = fetch::Response {
+            status: 200,
+            body: br#"{"users":{"1":["badge"]}}"#.to_vec(),
+         };
+         let obj = response_object_owned(&ctx, response).expect("response object");
+         assert_eq!(obj.get::<_, i32>("status").expect("status"), 200);
+         assert!(obj.get::<_, bool>("ok").expect("ok"));
+         let text_fn = obj.get::<_, Function<'_>>("text").expect("text fn");
+         let json_fn = obj.get::<_, Function<'_>>("json").expect("json fn");
+         let text: String = text_fn.call(()).expect("text call");
+         assert_eq!(text, r#"{"users":{"1":["badge"]}}"#);
+         let parsed: Object<'_> = json_fn.call(()).expect("json call");
+         let users: Object<'_> = parsed.get("users").expect("users");
+         let badges: Vec<String> = users.get("1").expect("badges");
+         assert_eq!(badges, vec!["badge"]);
+      });
+   }
 }

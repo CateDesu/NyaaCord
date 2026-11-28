@@ -12,17 +12,20 @@
 
 use std::{
    collections::{HashMap, HashSet},
-   sync::{Arc, Mutex, PoisonError},
+   sync::{
+      Arc, Mutex, PoisonError,
+      atomic::{AtomicUsize, Ordering},
+   },
 };
 
-use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind};
+use iced_x86::{Code, Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind};
 use phoenix_hook::{
    image::Image,
    pattern::Pattern,
    x86::{Abi, Register, call_target, jump_target},
 };
 
-use crate::{Found, StaffField, one};
+use crate::{Found, StaffField, http::DesktopHttpTransport, one, registry::GatewayRegistry};
 
 /// Win64 `MessageRow::render` and `build_message_body` prologue: 8 pushes and
 /// `mov eax, imm32`, before `call __chkstk`.
@@ -37,9 +40,43 @@ const FRAME_PROLOGUE_LEN: usize = 19;
 const MEDIA_FETCH_PROLOGUE: Pattern = Pattern::new("55 41 57 41 56 56 57 53 48 81 EC ?? ?? ?? ??");
 const MEDIA_FETCH_PROLOGUE_LEN: usize = 15;
 
+/// GPUI's Windows restart script.
+pub const WINDOWS_RESTART_SCRIPT: &str = r#"
+            $pidToWaitFor = $env:ZED_RESTART_PID
+            $exePath = $env:ZED_RESTART_EXECUTABLE
+            $argumentList = $env:ZED_RESTART_ARGUMENTS
+
+            [Environment]::SetEnvironmentVariable("ZED_RESTART_PID", $null)
+            [Environment]::SetEnvironmentVariable("ZED_RESTART_EXECUTABLE", $null)
+            [Environment]::SetEnvironmentVariable("ZED_RESTART_ARGUMENTS", $null)
+
+            while ($true) {
+                $process = Get-Process -Id $pidToWaitFor -ErrorAction SilentlyContinue
+                if (-not $process) {
+                    if ([string]::IsNullOrEmpty($argumentList)) {
+                        Start-Process -FilePath $exePath
+                    } else {
+                        Start-Process -FilePath $exePath -ArgumentList $argumentList
+                    }
+                    break
+                }
+                Start-Sleep -Seconds 0.1
+            }
+            "#;
+
+pub fn windows_restart_script(image: &Image<'_>) -> Found<usize> {
+   if let Some(hit) = preresolved(image, |s| s.windows_restart_script) {
+      return Ok(hit);
+   }
+   one(
+      "Windows restart script",
+      &image.find_bytes(WINDOWS_RESTART_SCRIPT.as_bytes()),
+   )
+}
+
 /// A function entry [`Image::hook_entry`] can displace: whole instructions
 /// with no RIP-relative operand, at least 14 bytes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Prologue {
    pub pattern: Pattern,
    pub len: usize,
@@ -50,7 +87,7 @@ impl Prologue {
    pub fn at(self, image: &Image<'_>, func: usize) -> bool {
       image
          .read(func, self.len)
-         .is_some_and(|head| self.pattern.find_in(head).first() == Some(&0))
+         .is_some_and(|head| self.pattern.matches_at(head, 0))
    }
 }
 
@@ -265,121 +302,301 @@ pub mod layout {
 }
 
 /// Code references as `target << 32 | site` RVAs sorted by target: every
-/// [`call_target`] into code, or every RIP-relative `lea`. One pass replaces a
-/// `.text` scan per lookup, about a second each on `Discord.exe`.
+/// [`call_target`] into code, or every RIP-relative `lea`. One parallel `.text`
+/// pass builds both indexes together.
 struct RefIndex {
-   key: (usize, usize),
    base: usize,
    refs: Vec<u64>,
 }
 
-static CALLS: Mutex<Option<Arc<RefIndex>>> = Mutex::new(None);
-static LEAS: Mutex<Option<Arc<RefIndex>>> = Mutex::new(None);
+struct RefIndexes {
+   key: (usize, usize),
+   calls: RefIndex,
+   leas: RefIndex,
+}
 
-/// The shared index in `cache` for `image`, built on first use from the
-/// `(site, target)` pairs `refs` finds in each executable segment.
-fn ref_index(
-   image: &Image<'_>,
-   cache: &Mutex<Option<Arc<RefIndex>>>,
-   refs: impl Fn(usize, &[u8], &mut dyn FnMut(usize, usize)),
-) -> Arc<RefIndex> {
-   let base = image
-      .segments
-      .iter()
-      .map(|segment| segment.addr)
-      .min()
-      .unwrap_or(0);
+static REF_INDEXES: Mutex<Option<Arc<RefIndexes>>> = Mutex::new(None);
+
+const REF_BUCKETS: usize = 64;
+const REF_BUCKET_SHIFT: u32 = 23;
+
+const fn ref_bucket(entry: u64) -> usize {
+   let b = (entry >> (32 + REF_BUCKET_SHIFT)) as usize;
+   if b < REF_BUCKETS { b } else { REF_BUCKETS - 1 }
+}
+
+fn image_key(image: &Image<'_>) -> (usize, usize) {
+   let base = image.base();
    let code_len = image
       .segments
       .iter()
       .filter(|segment| segment.executable)
       .map(|segment| segment.bytes.len())
       .sum();
-   let key = (base, code_len);
-   let mut cached = cache.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some(index) = cached.as_ref().filter(|index| index.key == key) {
-      return Arc::clone(index);
-   }
+   (base, code_len)
+}
+
+fn scan_ref_chunk(
+   image: &Image<'_>,
+   exec_ranges: &[(usize, usize)],
+   base: usize,
+   seg_addr: usize,
+   bytes: &[u8],
+   chunk_start: usize,
+   chunk_end: usize,
+) -> (Vec<u64>, [usize; REF_BUCKETS], Vec<u64>, [usize; REF_BUCKETS]) {
+   let chunk_len = chunk_end.saturating_sub(chunk_start);
+   let mut calls = Vec::with_capacity(chunk_len / 48);
+   let mut leas = Vec::with_capacity(chunk_len / 72);
+   let mut call_hist = [0usize; REF_BUCKETS];
+   let mut lea_hist = [0usize; REF_BUCKETS];
+
    let rva = |addr: usize| {
       addr
          .checked_sub(base)
          .and_then(|rva| u32::try_from(rva).ok())
          .map(u64::from)
    };
-   let mut all = Vec::new();
-   for segment in image.segments.iter().filter(|segment| segment.executable) {
-      refs(segment.addr, &segment.bytes, &mut |site, target| {
-         if let (Some(target), Some(site)) = (rva(target), rva(site)) {
-            all.push(target << 32 | site);
+   let is_exec = |addr: usize| {
+      exec_ranges
+         .iter()
+         .any(|&(start, end)| addr >= start && addr < end)
+   };
+
+   for rel in memchr::memchr3_iter(0xE8, 0xFF, 0x8D, &bytes[chunk_start..chunk_end]) {
+      let pos = chunk_start + rel;
+      match bytes[pos] {
+         0xE8 => {
+            if let Some(disp) = bytes.get(pos + 1..pos + 5) {
+               let rel32 = i32::from_le_bytes([disp[0], disp[1], disp[2], disp[3]]);
+               if let Some(callee) = (seg_addr + pos + 5).checked_add_signed(rel32 as isize)
+                  && is_exec(callee)
+                  && let (Some(target), Some(site)) = (rva(callee), rva(seg_addr + pos))
+               {
+                  let entry = target << 32 | site;
+                  call_hist[ref_bucket(entry)] += 1;
+                  calls.push(entry);
+               }
+            }
+         },
+         0xFF => {
+            if bytes.get(pos + 1) == Some(&0x15)
+               && let Some(disp) = bytes.get(pos + 2..pos + 6)
+            {
+               let rel32 = i32::from_le_bytes([disp[0], disp[1], disp[2], disp[3]]);
+               if let Some(slot) = (seg_addr + pos + 6).checked_add_signed(rel32 as isize)
+                  && let Some(callee) = image.read_usize(slot)
+                  && is_exec(callee)
+                  && let (Some(target), Some(site)) = (rva(callee), rva(seg_addr + pos))
+               {
+                  let entry = target << 32 | site;
+                  call_hist[ref_bucket(entry)] += 1;
+                  calls.push(entry);
+               }
+            }
+         },
+         0x8D => {
+            if pos >= 1
+               && let (Some(&rex), Some(&modrm), Some(disp)) = (
+                  bytes.get(pos - 1),
+                  bytes.get(pos + 1),
+                  bytes.get(pos + 2..pos + 6),
+               )
+               && rex & 0xF0 == 0x40
+               && modrm & 0xC7 == 0x05
+            {
+               let rel32 = i32::from_le_bytes([disp[0], disp[1], disp[2], disp[3]]);
+               if let Some(target_addr) = (seg_addr + pos + 6).checked_add_signed(rel32 as isize)
+                  && let (Some(target), Some(site)) = (rva(target_addr), rva(seg_addr + pos - 1))
+               {
+                  let entry = target << 32 | site;
+                  lea_hist[ref_bucket(entry)] += 1;
+                  leas.push(entry);
+               }
+            }
+         },
+         _ => {},
+      }
+   }
+   (calls, call_hist, leas, lea_hist)
+}
+
+fn scatter_and_sort(
+   chunks: Vec<(Vec<u64>, [usize; REF_BUCKETS])>,
+   workers: usize,
+) -> Vec<u64> {
+   let mut totals = [0usize; REF_BUCKETS];
+   for (_, hist) in &chunks {
+      for (total, &count) in totals.iter_mut().zip(hist.iter()) {
+         *total += count;
+      }
+   }
+   let grand_total: usize = totals.iter().sum();
+   let mut buckets: Vec<Vec<u64>> = totals.iter().map(|&cap| Vec::with_capacity(cap)).collect();
+   for (chunk, _) in chunks {
+      for entry in chunk {
+         buckets[ref_bucket(entry)].push(entry);
+      }
+   }
+   if workers <= 1 || grand_total < 65_536 {
+      for bucket in &mut buckets {
+         bucket.sort_unstable();
+      }
+   } else {
+      let locked: Vec<Mutex<Vec<u64>>> = buckets.into_iter().map(Mutex::new).collect();
+      let next = AtomicUsize::new(0);
+      std::thread::scope(|scope| {
+         for _ in 0..workers {
+            scope.spawn(|| {
+               loop {
+                  let idx = next.fetch_add(1, Ordering::Relaxed);
+                  let Some(cell) = locked.get(idx) else {
+                     break;
+                  };
+                  let mut bucket = cell.lock().unwrap_or_else(PoisonError::into_inner);
+                  bucket.sort_unstable();
+               }
+            });
          }
       });
+      buckets = locked
+         .into_iter()
+         .map(|cell| cell.into_inner().unwrap_or_else(PoisonError::into_inner))
+         .collect();
    }
-   all.sort_unstable();
-   let index = Arc::new(RefIndex {
+   let mut out = Vec::with_capacity(grand_total);
+   for bucket in buckets {
+      out.extend_from_slice(&bucket);
+   }
+   out
+}
+
+/// Builds both call and RIP-relative `lea` indexes in a single `.text` pass.
+fn ref_indexes(image: &Image<'_>) -> Arc<RefIndexes> {
+   let key = image_key(image);
+   let (base, code_len) = key;
+   {
+      let cached = REF_INDEXES.lock().unwrap_or_else(PoisonError::into_inner);
+      if let Some(indexes) = cached.as_ref().filter(|indexes| indexes.key == key) {
+         return Arc::clone(indexes);
+      }
+   }
+
+   let exec_ranges: Vec<(usize, usize)> = image
+      .segments
+      .iter()
+      .filter(|segment| segment.executable)
+      .map(|segment| (segment.addr, segment.addr + segment.bytes.len()))
+      .collect();
+   let workers = if code_len >= (1 << 20) {
+      std::thread::available_parallelism()
+         .map_or(1, usize::from)
+         .clamp(1, 8)
+   } else {
+      1
+   };
+
+   let mut tasks: Vec<(usize, &[u8], usize, usize)> = Vec::new();
+   let chunk_size = (code_len / workers).max(256 * 1024);
+   for segment in image.segments.iter().filter(|segment| segment.executable) {
+      let bytes = segment.bytes.as_ref();
+      if bytes.is_empty() {
+         continue;
+      }
+      if workers <= 1 || bytes.len() <= chunk_size {
+         tasks.push((segment.addr, bytes, 0, bytes.len()));
+      } else {
+         let mut off = 0;
+         while off < bytes.len() {
+            let end = (off + chunk_size).min(bytes.len());
+            tasks.push((segment.addr, bytes, off, end));
+            off = end;
+         }
+      }
+   }
+
+   let chunk_results: Vec<_> = if tasks.len() <= 1 {
+      tasks
+         .into_iter()
+         .map(|(seg_addr, bytes, start, end)| {
+            scan_ref_chunk(image, &exec_ranges, base, seg_addr, bytes, start, end)
+         })
+         .collect()
+   } else {
+      std::thread::scope(|scope| {
+         let mut handles = Vec::with_capacity(tasks.len());
+         for (seg_addr, bytes, start, end) in tasks {
+            let exec_ref = &exec_ranges;
+            handles.push(scope.spawn(move || {
+               scan_ref_chunk(image, exec_ref, base, seg_addr, bytes, start, end)
+            }));
+         }
+         handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect()
+      })
+   };
+
+   let mut call_chunks = Vec::with_capacity(chunk_results.len());
+   let mut lea_chunks = Vec::with_capacity(chunk_results.len());
+   for (calls, call_hist, leas, lea_hist) in chunk_results {
+      call_chunks.push((calls, call_hist));
+      lea_chunks.push((leas, lea_hist));
+   }
+
+   let (calls, leas) = if workers <= 1 {
+      (
+         scatter_and_sort(call_chunks, 1),
+         scatter_and_sort(lea_chunks, 1),
+      )
+   } else {
+      let half = (workers / 2).max(1);
+      std::thread::scope(|scope| {
+         let call_handle = scope.spawn(move || scatter_and_sort(call_chunks, half));
+         let leas = scatter_and_sort(lea_chunks, workers.saturating_sub(half).max(1));
+         let calls = call_handle.join().unwrap_or_default();
+         (calls, leas)
+      })
+   };
+
+   let built = Arc::new(RefIndexes {
       key,
-      base,
-      refs: all,
+      calls: RefIndex { base, refs: calls },
+      leas: RefIndex { base, refs: leas },
    });
-   *cached = Some(Arc::clone(&index));
-   index
-}
-
-/// Every call into code.
-fn call_index(image: &Image<'_>) -> Arc<RefIndex> {
-   ref_index(image, &CALLS, |addr, bytes, push| {
-      for offset in memchr::memchr2_iter(0xE8, 0xFF, bytes) {
-         if let Some((_, callee)) = call_target(image, &bytes[offset..], addr + offset)
-            && image.is_code(callee)
-         {
-            push(addr + offset, callee);
-         }
-      }
-   })
-}
-
-/// Every `lea r, [rip + disp32]`, any REX.
-fn lea_index(image: &Image<'_>) -> Arc<RefIndex> {
-   ref_index(image, &LEAS, |addr, bytes, push| {
-      for pos in memchr::memchr_iter(0x8D, bytes) {
-         let (Some(&rex), Some(&modrm), Some(disp)) = (
-            pos.checked_sub(1).and_then(|at| bytes.get(at)),
-            bytes.get(pos + 1),
-            bytes.get(pos + 2..pos + 6),
-         ) else {
-            continue;
-         };
-         if rex & 0xF0 != 0x40 || modrm & 0xC7 != 0x05 {
-            continue;
-         }
-         let disp = i32::from_le_bytes([disp[0], disp[1], disp[2], disp[3]]);
-         if let Some(target) = (addr + pos + 6).checked_add_signed(disp as isize) {
-            push(addr + pos - 1, target);
-         }
-      }
-   })
+   let mut cached = REF_INDEXES.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(existing) = cached.as_ref().filter(|indexes| indexes.key == key) {
+      return Arc::clone(existing);
+   }
+   *cached = Some(Arc::clone(&built));
+   drop(cached);
+   built
 }
 
 /// Frees the shared indexes once every locator has run.
 pub fn release_call_index() {
-   *CALLS.lock().unwrap_or_else(PoisonError::into_inner) = None;
-   *LEAS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+   *REF_INDEXES.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 impl RefIndex {
    /// The sites referencing a target in `targets`, as `(site, target)` in
    /// target then site order.
    fn range(&self, targets: std::ops::RangeInclusive<usize>) -> Vec<(usize, usize)> {
+      if targets.is_empty()
+         || *targets.end() < self.base
+         || targets.start().saturating_sub(self.base) > u32::MAX as usize
+      {
+         return Vec::new();
+      }
       let rva = |addr: usize| {
          u64::try_from(addr.saturating_sub(self.base))
             .unwrap_or(u64::MAX)
             .min(u64::from(u32::MAX))
       };
       let (low, high) = (rva(*targets.start()), rva(*targets.end()));
-      if *targets.end() < self.base {
-         return Vec::new();
-      }
       let start = self.refs.partition_point(|&r| r >> 32 < low);
-      let end = self.refs.partition_point(|&r| r >> 32 <= high);
+      let end = start + self.refs[start..].partition_point(|&r| r >> 32 <= high);
       self.refs[start..end]
          .iter()
          .map(|&r| {
@@ -391,28 +608,103 @@ impl RefIndex {
          .collect()
    }
 
-   /// The sites referencing `target`, in address order.
-   fn sites(&self, target: usize) -> impl Iterator<Item = usize> {
-      self
-         .range(target..=target)
-         .into_iter()
-         .map(|(site, _)| site)
-   }
-
-   /// `(site, target)` for every reference whose target passes `keep`.
-   fn matching(&self, keep: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
-      self
-         .refs
+   /// The sites referencing `target`, in address order without allocating.
+   fn sites(&self, target: usize) -> impl Iterator<Item = usize> + '_ {
+      let (start, end) = target
+         .checked_sub(self.base)
+         .and_then(|rva| u32::try_from(rva).ok())
+         .map_or((0, 0), |rva| {
+            let key = u64::from(rva);
+            let lo = self.refs.partition_point(|&r| r >> 32 < key);
+            let hi = lo + self.refs[lo..].partition_point(|&r| r >> 32 == key);
+            (lo, hi)
+         });
+      let base = self.base;
+      self.refs[start..end]
          .iter()
-         .map(|&r| {
-            (
-               self.base + (r & 0xFFFF_FFFF) as usize,
-               self.base + (r >> 32) as usize,
-            )
-         })
-         .filter(|&(_, target)| keep(target))
-         .collect()
+         .map(move |&r| base + (r & 0xFFFF_FFFF) as usize)
    }
+}
+
+/// All desktop locator results that can be pre-resolved from disk cache or a
+/// parallel cold scan during startup.
+#[derive(Default)]
+pub struct DesktopSigs {
+   pub gateway: Option<GatewayRegistry>,
+   pub http: Option<DesktopHttpTransport>,
+   pub access_gate: Option<usize>,
+   pub access_evaluator: Option<usize>,
+   pub windows_restart_script: Option<usize>,
+   pub pipewire_buffer: Option<PipeWireBuffer>,
+   pub staff: Option<StaffField>,
+   pub settings_label: Option<SettingsLabel>,
+   pub settings_visibility: Option<usize>,
+   pub settings_section: Option<Section>,
+   pub gpui: Option<Gpui>,
+   pub gpui_layouts: Option<GpuiLayout>,
+   pub modal: Option<Modal>,
+   pub text_fields: Option<TextFields>,
+   pub settings_layer: Option<usize>,
+   pub composer_gift: Option<usize>,
+   pub composer: Option<Composer>,
+   pub message_row: Option<MessageRow>,
+   pub message_body: Option<MessageBody>,
+   pub optimistic_delete: Option<usize>,
+   pub message_context_menu: Option<MessageContextMenu>,
+   pub message_json: Option<MessageJson>,
+   pub media_fetch: Option<usize>,
+   pub emoji_check: Option<EmojiCheck>,
+   pub typing_start: Option<usize>,
+   pub va_scaler_lookup: Option<VaScalerSkip>,
+   pub linux_primary_display: Option<LinuxPrimaryDisplay>,
+   pub wayland_frame: Option<WaylandFrame>,
+   pub window_title: Option<WindowTitle>,
+   pub tray_app_name: Option<TrayAppName>,
+   pub sni_title: Option<SniTitle>,
+   pub tray_tooltip: Option<TrayTooltip>,
+   pub tray_header: Option<TrayHeader>,
+}
+
+struct PreResolved {
+   key: (usize, usize),
+   sigs: Arc<DesktopSigs>,
+}
+
+static PRE_RESOLVED: Mutex<Option<PreResolved>> = Mutex::new(None);
+
+/// Installs pre-resolved signatures for `image` so every desktop locator
+/// called during startup resolves directly from memory.
+pub fn install_preresolved(image: &Image<'_>, sigs: DesktopSigs) {
+   let key = image_key(image);
+   *PRE_RESOLVED.lock().unwrap_or_else(PoisonError::into_inner) = Some(PreResolved {
+      key,
+      sigs: Arc::new(sigs),
+   });
+}
+
+/// Drops any installed pre-resolved signatures after startup completes.
+pub fn clear_preresolved() {
+   *PRE_RESOLVED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+fn preresolved<T>(image: &Image<'_>, pick: impl FnOnce(&DesktopSigs) -> Option<T>) -> Option<T> {
+   let key = image_key(image);
+   let sigs = {
+      let guard = PRE_RESOLVED.lock().unwrap_or_else(PoisonError::into_inner);
+      guard
+         .as_ref()
+         .filter(|entry| entry.key == key)
+         .map(|entry| Arc::clone(&entry.sigs))
+   }?;
+   pick(&sigs)
+}
+
+pub(crate) fn cached_gateway(image: &Image<'_>) -> Option<GatewayRegistry> {
+   preresolved(image, |s| s.gateway.clone())
+}
+
+pub(crate) fn cached_http(image: &Image<'_>) -> Option<DesktopHttpTransport> {
+   preresolved(image, |s| s.http.clone())
 }
 
 /// `mov [base + d], ptr; lea vt, [rip + vtable]; mov [base + d + 8], vt`,
@@ -469,12 +761,30 @@ fn rc_store(code: &[u8]) -> Option<(usize, Option<usize>)> {
 }
 
 /// The main window options constructor and GPUI's borrowed title setter.
+#[derive(Clone, Copy)]
 pub struct WindowTitle {
    pub options: usize,
    pub options_head: Prologue,
    pub inline_title: usize,
    pub setter: usize,
    pub setter_head: Prologue,
+}
+
+/// Returns `(options_head, setter_head)` prologues for `abi`.
+#[must_use]
+pub const fn window_title_prologues(abi: Abi) -> (Prologue, Prologue) {
+   let options_head = Prologues::of(abi).frame;
+   let setter_head = match abi {
+      Abi::SysV => Prologue {
+         pattern: Pattern::new("41 57 41 56 41 55 41 54 53 48 83 EC ?? 49 89 D6"),
+         len: 16,
+      },
+      Abi::Win64 => Prologue {
+         pattern: Pattern::new("41 57 41 56 56 57 53 48 83 EC ?? 4C 89 C7"),
+         len: 14,
+      },
+   };
+   (options_head, setter_head)
 }
 
 fn initial_title_field(image: &Image<'_>, func: usize, abi: Abi) -> Option<usize> {
@@ -552,26 +862,17 @@ fn initial_title_field(image: &Image<'_>, func: usize, abi: Abi) -> Option<usize
 /// Locates the startup title beside the desktop ID and the platform dispatch
 /// called by the dynamic window title formatter.
 pub fn window_title(image: &Image<'_>) -> Found<WindowTitle> {
+   if let Some(hit) = preresolved(image, |s| s.window_title) {
+      return Ok(hit);
+   }
    let abi = Abi::of(image);
-   let options_head = Prologues::of(abi).frame;
-   let (setter_head, dispatch) = match abi {
-      Abi::SysV => (
-         Prologue {
-            pattern: Pattern::new("41 57 41 56 41 55 41 54 53 48 83 EC ?? 49 89 D6"),
-            len: 16,
-         },
-         Pattern::new(
-            "49 89 F7 48 89 FB 48 8B BF ?? ?? ?? ?? 48 8B 83 ?? ?? ?? ?? FF 90 ?? ?? ?? ??",
-         ),
+   let (options_head, setter_head) = window_title_prologues(abi);
+   let dispatch = match abi {
+      Abi::SysV => Pattern::new(
+         "49 89 F7 48 89 FB 48 8B BF ?? ?? ?? ?? 48 8B 83 ?? ?? ?? ?? FF 90 ?? ?? ?? ??",
       ),
-      Abi::Win64 => (
-         Prologue {
-            pattern: Pattern::new("41 57 41 56 56 57 53 48 83 EC ?? 4C 89 C7"),
-            len: 14,
-         },
-         Pattern::new(
-            "48 89 D3 48 89 CE 48 8B 89 ?? ?? ?? ?? 48 8B 86 ?? ?? ?? ?? 48 8B 80 ?? ?? ?? ?? FF 15",
-         ),
+      Abi::Win64 => Pattern::new(
+         "48 89 D3 48 89 CE 48 8B 89 ?? ?? ?? ?? 48 8B 86 ?? ?? ?? ?? 48 8B 80 ?? ?? ?? ?? FF 15",
       ),
    };
    let functions = |text: &[u8]| -> HashSet<usize> {
@@ -598,7 +899,7 @@ pub fn window_title(image: &Image<'_>) -> Found<WindowTitle> {
             if setter_head.at(image, target)
                && image
                   .read(target + setter_head.len, 36)
-                  .is_some_and(|code| dispatch.find_in(code).first() == Some(&0))
+                  .is_some_and(|code| dispatch.matches_at(code, 0))
             {
                setters.insert(target);
             }
@@ -644,6 +945,44 @@ fn none_stores(code: &[u8]) -> Vec<usize> {
       .collect()
 }
 
+/// Offsets of `lea reg, [base + d8]` followed within 16 bytes by
+/// `mov byte [reg], 0xff`, the same `None` store where the build keeps the
+/// slot's address to pass it to a drop call first.
+fn none_stores_through(code: &[u8]) -> Vec<usize> {
+   (0..code.len())
+      .filter_map(|at| {
+         let [rex, 0x8D, modrm, ..] = *code.get(at..at + 5)? else {
+            return None;
+         };
+         if rex & 0xF8 != 0x48 || modrm & 0xC0 != 0x40 {
+            return None;
+         }
+         let (disp, len) = if modrm & 7 == 4 {
+            (code[at + 4], 5)
+         } else {
+            (code[at + 3], 4)
+         };
+         let dst = modrm >> 3 & 7;
+         if dst == 4 || dst == 5 {
+            return None;
+         }
+         let store: &[u8] = if rex & 4 == 0 {
+            &[0xC6, dst, 0xFF]
+         } else {
+            &[0x41, 0xC6, dst, 0xFF]
+         };
+         let after = code.get(at + len..(at + len + 16).min(code.len()))?;
+         after
+            .windows(store.len())
+            .enumerate()
+            .any(|(pos, w)| {
+               w == store && (rex & 4 != 0 || pos == 0 || after[pos - 1] & 0xF0 != 0x40)
+            })
+            .then_some(usize::from(disp))
+      })
+      .collect()
+}
+
 /// The 32-bit immediate after the first `prefix`.
 fn imm_after(code: &[u8], prefix: &[u8]) -> Option<usize> {
    let at = code.windows(prefix.len()).position(|w| w == prefix)? + prefix.len();
@@ -680,27 +1019,23 @@ fn rel32_target(image: &Image<'_>, field: usize) -> Option<usize> {
 
 /// Starts of the `lea reg, [rip + target]` instructions, in address order.
 pub(crate) fn lea_refs(image: &Image<'_>, target: usize) -> Vec<usize> {
-   lea_index(image).sites(target).collect()
+   ref_indexes(image).leas.sites(target).collect()
 }
 
 /// [`lea_refs`] for every target.
 fn lea_refs_many(image: &Image<'_>, targets: &[usize]) -> HashMap<usize, Vec<usize>> {
-   let index = lea_index(image);
+   let indexes = ref_indexes(image);
    targets
       .iter()
-      .map(|&target| (target, index.sites(target).collect::<Vec<_>>()))
+      .map(|&target| (target, indexes.leas.sites(target).collect::<Vec<_>>()))
       .filter(|(_, sites)| !sites.is_empty())
       .collect()
 }
 
-/// `(site, callee)` for every `call rel32` whose callee passes `keep`.
-fn call_sites(image: &Image<'_>, keep: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
-   call_index(image).matching(keep)
-}
-
 /// The functions that call `callee`.
 fn callers(image: &Image<'_>, callee: usize) -> HashSet<usize> {
-   call_index(image)
+   ref_indexes(image)
+      .calls
       .sites(callee)
       .filter_map(|site| Some(image.function_bounds(site)?.0))
       .collect()
@@ -760,6 +1095,17 @@ fn calls_in(image: &Image<'_>, start: usize, len: usize) -> Vec<(usize, usize)> 
    out
 }
 
+/// Target address of a RIP-relative memory operand or direct near branch.
+fn instruction_target(ins: &Instruction) -> Option<usize> {
+   if ins.is_ip_rel_memory_operand() {
+      usize::try_from(ins.ip_rel_memory_address()).ok()
+   } else if ins.near_branch_target() != 0 {
+      usize::try_from(ins.near_branch_target()).ok()
+   } else {
+      None
+   }
+}
+
 /// The calls `func` makes before its first `ret`, a tail jump to another
 /// function counting as the last. ELF builds place their unwind landing pads
 /// after the `ret`, where Win64 keeps them out of line.
@@ -767,27 +1113,33 @@ fn straight_calls(image: &Image<'_>, func: usize) -> Vec<(usize, usize)> {
    let Ok(code) = function_code(image, func, "") else {
       return Vec::new();
    };
-   let lines = phoenix_hook::x86::disasm(code, func, usize::MAX);
    let body = func..func + code.len();
-   // A jump inside the function is a branch of it, not where it ends.
-   let end = lines
-      .iter()
-      .position(|line| {
-         line.text == "ret"
-            || line.text.starts_with("jmp ")
-               && line.target.is_none_or(|target| !body.contains(&target))
-      })
-      .unwrap_or(lines.len());
+   let mut decoder = Decoder::with_ip(64, code, func as u64, DecoderOptions::NONE);
+   let mut end_addr = None;
+   while decoder.can_decode() {
+      let ins = decoder.decode();
+      if ins.is_invalid() {
+         break;
+      }
+      // A jump inside the function is a branch of it, not where it ends.
+      let is_ret = ins.mnemonic() == Mnemonic::Ret && ins.op_count() == 0;
+      let is_tail_jmp = ins.mnemonic() == Mnemonic::Jmp
+         && instruction_target(&ins).is_none_or(|target| !body.contains(&target));
+      if is_ret || is_tail_jmp {
+         end_addr = usize::try_from(ins.ip()).ok();
+         break;
+      }
+   }
    let mut calls = calls_in(
       image,
       func,
-      lines.get(end).map_or(code.len(), |line| line.addr - func),
+      end_addr.map_or(code.len(), |addr| addr - func),
    );
-   if let Some(line) = lines.get(end)
-      && let Some(target) = jump_target(image, &code[line.addr - func..], line.addr)
+   if let Some(addr) = end_addr
+      && let Some(target) = jump_target(image, &code[addr - func..], addr)
       && image.is_function(target)
    {
-      calls.push((line.addr, target));
+      calls.push((addr, target));
    }
    calls
 }
@@ -795,26 +1147,38 @@ fn straight_calls(image: &Image<'_>, func: usize) -> Vec<(usize, usize)> {
 /// Whether `a` and `b` run the same instructions up to their first `ret`.
 /// ELF builds fold no identical functions, so a generic can exist twice.
 fn same_code(image: &Image<'_>, a: usize, b: usize) -> bool {
-   let body = |func: usize| -> Option<Vec<String>> {
+   #[derive(PartialEq, Eq)]
+   enum Op {
+      Local(Code, usize, usize),
+      Inst(Instruction),
+   }
+
+   let body = |func: usize| -> Option<Vec<Op>> {
       let code = function_code(image, func, "").ok()?;
-      let lines = phoenix_hook::x86::disasm(code, func, 0x100);
-      let end = lines.iter().position(|line| line.text == "ret")?;
       // Branches inside the function compare by their offset from its start.
       let local = func..func + code.len();
-      Some(
-         lines
-            .into_iter()
-            .take(end)
-            .map(
-               |line| match line.target.filter(|target| local.contains(target)) {
-                  Some(target) => format!("{} +{:x}", line.len, target - func),
-                  None => line.text,
-               },
-            )
-            .collect(),
-      )
+      let mut decoder = Decoder::with_ip(64, code, func as u64, DecoderOptions::NONE);
+      let mut ops = Vec::new();
+      for _ in 0..0x100 {
+         if !decoder.can_decode() {
+            break;
+         }
+         let ins = decoder.decode();
+         if ins.is_invalid() {
+            return None;
+         }
+         if ins.mnemonic() == Mnemonic::Ret && ins.op_count() == 0 {
+            return Some(ops);
+         }
+         if let Some(target) = instruction_target(&ins).filter(|target| local.contains(target)) {
+            ops.push(Op::Local(ins.code(), ins.len(), target - func));
+         } else {
+            ops.push(Op::Inst(ins));
+         }
+      }
+      None
    };
-   body(a).is_some_and(|lines| Some(lines) == body(b))
+   body(a).is_some_and(|ops| Some(ops) == body(b))
 }
 
 /// The distinct code targets of calls in `[start, end)`.
@@ -837,6 +1201,9 @@ pub(crate) fn callees(image: &Image<'_>, start: usize, end: usize) -> Vec<usize>
 /// The function `ClientAccessGate` reads through, which the runtime makes
 /// answer "no gate". Its one small caller is `signed_in && access(..) != 2`.
 pub fn access_gate(image: &Image<'_>) -> Found<usize> {
+   if let Some(hit) = preresolved(image, |s| s.access_gate) {
+      return Ok(hit);
+   }
    // The `call`'s offset in each: SysV aligns the stack with `push rax` first.
    let (caller, call) = match Abi::of(image) {
       Abi::Win64 => (
@@ -867,6 +1234,9 @@ pub fn access_gate(image: &Image<'_>) -> Found<usize> {
 /// tripping the client access gate.
 pub fn access_evaluator(image: &Image<'_>) -> Found<usize> {
    const EXPERIMENT: &[u8] = b"2026-11-phoenix-app-access";
+   if let Some(hit) = preresolved(image, |s| s.access_evaluator) {
+      return Ok(hit);
+   }
    let width = image.pointer_width;
    let slots: Vec<usize> = image
       .find_bytes(EXPERIMENT)
@@ -878,18 +1248,33 @@ pub fn access_evaluator(image: &Image<'_>) -> Found<usize> {
       return Err("access evaluator experiment slot not found".to_owned());
    }
 
+   let indexes = ref_indexes(image);
    let mut functions = Vec::new();
+   for &slot in &slots {
+      for site in indexes.leas.sites(slot) {
+         if matches!(image.read(site, 1), Some(&[0x48 | 0x4C]))
+            && let Some(func) = image.function_containing(site)
+         {
+            functions.push(func);
+         }
+      }
+   }
    for segment in image.segments.iter().filter(|segment| segment.executable) {
       let bytes = &segment.bytes;
-      for pos in memchr::memchr2_iter(0x8D, 0x8B, bytes) {
-         let (Some(&rex), Some(&modrm), Some(disp)) = (
+      for pos in memchr::memchr_iter(0x8B, bytes) {
+         let Some(&modrm) = bytes.get(pos + 1) else {
+            continue;
+         };
+         if modrm & 0xC7 != 0x05 {
+            continue;
+         }
+         let (Some(&rex), Some(disp)) = (
             pos.checked_sub(1).and_then(|at| bytes.get(at)),
-            bytes.get(pos + 1),
             bytes.get(pos + 2..pos + 6),
          ) else {
             continue;
          };
-         if !matches!(rex, 0x48 | 0x4C) || modrm & 0xC7 != 0x05 {
+         if !matches!(rex, 0x48 | 0x4C) {
             continue;
          }
          let disp = i32::from_le_bytes([disp[0], disp[1], disp[2], disp[3]]);
@@ -946,6 +1331,9 @@ const TRAY_APP_NAMES: [&[u8]; 2] = [b"Discord Phoenix", b"Discord"];
 /// `"SystemTray.SYSTEM_TRAY_QUIT_APP"`.
 pub fn tray_app_name(image: &Image<'_>) -> Found<TrayAppName> {
    const QUIT_KEY: &[u8] = b"SystemTray.SYSTEM_TRAY_QUIT_APP";
+   if let Some(hit) = preresolved(image, |s| s.tray_app_name) {
+      return Ok(hit);
+   }
    let width = image.pointer_width;
    let keys = image.find_bytes(QUIT_KEY);
    if keys.is_empty() {
@@ -990,6 +1378,9 @@ pub fn tray_app_name(image: &Image<'_>) -> Found<TrayAppName> {
 /// Locates Linux `StatusNotifierItem::title` (`lea rsi, [name]; push len; pop
 /// rdx; jmp clone_fn`) and its GOT slot.
 pub fn sni_title(image: &Image<'_>, app_name: TrayAppName) -> Found<SniTitle> {
+   if let Some(hit) = preresolved(image, |s| s.sni_title) {
+      return Ok(hit);
+   }
    let len_u8 = u8::try_from(app_name.len).map_err(|_| "tray app name too long")?;
    let rdx_loads = imm_loads(Register::RDX, len_u8);
    let lea_rsi = lea_rip(Register::RSI);
@@ -1042,6 +1433,7 @@ pub fn sni_title(image: &Image<'_>, app_name: TrayAppName) -> Found<SniTitle> {
 }
 
 /// `PipeWire` stream shrink policy and the audio pipeline's initial buffer target.
+#[derive(Clone, Copy, Debug)]
 pub struct PipeWireBuffer {
    pub shrink: usize,
    pub target: usize,
@@ -1050,20 +1442,16 @@ pub struct PipeWireBuffer {
 /// Finds the `PipeWire` output stream's initial shrink flag and the render
 /// buffer reset that clears the initial quantum adjustment.
 pub fn pipewire_buffer(image: &Image<'_>) -> Found<PipeWireBuffer> {
+   if let Some(hit) = preresolved(image, |s| s.pipewire_buffer) {
+      return Ok(hit);
+   }
    if Abi::of(image) != Abi::SysV {
       return Err("not a Linux desktop image".to_owned());
    }
    let flags = Pattern::new("8A 87 ?? ?? ?? ?? C3 48 8B 47 ?? 48 8B 40 28 C3 8A 87 ?? ?? ?? ?? C3");
    let shrink = image
-      .segments
-      .iter()
-      .filter(|segment| segment.executable)
-      .flat_map(|segment| {
-         flags
-            .find_in(&segment.bytes)
-            .into_iter()
-            .map(|offset| segment.addr + offset)
-      })
+      .scan(flags)
+      .into_iter()
       .filter(|&func| {
          image.pointers_to(func).iter().any(|&slot| {
             slot >= 0x20
@@ -1077,19 +1465,45 @@ pub fn pipewire_buffer(image: &Image<'_>) -> Found<PipeWireBuffer> {
       "41 C7 85 ?? ?? ?? ?? 00 00 00 00 41 C6 85 ?? ?? ?? ?? 00 49 8B 85 ?? ?? ?? ?? C7 80 ?? ?? ?? ?? C0 03 00 00",
    );
    let target = image
-      .segments
-      .iter()
-      .filter(|segment| segment.executable)
-      .flat_map(|segment| {
-         reset
-            .find_in(&segment.bytes)
-            .into_iter()
-            .map(|offset| segment.addr + offset + 32)
-      })
+      .scan(reset)
+      .into_iter()
+      .map(|addr| addr + 32)
       .collect::<Vec<_>>();
    let target = one("audio render initial buffer target", &target)?;
    Ok(PipeWireBuffer { shrink, target })
 }
+
+/// Known Windows tray tooltip setter prologues, indexed for cache serialization.
+pub const TRAY_TOOLTIP_PROLOGUES: [Prologue; 3] = [
+   Prologue {
+      pattern: Pattern::new("55 56 57 53 48 83 EC ?? 48 8D 6C 24 ?? 48 C7 45 ?? FE FF FF FF"),
+      len: 21,
+   },
+   Prologue {
+      pattern: Pattern::new("55 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D 6C 24 ??"),
+      len: 16,
+   },
+   Prologue {
+      pattern: FRAME_PROLOGUE,
+      len: FRAME_PROLOGUE_LEN,
+   },
+];
+
+/// Known Windows tray menu push prologues, indexed for cache serialization.
+pub const TRAY_HEADER_PROLOGUES: [Prologue; 3] = [
+   Prologue {
+      pattern: Pattern::new("55 56 57 48 83 EC ?? 48 8D 6C 24 ?? 48 C7 45 ?? FE FF FF FF"),
+      len: 20,
+   },
+   Prologue {
+      pattern: Pattern::new("55 56 57 48 81 EC ?? ?? ?? ?? 48 8D 6C 24 ??"),
+      len: 15,
+   },
+   Prologue {
+      pattern: FRAME_PROLOGUE,
+      len: FRAME_PROLOGUE_LEN,
+   },
+];
 
 /// Picks the first matching, relocatable prologue at `func`.
 fn match_prologue(image: &Image<'_>, func: usize, candidates: &[Prologue]) -> Option<Prologue> {
@@ -1103,20 +1517,9 @@ fn match_prologue(image: &Image<'_>, func: usize, candidates: &[Prologue]) -> Op
 
 /// Locates Windows tray tooltip setter anchored on `"tray: icon registered"`.
 pub fn tray_tooltip(image: &Image<'_>) -> Found<TrayTooltip> {
-   const PROLOGUES: [Prologue; 3] = [
-      Prologue {
-         pattern: Pattern::new("55 56 57 53 48 83 EC ?? 48 8D 6C 24 ?? 48 C7 45 ?? FE FF FF FF"),
-         len: 21,
-      },
-      Prologue {
-         pattern: Pattern::new("55 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D 6C 24 ??"),
-         len: 16,
-      },
-      Prologue {
-         pattern: FRAME_PROLOGUE,
-         len: FRAME_PROLOGUE_LEN,
-      },
-   ];
+   if let Some(hit) = preresolved(image, |s| s.tray_tooltip) {
+      return Ok(hit);
+   }
    let anchors = image.find_bytes(b"tray: icon registered");
    if anchors.is_empty() {
       return Err("tray: icon registered string not found".to_owned());
@@ -1166,8 +1569,8 @@ pub fn tray_tooltip(image: &Image<'_>) -> Found<TrayTooltip> {
    setters.sort_unstable();
    setters.dedup();
    let setter = one("tray tooltip setter", &setters)?;
-   let prologue =
-      match_prologue(image, setter, &PROLOGUES).ok_or("tray tooltip setter prologue changed")?;
+   let prologue = match_prologue(image, setter, &TRAY_TOOLTIP_PROLOGUES)
+      .ok_or("tray tooltip setter prologue changed")?;
    let string_from = calls_in(image, setter, 0x40)
       .first()
       .map(|&(_, callee)| callee)
@@ -1182,20 +1585,9 @@ pub fn tray_tooltip(image: &Image<'_>) -> Found<TrayTooltip> {
 /// Locates Windows tray menu `Vec::push` that inserts the disabled `"Discord"`
 /// header item inside `menu_fn`.
 pub fn tray_header(image: &Image<'_>, menu_fn: usize) -> Found<TrayHeader> {
-   const PROLOGUES: [Prologue; 3] = [
-      Prologue {
-         pattern: Pattern::new("55 56 57 48 83 EC ?? 48 8D 6C 24 ?? 48 C7 45 ?? FE FF FF FF"),
-         len: 20,
-      },
-      Prologue {
-         pattern: Pattern::new("55 56 57 48 81 EC ?? ?? ?? ?? 48 8D 6C 24 ??"),
-         len: 15,
-      },
-      Prologue {
-         pattern: FRAME_PROLOGUE,
-         len: FRAME_PROLOGUE_LEN,
-      },
-   ];
+   if let Some(hit) = preresolved(image, |s| s.tray_header) {
+      return Ok(hit);
+   }
    let head = image
       .read(menu_fn, 0x100)
       .ok_or("tray menu builder unreadable")?;
@@ -1228,8 +1620,8 @@ pub fn tray_header(image: &Image<'_>, menu_fn: usize) -> Found<TrayHeader> {
    if !has_stride {
       return Err("tray menu push stride changed".to_owned());
    }
-   let prologue =
-      match_prologue(image, menu_push, &PROLOGUES).ok_or("tray menu push prologue changed")?;
+   let prologue = match_prologue(image, menu_push, &TRAY_HEADER_PROLOGUES)
+      .ok_or("tray menu push prologue changed")?;
    Ok(TrayHeader {
       menu_push,
       prologue,
@@ -1251,6 +1643,9 @@ pub struct EmojiCheck {
 /// cmp r2, 14; jne; ret`. The intention's offset is read back from the
 /// `movzx`, which must address the context argument.
 pub fn emoji_check(image: &Image<'_>) -> Found<EmojiCheck> {
+   if let Some(hit) = preresolved(image, |s| s.emoji_check) {
+      return Ok(hit);
+   }
    let abi = Abi::of(image);
    // And where the `movzx`'s ModRM sits.
    let (check, modrm) = match abi {
@@ -1274,8 +1669,8 @@ pub fn emoji_check(image: &Image<'_>) -> Found<EmojiCheck> {
    }
 }
 
-/// Settings page 24's sidebar name, `Phoenix`, and its id,
-/// `DESKTOP_PHOENIX`, both relabeled in place.
+/// Settings page 24's sidebar name, `Phoenix`, and the `PHOENIX` that ends
+/// its id, both relabeled in place.
 #[derive(Clone, Copy, Debug)]
 pub struct SettingsLabel {
    pub name: usize,
@@ -1283,11 +1678,27 @@ pub struct SettingsLabel {
 }
 
 /// Page 24's label, from its one loader: `lea rax, [name]` with length 7,
-/// then a load of the id. COFF builds keep the two as one literal,
-/// `PhoenixDESKTOP_PHOENIX`; ELF builds place them apart.
+/// then a load of the id.
+///
+/// The id is `DESKTOP_PHOENIX` through Linux build 2233 and `PHOENIX` after
+/// it. COFF builds keep name and id as one literal, `PhoenixDESKTOP_PHOENIX`;
+/// ELF builds place them apart.
 pub fn settings_label_parts(image: &Image<'_>) -> Found<SettingsLabel> {
    const NAME: &[u8] = b"Phoenix";
-   let ids = image.find_bytes(b"DESKTOP_PHOENIX");
+   const ID: &[u8] = b"PHOENIX";
+   const PREFIX: &[u8] = b"DESKTOP_";
+   if let Some(hit) = preresolved(image, |s| s.settings_label) {
+      return Ok(hit);
+   }
+   let suffixes = image.find_bytes(ID);
+   let ids: Vec<usize> = suffixes
+      .iter()
+      .filter_map(|&suffix| {
+         let start = suffix.checked_sub(PREFIX.len())?;
+         (image.read(start, PREFIX.len())? == PREFIX).then_some(start)
+      })
+      .chain(suffixes.iter().copied())
+      .collect();
    let mut found: Vec<(usize, usize)> = lea_refs_many(image, &ids)
       .into_iter()
       .flat_map(|(id, loads)| loads.into_iter().map(move |lea| (id, lea)))
@@ -1298,7 +1709,12 @@ pub fn settings_label_parts(image: &Image<'_>) -> Found<SettingsLabel> {
             .windows(3)
             .rposition(|w| w == lea_rip(Register::RAX))?;
          let name = rel32_target(image, start + at + 3)?;
-         (image.read(name, NAME.len())? == NAME).then_some((name, id))
+         let suffix = if image.read(id, ID.len())? == ID {
+            id
+         } else {
+            id + PREFIX.len()
+         };
+         (image.read(name, NAME.len())? == NAME).then_some((name, suffix))
       })
       .collect();
    found.sort_unstable();
@@ -1310,6 +1726,9 @@ pub fn settings_label_parts(image: &Image<'_>) -> Found<SettingsLabel> {
 /// The `cmp <arg2>, 0xf` immediate in `is_page_visible`, which the runtime
 /// lowers so page 24 is always shown.
 pub fn settings_visibility(image: &Image<'_>) -> Found<usize> {
+   if let Some(hit) = preresolved(image, |s| s.settings_visibility) {
+      return Ok(hit);
+   }
    // `movzx ecx, <page>; mov al, 1; lea <arg2>, [rcx-9]; cmp <arg2>, 0xf; ja ...`
    let (guard, imm) = match Abi::of(image) {
       Abi::Win64 => (
@@ -1323,6 +1742,7 @@ pub fn settings_visibility(image: &Image<'_>) -> Found<usize> {
 
 /// `host::section`, which renders a settings page, and where its state keeps
 /// the active page.
+#[derive(Clone, Copy)]
 pub struct Section {
    pub func: usize,
    pub page_offset: usize,
@@ -1331,6 +1751,9 @@ pub struct Section {
 pub fn settings_section(image: &Image<'_>) -> Found<Section> {
    /// `mov bl, [r15 + disp32]`, loading `self.active_page`.
    const ACTIVE_PAGE_LOAD: Pattern = Pattern::new("41 8A 9F ?? ?? ?? ??");
+   if let Some(hit) = preresolved(image, |s| s.settings_section) {
+      return Ok(hit);
+   }
    let anchor = one("account-loading", &image.find_bytes(b"account-loading"))?;
    let lea = one("account-loading load", &lea_refs(image, anchor))?;
    let (func, _) = image
@@ -1352,6 +1775,7 @@ pub fn settings_section(image: &Image<'_>) -> Found<Section> {
 }
 
 /// Discord's own GPUI and Mana builders the settings page calls.
+#[derive(Clone, Copy)]
 pub struct Gpui {
    /// The `Location` `div_new` takes, a static in `.rdata`.
    pub caller_loc: usize,
@@ -1382,6 +1806,9 @@ pub struct Gpui {
 /// `TesterUpdates` sign-in button, which call them in a fixed order.
 #[expect(clippy::too_many_lines, reason = "one block per builder call site")]
 pub fn gpui(image: &Image<'_>) -> Found<Gpui> {
+   if let Some(hit) = preresolved(image, |s| s.gpui) {
+      return Ok(hit);
+   }
    let abi = Abi::of(image);
    let dev = one(
       "set-devmode",
@@ -1659,11 +2086,9 @@ fn debug_offsets(image: &Image<'_>, func: usize, depth: usize) -> HashMap<String
 /// literal that prints `text`, `padding` and `gap`.
 #[expect(clippy::too_many_lines, reason = "one line per decoded field")]
 fn style_offsets(image: &Image<'_>, bytes: usize) -> Found<StyleOffsets> {
-   let leas = string_leas(image, &[b"StyleRefinement"]);
-   let mut funcs: Vec<usize> = leas
-      .values()
-      .flatten()
-      .filter_map(|&lea| Some(image.function_bounds(lea)?.0))
+   let mut funcs: Vec<usize> = needle_leas(image, b"StyleRefinement")
+      .into_iter()
+      .filter_map(|lea| Some(image.function_bounds(lea)?.0))
       .collect();
    funcs.sort_unstable();
    funcs.dedup();
@@ -1833,6 +2258,9 @@ fn button_style_fields(image: &Image<'_>, button_new: usize, size: usize) -> Fou
 /// accessories off.
 #[expect(clippy::too_many_lines, reason = "one block per decoded struct")]
 pub fn gpui_layouts(image: &Image<'_>, gpui: &Gpui) -> Found<GpuiLayout> {
+   if let Some(hit) = preresolved(image, |s| s.gpui_layouts) {
+      return Ok(hit);
+   }
    let abi = Abi::of(image);
    let check = |name: &str, func: usize, size: usize, fields: &[usize]| -> Found<()> {
       let end = image
@@ -1965,6 +2393,7 @@ pub fn gpui_layouts(image: &Image<'_>, gpui: &Gpui) -> Found<GpuiLayout> {
 }
 
 /// `MessageRow::render`, and where its message keeps the id.
+#[derive(Clone, Copy)]
 pub struct MessageRow {
    pub func: usize,
    pub msg_id_offset: usize,
@@ -1974,6 +2403,9 @@ pub struct MessageRow {
 pub fn message_row(image: &Image<'_>) -> Found<MessageRow> {
    /// `lea rax, [rcx + disp32]`, the id the template formats.
    const MSG_ID_LEA: Pattern = Pattern::new("48 8D 81 ?? ?? ?? ??");
+   if let Some(hit) = preresolved(image, |s| s.message_row) {
+      return Ok(hit);
+   }
    let anchors = image.find_bytes(b"\x10message-content-\xc0\x00");
    if anchors.is_empty() {
       return Err("message-content template not found".to_owned());
@@ -2024,6 +2456,7 @@ pub fn message_row(image: &Image<'_>) -> Found<MessageRow> {
 }
 
 /// `build_message_body`, and where its message and row colors sit.
+#[derive(Clone, Copy)]
 pub struct MessageBody {
    pub func: usize,
    pub prologue: Prologue,
@@ -2034,6 +2467,9 @@ pub struct MessageBody {
 /// The function `MessageRow::render` calls that loads the `message-edited-`
 /// template.
 pub fn message_body(image: &Image<'_>, render_row: usize) -> Found<MessageBody> {
+   if let Some(hit) = preresolved(image, |s| s.message_body) {
+      return Ok(hit);
+   }
    // `mov rcx, [arg0 + disp32]`, loading the message id.
    let mut msg_id_mov = rm_disp8(0x8B, Register::RCX, Abi::of(image).arg(0));
    msg_id_mov[2] += 0x40;
@@ -2068,7 +2504,9 @@ pub fn message_body(image: &Image<'_>, render_row: usize) -> Found<MessageBody> 
       .find(|disp| (0x100..=0x800).contains(disp))
       .ok_or("message body id load not found")?;
    // Three `mov r32, imm32` with consecutive `RowColors` field offsets
-   // `+0xc`, `+0x8` and `+0x4`.
+   // `+0xc`, `+0x8` and `+0x4`. Newer builds take `lea r64, [arg1 + RowColors]`
+   // and pick the fields with `push imm8; pop`.
+   let arg1 = number(Abi::of(image).arg(1));
    let row_colors_offset = head
       .windows(15)
       .enumerate()
@@ -2080,6 +2518,11 @@ pub fn message_body(image: &Image<'_>, render_row: usize) -> Found<MessageBody> 
             imm32(image, func + at + 11)?,
          );
          (a == c + 4 && c == d + 4 && (0x100..=0x400).contains(&d)).then(|| d - 4)
+      })
+      .or_else(|| {
+         mem_operands(head, 0x8D)
+            .find(|&(_, base, disp)| base == arg1 && (0x100..=0x400).contains(&disp))
+            .map(|(_, _, disp)| disp)
       })
       .ok_or("message body row colors not found")?;
    Ok(MessageBody {
@@ -2093,16 +2536,22 @@ pub fn message_body(image: &Image<'_>, render_row: usize) -> Found<MessageBody> 
 /// `Store::delete_message`, the client's optimistic delete. It shares the map
 /// and index deletes with the `MESSAGE_DELETE` handler and takes a lock.
 pub fn optimistic_delete(image: &Image<'_>, message_delete: usize) -> Found<usize> {
+   if let Some(hit) = preresolved(image, |s| s.optimistic_delete) {
+      return Ok(hit);
+   }
    let (del_start, del_end) = image
       .function_bounds(message_delete)
       .ok_or("MESSAGE_DELETE handler has no unwind entry")?;
    let del_callees = callees(image, del_start, del_end)
       .into_iter()
       .collect::<HashSet<_>>();
+   let indexes = ref_indexes(image);
    let mut parents: HashMap<usize, HashSet<usize>> = HashMap::new();
-   for (site, callee) in call_sites(image, |callee| del_callees.contains(&callee)) {
-      if let Some((parent, _)) = image.function_bounds(site) {
-         parents.entry(callee).or_default().insert(parent);
+   for &callee in &del_callees {
+      for site in indexes.calls.sites(callee) {
+         if let Some((parent, _)) = image.function_bounds(site) {
+            parents.entry(callee).or_default().insert(parent);
+         }
       }
    }
    let mut found = Vec::new();
@@ -2165,6 +2614,9 @@ pub fn staff(image: &Image<'_>) -> Found<StaffField> {
        ?? 0B ?? ?? ?? ?? ??",
    );
    const LOCK_HEADER: usize = 0x10;
+   if let Some(hit) = preresolved(image, |s| s.staff) {
+      return Ok(hit);
+   }
    // `[base + disp32]` with no SIB byte, as `base` with REX.B folded in.
    let base = |rex: u8, modrm: u8| {
       (modrm >> 6 == 0b10 && modrm & 7 != 4).then_some(modrm & 7 | (rex & 1) << 3)
@@ -2208,6 +2660,7 @@ pub fn staff(image: &Image<'_>) -> Found<StaffField> {
 
 /// `MessageContextMenu` builder and native `MenuItem` helpers for injecting
 /// `phoenix.ui.addMessageAction` entries into right-click and `...` menus.
+#[derive(Clone, Copy)]
 pub struct MessageContextMenu {
    pub build_fn: usize,
    pub msg_ptr_offset: usize,
@@ -2273,6 +2726,9 @@ fn number(register: Register) -> u8 {
    reason = "cross-checks both Copy Message ID and Delete Message menu blocks"
 )]
 pub fn message_context_menu(image: &Image<'_>) -> Found<MessageContextMenu> {
+   if let Some(hit) = preresolved(image, |s| s.message_context_menu) {
+      return Ok(hit);
+   }
    let anchor = one(
       "MessageContextMenu string",
       &literal(image, b"MessageContextMenu"),
@@ -2310,10 +2766,10 @@ pub fn message_context_menu(image: &Image<'_>) -> Found<MessageContextMenu> {
       ));
    }
 
-   // Right after `MessageContextMenu`'s anchor call, the 4th call computes
-   // message permissions and reads `&message.channel_id` into its second
-   // argument, `lea arg1, [msg + disp32]`.
-   let post_anchor_calls = calls_in(image, anchor_lea, 0x80);
+   // Soon after `MessageContextMenu`'s anchor call, a call computes message
+   // permissions and reads `&message.channel_id` into its second argument,
+   // `lea arg1, [msg + disp32]`, as far as anchor + 0x7D on Linux.
+   let post_anchor_calls = calls_in(image, anchor_lea, 0xC0);
    let channel_id_offset = post_anchor_calls
       .iter()
       .find_map(|&(_, callee)| {
@@ -2460,15 +2916,11 @@ fn menu_layout(image: &Image<'_>, core: &[u8], vec_push: usize) -> Found<MenuLay
 /// A `<T as IntoElement>::into_any_element` wrapper, the one small loader of
 /// the type name `T` that copies `T` once (`mov arg2, size; call memcpy`), and
 /// that size.
-fn find_into_any(
-   image: &Image<'_>,
-   leas: &HashMap<usize, Vec<usize>>,
-   type_name: &[u8],
-) -> Found<(usize, usize)> {
+fn find_into_any(image: &Image<'_>, leas: &RefIndex, type_name: &[u8]) -> Found<(usize, usize)> {
    let len = mov_imm32(Abi::of(image).arg(2));
    let mut found = Vec::new();
    for addr in image.find_bytes(type_name) {
-      for &lea in leas.get(&addr).into_iter().flatten() {
+      for lea in leas.sites(addr) {
          let Some((start, end)) = image.function_bounds(lea) else {
             continue;
          };
@@ -2480,11 +2932,21 @@ fn find_into_any(
          };
          // Whole instructions only: a `mov edx, imm32` is one `BA` byte, which
          // a displacement can hold too.
-         let copies: Vec<usize> = phoenix_hook::x86::disasm(code, start, usize::MAX)
-            .into_iter()
-            .filter(|line| line.len == len.len() + 4)
-            .filter_map(|line| imm_after(code.get(line.addr - start..)?.get(..line.len)?, &len))
-            .collect();
+         let mut copies = Vec::new();
+         let mut decoder = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE);
+         while decoder.can_decode() {
+            let ins = decoder.decode();
+            if ins.is_invalid() {
+               break;
+            }
+            if ins.len() == len.len() + 4
+               && let Ok(ip) = usize::try_from(ins.ip())
+               && let Some(bytes) = code.get(ip - start..ip - start + ins.len())
+               && let Some(size) = imm_after(bytes, &len)
+            {
+               copies.push(size);
+            }
+         }
          if let [size] = copies[..] {
             found.push((start, size));
          }
@@ -2495,13 +2957,15 @@ fn find_into_any(
    Ok((func, fits(label, size, layout::SCRATCH_CAP)?))
 }
 
-/// The loads of every copy of each of `needles`, from one pass over `.text`.
-fn string_leas(image: &Image<'_>, needles: &[&[u8]]) -> HashMap<usize, Vec<usize>> {
-   let targets: Vec<usize> = needles
-      .iter()
-      .flat_map(|needle| image.find_bytes(needle))
-      .collect();
-   lea_refs_many(image, &targets)
+/// Every RIP-relative `lea` loading any occurrence of `needle`, scanning the
+/// image bytes once.
+fn needle_leas(image: &Image<'_>, needle: &[u8]) -> Vec<usize> {
+   let indexes = ref_indexes(image);
+   image
+      .find_bytes(needle)
+      .into_iter()
+      .flat_map(|addr| indexes.leas.sites(addr))
+      .collect()
 }
 
 /// What the native modal overlay builds and hooks.
@@ -2510,6 +2974,7 @@ fn string_leas(image: &Image<'_>, needles: &[&[u8]]) -> HashMap<usize, Vec<usize
 /// builders, `Vec<AnyElement>::push`, `Div::id` (required for mouse-wheel
 /// scrolling), GPUI's `WM_USER+5` force-redraw validation-number offset, and
 /// the backdrop's click-outside wiring.
+#[derive(Clone, Copy)]
 pub struct Modal {
    pub overlay_render: usize,
    pub vec_push_any: usize,
@@ -2564,30 +3029,24 @@ pub struct Dismiss {
    reason = "one locator per modal builder, cross-checked"
 )]
 pub fn modal(image: &Image<'_>, div_into_any: usize, div: &DivLayout) -> Found<Modal> {
+   const MODAL_TYPE: &[u8] = b"mana_html::hosted::modal::Modal";
+   const BUTTON_TYPE: &[u8] = b"mana_gpui::components::button::Button";
+   if let Some(hit) = preresolved(image, |s| s.modal) {
+      return Ok(hit);
+   }
    // `Modal::child::<Div>` and `Modal::footer_button` push an `AnyElement`
    // into one of the `Modal`'s `Vec`s (`lea arg0, [modal + vec]; lea arg1,
    // [element]; call push`) and return it by copy (`mov ecx, size`), Win64
    // with its SEH `nop` between. The child pusher is the `Div` one whose
    // `Vec` is not the footer's.
-   const MODAL_TYPE: &[u8] = b"mana_html::hosted::modal::Modal";
-   const BUTTON_TYPE: &[u8] = b"mana_gpui::components::button::Button";
-   let leas = string_leas(
-      image,
-      &[
-         b"nav-overlay-popout-layer",
-         b"mana-modal",
-         MODAL_TYPE,
-         BUTTON_TYPE,
-         b"game-server-shop-carousel",
-      ],
-   );
-   let leas_of = |addr: usize| leas.get(&addr).cloned().unwrap_or_default();
+   let indexes = ref_indexes(image);
 
    let overlay_str = one(
       "nav-overlay-popout-layer",
       &image.find_bytes(b"nav-overlay-popout-layer"),
    )?;
-   let overlay_lea = one("nav-overlay-popout-layer load", &leas_of(overlay_str))?;
+   let overlay_leas: Vec<usize> = indexes.leas.sites(overlay_str).collect();
+   let overlay_lea = one("nav-overlay-popout-layer load", &overlay_leas)?;
    let (overlay_render, overlay_end) = image
       .function_bounds(overlay_lea)
       .ok_or("Workspace::render_overlays has no unwind entry")?;
@@ -2598,11 +3057,11 @@ pub fn modal(image: &Image<'_>, div_into_any: usize, div: &DivLayout) -> Found<M
    // `Modal::new` (about 1 KiB) shares a `mana-modal` literal with the large
    // `Modal::render` (> 0x4000, frame prologue). ELF builds keep a copy of it
    // per codegen unit, so the most called one is taken.
-   let calls = call_index(image);
    let mut ranked = Vec::new();
    for addr in literal(image, b"mana-modal") {
-      let mut funcs: Vec<(usize, usize)> = leas_of(addr)
-         .into_iter()
+      let mut funcs: Vec<(usize, usize)> = indexes
+         .leas
+         .sites(addr)
          .filter_map(|lea| image.function_bounds(lea))
          .collect();
       funcs.sort_unstable();
@@ -2617,15 +3076,15 @@ pub fn modal(image: &Image<'_>, div_into_any: usize, div: &DivLayout) -> Found<M
          funcs
             .into_iter()
             .filter(|&(start, end)| end - start <= 0x800)
-            .map(|(start, _)| (calls.sites(start).count(), start)),
+            .map(|(start, _)| (indexes.calls.sites(start).count(), start)),
       );
    }
    ranked.sort_unstable_by(|a, b| b.cmp(a));
    ranked.dedup();
    let modal_new = clear_winner("Modal::new", &ranked, 4)?;
 
-   let (modal_into_any, modal_size) = find_into_any(image, &leas, MODAL_TYPE)?;
-   let (button_into_any, _) = find_into_any(image, &leas, BUTTON_TYPE)?;
+   let (modal_into_any, modal_size) = find_into_any(image, &indexes.leas, MODAL_TYPE)?;
+   let (button_into_any, _) = find_into_any(image, &indexes.leas, BUTTON_TYPE)?;
 
    let arg0 = Abi::of(image).arg(0);
    let copy = [
@@ -2633,8 +3092,9 @@ pub fn modal(image: &Image<'_>, div_into_any: usize, div: &DivLayout) -> Found<M
       &u32::try_from(modal_size).unwrap_or(0).to_le_bytes(),
    ]
    .concat();
+   let copy_hits = image.find_code_bytes(&copy);
    let mut pushers: Vec<(usize, usize, usize, usize)> = Vec::new();
-   for at in image.find_bytes(&copy) {
+   for &at in &copy_hits {
       let Some(call) = at.checked_sub(5 + usize::from(image.read(at - 1, 1) == Some(&[0x90])))
       else {
          continue;
@@ -2691,7 +3151,7 @@ pub fn modal(image: &Image<'_>, div_into_any: usize, div: &DivLayout) -> Found<M
    let carousel_leas: Vec<usize> = image
       .find_bytes(b"game-server-shop-carousel")
       .into_iter()
-      .flat_map(&leas_of)
+      .flat_map(|addr| indexes.leas.sites(addr))
       .filter(|&lea| image.read(lea, 3) == Some(&lea_rip(abi.arg(2))[..]))
       .collect();
    let carousel_lea = one("game-server-shop-carousel load", &carousel_leas)?;
@@ -2727,8 +3187,8 @@ pub fn modal(image: &Image<'_>, div_into_any: usize, div: &DivLayout) -> Found<M
          size: modal_size,
          children,
          footer,
-         subtitle: modal_subtitle(image, modal_size)?,
-         on_close: modal_on_close(image, modal_size)?,
+         subtitle: modal_subtitle(image, modal_size, &copy_hits)?,
+         on_close: modal_on_close(image, modal_size, &copy_hits)?,
          scale: modal_scale(image, modal_new, modal_size)?,
       },
    })
@@ -2753,13 +3213,13 @@ pub struct WaylandFrame {
 
 /// Locates [`WaylandFrame`] from `frame`'s start and the `request_frame` that
 /// moves `status` from idle to requested and pings, on System V builds.
+///
+/// `frame` loads `force_render` with the first `movzx r8d, byte [state +
+/// disp32]`, whose state register changed from r13 to r12 after build 2233.
 pub fn wayland_frame(image: &Image<'_>) -> Found<WaylandFrame> {
    const FRAME: Pattern = Pattern::new(
-      "55 41 57 41 56 41 55 41 54 53 48 81 EC ?? ?? ?? ?? 48 8B 6F 10 C6 45 10 01 4C 8B 2F 49 83 \
-       7D 10 00 0F 85 ?? ?? ?? ?? 41 C6 85 ?? ?? ?? ?? 00 41 80 BD ?? ?? ?? ?? 02 0F 93 C0 4C 8B \
-       67 08 49 83 7C 24 10 00 0F 85 ?? ?? ?? ?? 45 0F B6 85",
+      "55 41 57 41 56 41 55 41 54 53 48 81 EC ?? ?? ?? ?? 48 8B 6F 10 C6 45 10 01 4C 8B",
    );
-   const FRAME_LEN: usize = 78;
    /// `status` at +0x10, idle 7 to requested 5, `requested` at +0x20 set to
    /// `Instant::now()`, then a tail call to `Ping::ping(&self.ping)` at +0x18.
    const REQUEST: Pattern = Pattern::new(
@@ -2768,9 +3228,37 @@ pub fn wayland_frame(image: &Image<'_>) -> Found<WaylandFrame> {
        89 DF 48 83 C4 08 5B 41 5E FF 25",
    );
    const REQUEST_LEN: usize = 71;
+   if let Some(hit) = preresolved(image, |s| s.wayland_frame) {
+      return Ok(hit);
+   }
    let frame = one("Wayland frame", &image.scan(FRAME))?;
-   let force_render =
-      imm32(image, frame + FRAME_LEN).ok_or("Wayland frame force_render did not decode")?;
+   let force_render = image
+      .read(frame, 0x80)
+      .and_then(|code| {
+         let mut decoder = Decoder::with_ip(64, code, frame as u64, DecoderOptions::NONE);
+         for _ in 0..24 {
+            if !decoder.can_decode() {
+               break;
+            }
+            let ins = decoder.decode();
+            if ins.is_invalid() {
+               break;
+            }
+            if ins.mnemonic() == Mnemonic::Movzx
+               && ins.op0_kind() == OpKind::Register
+               && ins.op0_register() == Register::R8D
+               && ins.op1_kind() == OpKind::Memory
+               && !ins.is_ip_rel_memory_operand()
+               && ins.memory_base() != Register::None
+               && ins.memory_size() == MemorySize::UInt8
+               && ins.memory_displ_size() >= 4
+            {
+               return usize::try_from(ins.memory_displacement64()).ok();
+            }
+         }
+         None
+      })
+      .ok_or("Wayland frame force_render did not decode")?;
    let request = one("Wayland request_frame", &image.scan(REQUEST))?;
    let ping = rel32_target(image, request + REQUEST_LEN)
       .and_then(|slot| image.read_usize(slot))
@@ -2780,6 +3268,111 @@ pub fn wayland_frame(image: &Image<'_>) -> Found<WaylandFrame> {
       frame,
       force_render,
       ping,
+   })
+}
+
+/// The branch that skips looking up `vapostproc` for a clip pipeline, and the
+/// bytes that make it unconditional.
+#[derive(Clone, Copy, Debug)]
+pub struct VaScalerSkip {
+   pub at: usize,
+   pub patch: &'static [u8],
+}
+
+/// The `jne` before the `vapostproc` lookup that jumps where a failed lookup
+/// goes.
+///
+/// With Mesa's radeonsi, `vapostproc` fails every frame after the first with
+/// `vaBeginPicture: invalid VASurfaceID` (build 2233), freezing the clip.
+pub fn va_scaler_lookup(image: &Image<'_>) -> Found<VaScalerSkip> {
+   if let Some(hit) = preresolved(image, |s| s.va_scaler_lookup) {
+      return Ok(hit);
+   }
+   if Abi::of(image) != Abi::SysV {
+      return Err("the VA scaler lookup is decoded on Linux builds only".to_owned());
+   }
+   let skips = image
+      .find_bytes(b"\0vapostproc\0")
+      .into_iter()
+      .flat_map(|text| lea_refs(image, text + 1))
+      .filter_map(|lea| {
+         let (start, end) = image.function_bounds(lea)?;
+         let code = image.read(start, end - start)?;
+         let mut decoder = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE);
+         let mut insns = Vec::new();
+         while decoder.can_decode() {
+            let ins = decoder.decode();
+            if ins.is_invalid() {
+               break;
+            }
+            insns.push(ins);
+         }
+         let at = insns
+            .iter()
+            .position(|ins| usize::try_from(ins.ip()).ok() == Some(lea))?;
+         let skip = insns[at.saturating_sub(4)..at]
+            .iter()
+            .rfind(|ins| ins.mnemonic() == Mnemonic::Jne)?;
+         let fails = insns[at..insns.len().min(at + 6)]
+            .iter()
+            .find(|ins| ins.mnemonic() == Mnemonic::Je)?;
+         let skip_target = skip.near_branch_target();
+         if skip_target == 0 || skip_target != fails.near_branch_target() {
+            return None;
+         }
+         let skip_addr = usize::try_from(skip.ip()).ok()?;
+         // `jne rel8` becomes `jmp rel8`, `jne rel32` a `nop` and `jmp rel32`.
+         let patch: &'static [u8] = match image.read(skip_addr, 2)? {
+            [0x75, _] => &[0xEB],
+            [0x0F, 0x85] => &[0x90, 0xE9],
+            _ => return None,
+         };
+         Some(VaScalerSkip {
+            at: skip_addr,
+            patch,
+         })
+      })
+      .collect::<Vec<_>>();
+   one("VA scaler lookup", &skips)
+}
+
+/// GPUI's `LinuxPlatform::primary_display` and `displays`, the slot before
+/// it in the `Platform` vtable.
+#[derive(Debug, Clone, Copy)]
+pub struct LinuxPrimaryDisplay {
+   pub primary_display: usize,
+   pub displays: usize,
+}
+
+pub const LINUX_PRIMARY_DISPLAY_PROLOGUE: Prologue = Prologue {
+   pattern: Pattern::new("41 57 41 56 53 48 83 EC ?? 48 B8 FF FF FF FF FF FF FF 7F"),
+   len: 19,
+};
+
+pub fn linux_primary_display(image: &Image<'_>) -> Found<LinuxPrimaryDisplay> {
+   const PRIMARY: Pattern = Pattern::new(
+      "41 57 41 56 53 48 83 EC ?? 48 B8 FF FF FF FF FF FF FF 7F 48 8B 4F ?? 48 39 C1 0F 83 ?? ?? \
+       ?? ?? 48 89 FB 48 8D 51 01 48 89 57 ?? 83 7F ?? 02 0F 85",
+   );
+   if let Some(hit) = preresolved(image, |s| s.linux_primary_display) {
+      return Ok(hit);
+   }
+   if Abi::of(image) != Abi::SysV {
+      return Err("the Linux primary display is decoded on Linux builds only".to_owned());
+   }
+   let primary_display = one("Linux primary_display", &image.scan(PRIMARY))?;
+   let code_at = |slot: usize| image.read_usize(slot).filter(|&func| image.is_code(func));
+   // Skips the `.rela.dyn` addend `sigscan` also sees.
+   let slots: Vec<usize> = image
+      .pointers_to(primary_display)
+      .into_iter()
+      .filter(|&slot| slot >= 8 && code_at(slot - 8).is_some() && code_at(slot + 8).is_some())
+      .collect();
+   let slot = one("Linux primary_display vtable slot", &slots)?;
+   let displays = code_at(slot - 8).ok_or("Linux displays vtable slot did not decode")?;
+   Ok(LinuxPrimaryDisplay {
+      primary_display,
+      displays,
    })
 }
 
@@ -2816,15 +3409,21 @@ fn clear_winner(what: &str, ranked: &[(usize, usize)], margin: usize) -> Found<u
 
 /// Small functions that return a `size`-byte struct by copy, `mov arg2,
 /// size; call memcpy` or `mov ecx, size; rep movsb`.
-fn copy_returners(image: &Image<'_>, size: usize, max_len: usize) -> Vec<(usize, usize)> {
+fn copy_returners(
+   image: &Image<'_>,
+   size: usize,
+   max_len: usize,
+   b9_hits: &[usize],
+) -> Vec<(usize, usize)> {
    let Ok(size) = u32::try_from(size) else {
       return Vec::new();
    };
    let le = size.to_le_bytes();
-   let mut funcs: Vec<(usize, usize)> = [mov_imm32(Abi::of(image).arg(2)), vec![0xB9]]
+   let arg2_pat = [mov_imm32(Abi::of(image).arg(2)), le.to_vec()].concat();
+   let mut funcs: Vec<(usize, usize)> = image
+      .find_code_bytes(&arg2_pat)
       .into_iter()
-      .flat_map(|op| image.find_bytes(&[&op[..], &le].concat()))
-      .filter(|&at| image.is_code(at))
+      .chain(b9_hits.iter().copied())
       .filter_map(|at| image.function_bounds(at))
       .filter(|&(start, end)| end - start <= max_len)
       .collect();
@@ -2835,13 +3434,13 @@ fn copy_returners(image: &Image<'_>, size: usize, max_len: usize) -> Vec<(usize,
 
 /// `Modal::subtitle`, the most called small `SharedString` setter on a
 /// `Modal` (160 callers to 2 for the next on 2026-11 builds).
-fn modal_subtitle(image: &Image<'_>, size: usize) -> Found<usize> {
-   let calls = call_index(image);
-   let mut setters: Vec<(usize, usize)> = copy_returners(image, size, 0x180)
+fn modal_subtitle(image: &Image<'_>, size: usize, b9_hits: &[usize]) -> Found<usize> {
+   let indexes = ref_indexes(image);
+   let mut setters: Vec<(usize, usize)> = copy_returners(image, size, 0x180, b9_hits)
       .into_iter()
       .filter_map(|(start, end)| {
          let field = shared_string_setter(image.read(start, end - start)?)?;
-         Some((calls.sites(start).count(), field))
+         Some((indexes.calls.sites(start).count(), field))
       })
       .filter(|&(_, field)| field + 24 <= size)
       .collect();
@@ -2852,15 +3451,9 @@ fn modal_subtitle(image: &Image<'_>, size: usize) -> Found<usize> {
 /// `Modal::on_close`, the `Rc<dyn Fn>` most often stored into a `Modal` right
 /// before it is returned by copy (344 stores, the only field on 2026-11
 /// builds).
-fn modal_on_close(image: &Image<'_>, size: usize) -> Found<usize> {
+fn modal_on_close(image: &Image<'_>, size: usize, b9_hits: &[usize]) -> Found<usize> {
    let mut votes: HashMap<usize, usize> = HashMap::new();
-   let le = u32::try_from(size)
-      .map_err(|_| "Modal size overflows")?
-      .to_le_bytes();
-   for at in image.find_bytes(&[0xB9, le[0], le[1], le[2], le[3]]) {
-      if !image.is_code(at) {
-         continue;
-      }
+   for &at in b9_hits {
       let Some(window) = image.read(at.saturating_sub(0x24), 0x24 + 0x10) else {
          continue;
       };
@@ -2881,7 +3474,8 @@ fn modal_on_close(image: &Image<'_>, size: usize) -> Found<usize> {
 fn post_ctor_byte_stores(image: &Image<'_>, ctor: usize, size: usize) -> Vec<(usize, usize)> {
    let mut counts: HashMap<usize, usize> = HashMap::new();
    let abi = Abi::of(image);
-   for site in call_index(image).sites(ctor) {
+   let indexes = ref_indexes(image);
+   for site in indexes.calls.sites(ctor) {
       let Some((len, _)) = image
          .read(site, 6)
          .and_then(|call| call_target(image, call, site))
@@ -3077,6 +3671,7 @@ fn on_mouse_down_shape(
 
 /// Native Mana/GPUI `FieldState`, `TextInput`, and `TextArea` bindings for
 /// in-app URL entry and plugin code editing.
+#[derive(Clone, Copy)]
 pub struct TextFields {
    pub cx_new_single: usize,
    pub cx_new_multiline: usize,
@@ -3200,25 +3795,44 @@ fn decoded_calls(image: &Image<'_>, start: usize, end: usize, max: usize) -> Vec
    let Some(body) = image.read(start, end.saturating_sub(start)) else {
       return Vec::new();
    };
-   phoenix_hook::x86::disasm(body, start, max)
-      .into_iter()
-      .filter(|line| line.text.starts_with("call "))
-      .filter_map(|line| {
-         let code = image.read(line.addr, line.len)?;
-         Some((line.addr, call_target(image, code, line.addr)?.1))
-      })
-      .collect()
+   let mut out = Vec::new();
+   let mut decoder = Decoder::with_ip(64, body, start as u64, DecoderOptions::NONE);
+   for _ in 0..max {
+      if !decoder.can_decode() {
+         break;
+      }
+      let ins = decoder.decode();
+      if ins.is_invalid() {
+         break;
+      }
+      if ins.mnemonic() == Mnemonic::Call
+         && let Ok(ip) = usize::try_from(ins.ip())
+         && let Some(bytes) = body.get(ip - start..ip - start + ins.len())
+         && let Some((_, callee)) = call_target(image, bytes, ip)
+      {
+         out.push((ip, callee));
+      }
+   }
+   out
 }
 
 /// The end of the first `ret` between `start` and `end`. ELF builds place
 /// their landing pads after it.
 fn first_ret(image: &Image<'_>, start: usize, end: usize) -> usize {
-   image.read(start, end - start).map_or(end, |body| {
-      phoenix_hook::x86::disasm(body, start, usize::MAX)
-         .into_iter()
-         .find(|line| line.text == "ret")
-         .map_or(end, |line| line.addr + line.len)
-   })
+   let Some(body) = image.read(start, end.saturating_sub(start)) else {
+      return end;
+   };
+   let mut decoder = Decoder::with_ip(64, body, start as u64, DecoderOptions::NONE);
+   while decoder.can_decode() {
+      let ins = decoder.decode();
+      if ins.is_invalid() {
+         break;
+      }
+      if ins.mnemonic() == Mnemonic::Ret && ins.op_count() == 0 {
+         return usize::try_from(ins.next_ip()).unwrap_or(end);
+      }
+   }
+   end
 }
 
 /// `inc qword ptr [base + disp32]`, the `App` pending-update bump.
@@ -3237,20 +3851,25 @@ pub fn text_fields(image: &Image<'_>) -> Found<TextFields> {
    const READ_PANIC: &[u8] = b"readmana_gpui::components::rich_text::state::RichTextState";
    const TEXT_INPUT_TYPE: &[u8] = b"mana_html::hosted::text_input::TextInput";
    const TEXT_AREA_TYPE: &[u8] = b"mana_html::hosted::text_area::TextArea";
+   const LOCK_DEC: [u8; 4] = [0xF0, 0x48, 0xFF, 0x08];
+   if let Some(hit) = preresolved(image, |s| s.text_fields) {
+      return Ok(hit);
+   }
 
    let abi = Abi::of(image);
    let (ctor_single, ctor_multi, inner_a) = field_state_new(image, abi)?;
+   let indexes = ref_indexes(image);
 
-   // Single pass over direct calls to find callers of both `FieldState` thunks.
    let mut single_callers = HashSet::new();
-   let mut multi_callers = HashSet::new();
-   for (site, callee) in call_sites(image, |t| t == ctor_single || t == ctor_multi) {
+   for site in indexes.calls.sites(ctor_single) {
       if let Some((func, _)) = image.function_bounds(site) {
-         if callee == ctor_single {
-            single_callers.insert(func);
-         } else {
-            multi_callers.insert(func);
-         }
+         single_callers.insert(func);
+      }
+   }
+   let mut multi_callers = HashSet::new();
+   for site in indexes.calls.sites(ctor_multi) {
+      if let Some((func, _)) = image.function_bounds(site) {
+         multi_callers.insert(func);
       }
    }
 
@@ -3306,14 +3925,13 @@ pub fn text_fields(image: &Image<'_>) -> Found<TextFields> {
    // Set C: every function referencing any copy of the `RichTextState` type
    // name across CGUs.
    let read_panic = &READ_PANIC[b"read".len()..];
-   let leas = string_leas(image, &[read_panic, TEXT_INPUT_TYPE, TEXT_AREA_TYPE]);
    let read_panics = image.find_bytes(read_panic);
    if read_panics.is_empty() {
       return Err("read RichTextState panic not found".to_owned());
    }
    let mut set_c: Vec<(usize, usize)> = read_panics
       .into_iter()
-      .flat_map(|addr| leas.get(&addr).into_iter().flatten().copied())
+      .flat_map(|addr| indexes.leas.sites(addr))
       .filter_map(|lea| image.function_bounds(lea))
       .collect();
    set_c.sort_unstable();
@@ -3380,6 +3998,15 @@ pub fn text_fields(image: &Image<'_>) -> Found<TextFields> {
          .iter()
          .any(|load| code.windows(load.len()).any(|w| w == load.as_slice()))
    };
+   // ELF repeats the store on the unwind path.
+   let cleared_slots = |body: &[u8]| {
+      let mut stores = none_stores(body);
+      if stores.is_empty() {
+         stores = none_stores_through(body);
+      }
+      stores.dedup();
+      stores
+   };
    let set_value_hits: Vec<(usize, &Vec<(usize, usize)>)> = c_calls
       .iter()
       .filter(|(func, calls)| {
@@ -3400,49 +4027,102 @@ pub fn text_fields(image: &Image<'_>) -> Found<TextFields> {
          let Some(body) = image.read(start, end - start) else {
             return false;
          };
-         // ELF repeats the store on the unwind path.
-         let mut stores = none_stores(body);
-         stores.dedup();
+         let stores = cleared_slots(body);
          stores.len() == 1 && loads_len(body)
       })
       .map(|(f, calls)| (*f, calls))
       .collect();
-   if set_value_hits.len() != 1 {
+
+   // `arc_drop_slow` is called right after `lock dec qword ptr [rax]` (`F0 48
+   // FF 08`), or, where the drop is outlined, tail-jumped to after it at the
+   // end of the `SharedString` drop's own tail jump.
+   let outlined_drop_slow = |drop: usize| {
+      let tail = |func: usize| {
+         let (start, end) = image
+            .function_bounds(func)
+            .filter(|&(start, end)| end - start <= 0x20)?;
+         let body = image.read(start, end - start)?;
+         let mut decoder = Decoder::with_ip(64, body, start as u64, DecoderOptions::NONE);
+         while decoder.can_decode() {
+            let ins = decoder.decode();
+            if ins.is_invalid() {
+               break;
+            }
+            if let Ok(ip) = usize::try_from(ins.ip())
+               && let Some(bytes) = body.get(ip - start..ip - start + ins.len())
+               && let Some(target) = jump_target(image, bytes, ip)
+               && !(start..end).contains(&target)
+            {
+               return Some((body, target));
+            }
+         }
+         None
+      };
+      let (_, inner) = tail(drop)?;
+      let (body, target) = tail(inner)?;
+      body.windows(4).any(|w| w == LOCK_DEC).then_some(target)
+   };
+   let set_value_callees = |sv_calls: &[(usize, usize)]| -> Found<(usize, bool, usize)> {
+      let inline = sv_calls.iter().find_map(|&(site, callee)| {
+         let before = image.read(site.saturating_sub(24), 24)?;
+         before.windows(4).any(|w| w == LOCK_DEC).then_some(callee)
+      });
+      let arc_drop_slow = inline
+         .or_else(|| {
+            sv_calls
+               .iter()
+               .find_map(|&(_, callee)| outlined_drop_slow(callee))
+         })
+         .ok_or("Arc<str>::drop_slow not found in FieldState::set_value")?;
+
+      // `update_entity_dyn` is called in `set_value` right after the name's
+      // length and begins with `inc qword ptr [arg0 + disp32]`.
+      let update_entity_dyn = sv_calls
+         .iter()
+         .find_map(|&(site, callee)| {
+            if !loads_len(image.read(site.saturating_sub(32), 32)?) {
+               return None;
+            }
+            let head = image.read(callee, 0x40)?;
+            head
+               .windows(3)
+               .any(|w| w == inc_disp32(abi.arg(0)))
+               .then_some(callee)
+         })
+         .ok_or("App::update_entity_dyn not found in FieldState::set_value")?;
+      Ok((arc_drop_slow, inline.is_some(), update_entity_dyn))
+   };
+   // ELF can keep two copies of `set_value` from different codegen units,
+   // one with its drops outlined, each calling its own `Arc<str>::drop_slow`.
+   let (resolved, failed): (Vec<_>, Vec<_>) = set_value_hits
+      .iter()
+      .map(|&(func, calls)| set_value_callees(calls).map(|found| (func, found)))
+      .partition(Result::is_ok);
+   let resolved = resolved
+      .into_iter()
+      .filter_map(Result::ok)
+      .collect::<Vec<(usize, (usize, bool, usize))>>();
+   if resolved.is_empty()
+      && let Some(Err(err)) = failed.into_iter().next()
+   {
+      return Err(err);
+   }
+   let Some(&(set_value, (arc_drop_slow, _, update_entity_dyn))) = resolved
+      .iter()
+      .find(|(_, (_, inline, _))| *inline)
+      .or_else(|| resolved.first())
+   else {
+      return Err("FieldState::set_value matched 0 functions".to_owned());
+   };
+   if resolved
+      .iter()
+      .any(|&(_, (_, _, found))| found != update_entity_dyn)
+   {
       return Err(format!(
-         "FieldState::set_value matched {} functions",
-         set_value_hits.len()
+         "FieldState::set_value matched {} functions that disagree",
+         resolved.len()
       ));
    }
-   let (set_value, sv_calls) = set_value_hits[0];
-
-   // `arc_drop_slow` is called right after `lock dec qword ptr [rax]` (`F0 48 FF
-   // 08`).
-   let arc_drop_slow = sv_calls
-      .iter()
-      .find_map(|&(site, callee)| {
-         let before = image.read(site.saturating_sub(24), 24)?;
-         before
-            .windows(4)
-            .any(|w| w == [0xF0, 0x48, 0xFF, 0x08])
-            .then_some(callee)
-      })
-      .ok_or("Arc<str>::drop_slow not found in FieldState::set_value")?;
-
-   // `update_entity_dyn` is called in `set_value` right after the name's
-   // length and begins with `inc qword ptr [arg0 + disp32]`.
-   let update_entity_dyn = sv_calls
-      .iter()
-      .find_map(|&(site, callee)| {
-         if !loads_len(image.read(site.saturating_sub(32), 32)?) {
-            return None;
-         }
-         let head = image.read(callee, 0x40)?;
-         head
-            .windows(3)
-            .any(|w| w == inc_disp32(abi.arg(0)))
-            .then_some(callee)
-      })
-      .ok_or("App::update_entity_dyn not found in FieldState::set_value")?;
 
    // Several hosted elements share `HOSTED_NEW`, so each is the one that fills
    // its own size.
@@ -3453,9 +4133,10 @@ pub fn text_fields(image: &Image<'_>) -> Found<TextFields> {
       let (number, ext) = reg(abi.arg(0));
       [0x48 | ext, 0x81, 0xC0 | number]
    };
-   let hosted: Vec<(usize, usize, usize)> = call_sites(image, |callee| callee == entity_clone)
-      .into_iter()
-      .filter_map(|(site, _)| {
+   let hosted: Vec<(usize, usize, usize)> = indexes
+      .calls
+      .sites(entity_clone)
+      .filter_map(|site| {
          let (at, end) = image
             .function_bounds(site)
             .filter(|&(at, _)| site - at <= 0x10)?;
@@ -3489,8 +4170,9 @@ pub fn text_fields(image: &Image<'_>) -> Found<TextFields> {
          .collect();
       one(name, &hits)
    };
-   let (text_input_into_any, text_input_size) = find_into_any(image, &leas, TEXT_INPUT_TYPE)?;
-   let (text_area_into_any, text_area_size) = find_into_any(image, &leas, TEXT_AREA_TYPE)?;
+   let (text_input_into_any, text_input_size) =
+      find_into_any(image, &indexes.leas, TEXT_INPUT_TYPE)?;
+   let (text_area_into_any, text_area_size) = find_into_any(image, &indexes.leas, TEXT_AREA_TYPE)?;
    let (text_input_new, text_input_entity) = hosted_new(text_input_size, "hosted TextInput::new")?;
    let (text_area_new, text_area_entity) = hosted_new(text_area_size, "hosted TextArea::new")?;
    let text_area_rows = function_code(image, text_area_new, "hosted TextArea::new")
@@ -3499,7 +4181,7 @@ pub fn text_fields(image: &Image<'_>) -> Found<TextFields> {
 
    // `FieldState::new` ends by writing `None` into its three
    // `Option<SharedString>`s; the one `set_value` clears is the pending value.
-   let pending_value = none_stores(function_code(image, set_value, "FieldState::set_value")?)[0];
+   let pending_value = cleared_slots(function_code(image, set_value, "FieldState::set_value")?)[0];
    let slots = field_slots(image, inner_a)
       .filter(|slots| slots.contains(&pending_value))
       .ok_or("FieldState::new no longer clears three SharedString slots")?;
@@ -3584,9 +4266,14 @@ fn text_area_rows(code: &[u8], size: usize) -> Option<usize> {
 pub fn settings_layer(image: &Image<'_>) -> Found<usize> {
    /// How far before a match a merged string literal can start.
    const LITERAL_REACH: usize = 512;
+   if let Some(hit) = preresolved(image, |s| s.settings_layer) {
+      return Ok(hit);
+   }
    let trap = one("layer-trap- literal", &image.find_bytes(b"layer-trap-"))?;
    // Rust merges literals, so code loads the closest literal start before it.
-   let loads = lea_index(image).range(trap.saturating_sub(LITERAL_REACH)..=trap);
+   let loads = ref_indexes(image)
+      .leas
+      .range(trap.saturating_sub(LITERAL_REACH)..=trap);
    let start = loads.iter().map(|&(_, target)| target).max();
    let mut funcs: Vec<usize> = loads
       .into_iter()
@@ -3617,6 +4304,9 @@ pub fn settings_layer(image: &Image<'_>) -> Found<usize> {
 /// and the desktop runtime hooks the function to unwrap custom badge icon
 /// URLs (`/badge-icons/phx_u_<hex>`).
 pub fn media_fetch(image: &Image<'_>) -> Found<usize> {
+   if let Some(hit) = preresolved(image, |s| s.media_fetch) {
+      return Ok(hit);
+   }
    let name = one(
       "media_fetch tracing name",
       &image.find_bytes(b"media_fetchlibdiscord_media::fetch"),
@@ -3686,11 +4376,14 @@ pub fn message_json(image: &Image<'_>) -> Found<MessageJson> {
       "48 8B ?? 48 B9 00 00 00 00 00 00 00 80 48 31 C1 48 85 C0 B8 05 00 00 00 48 0F 48 C1 48 83 \
        F8 03",
    );
-   let leas = lea_index(image);
+   if let Some(hit) = preresolved(image, |s| s.message_json) {
+      return Ok(hit);
+   }
+   let indexes = ref_indexes(image);
    let mut funcs: Vec<(usize, usize)> = image
       .find_bytes(b"mention_everyone")
       .into_iter()
-      .flat_map(|name| leas.sites(name))
+      .flat_map(|name| indexes.leas.sites(name))
       .filter_map(|site| image.function_bounds(site))
       .collect();
    funcs.sort_unstable();
@@ -3748,66 +4441,79 @@ pub fn message_json(image: &Image<'_>) -> Found<MessageJson> {
 /// function, its vtable in data/relro, and the unique `lea` of that vtable
 /// finds the typing-start entry point on both System V and Win64.
 pub fn typing_start(image: &Image<'_>) -> Found<usize> {
-   let mut path_ends: Vec<usize> = image
-      .find_bytes(b"ops/typing.rs")
-      .into_iter()
-      .chain(image.find_bytes(b"ops\\typing.rs"))
-      .map(|hit| hit + 13)
-      .collect();
+   if let Some(hit) = preresolved(image, |s| s.typing_start) {
+      return Ok(hit);
+   }
+   let (primary, fallback): (&[u8], &[u8]) = match Abi::of(image) {
+      Abi::Win64 => (b"ops\\typing.rs", b"ops/typing.rs"),
+      Abi::SysV => (b"ops/typing.rs", b"ops\\typing.rs"),
+   };
+   let mut hits = image.find_bytes(primary);
+   if hits.is_empty() {
+      hits = image.find_bytes(fallback);
+   }
+   let mut path_ends: Vec<usize> = hits.into_iter().map(|hit| hit + 13).collect();
    path_ends.sort_unstable();
    path_ends.dedup();
    if path_ends.is_empty() {
       return Err("ops/typing.rs path string not found".to_owned());
    }
+   let min_end = path_ends[0];
+   let max_end = *path_ends.last().unwrap_or(&min_end);
 
    // Find every static `(ptr, len)` pair in non-executable segments ending at
-   // one of those `ops/typing.rs` paths (covers `core::panic::Location` and
-   // `tracing` metadata without assuming a leading NUL or repo prefix).
+   // one of those `ops/typing.rs` paths in one aligned slice pass.
    let mut locs: Vec<usize> = Vec::new();
    for seg in image.segments.iter().filter(|s| !s.executable) {
-      let mut off = 0;
-      while off + 16 <= seg.bytes.len() {
-         let slot = seg.addr + off;
-         if let (Some(ptr), Some(len)) = (image.read_usize(slot), image.read_usize(slot + 8))
-            && (13..=256).contains(&len)
+      let align = (8 - (seg.addr % 8)) % 8;
+      let Some(bytes) = seg.bytes.get(align..) else {
+         continue;
+      };
+      let base = seg.addr + align;
+      let words = bytes.as_chunks::<8>().0;
+      for idx in 0..words.len().saturating_sub(1) {
+         let Ok(len) = usize::try_from(u64::from_le_bytes(words[idx + 1])) else {
+            continue;
+         };
+         if !(13..=256).contains(&len) {
+            continue;
+         }
+         if let Ok(ptr) = usize::try_from(u64::from_le_bytes(words[idx]))
             && let Some(end) = ptr.checked_add(len)
+            && end >= min_end
+            && end <= max_end
             && path_ends.binary_search(&end).is_ok()
          {
-            locs.push(slot);
+            locs.push(base + idx * 8);
          }
-         off += 8;
       }
    }
 
-   let leas = lea_index(image);
-   let mut poll_fns: Vec<usize> = locs
+   let indexes = ref_indexes(image);
+   let poll_set: HashSet<usize> = locs
       .into_iter()
-      .flat_map(|loc| leas.sites(loc))
+      .flat_map(|loc| indexes.leas.sites(loc))
       .filter_map(|site| Some(image.function_bounds(site)?.0))
       .collect();
-   poll_fns.sort_unstable();
-   poll_fns.dedup();
 
    let mut funcs: Vec<usize> = Vec::new();
-   for poll_fn in poll_fns {
-      for slot in image.pointers_to(poll_fn) {
-         let Some(vtable) = slot.checked_sub(0x18) else {
-            continue;
-         };
-         let valid_vtable = image
-            .read_usize(vtable)
-            .is_some_and(|drop_fn| image.is_code(drop_fn))
-            && image
-               .read_usize(vtable + 0x8)
-               .is_some_and(|size| (0x100..=0x1000).contains(&size))
-            && image.read_usize(vtable + 0x10) == Some(8);
-         if !valid_vtable {
-            continue;
-         }
-         for site in leas.sites(vtable) {
-            if let Some((start, _)) = image.function_bounds(site) {
-               funcs.push(start);
-            }
+   for (slot, _) in image.pointers_to_any(&poll_set) {
+      let Some(vtable) = slot.checked_sub(0x18) else {
+         continue;
+      };
+      let valid_vtable = image
+         .read_usize(vtable)
+         .is_some_and(|drop_fn| image.is_code(drop_fn))
+         && image
+            .read_usize(vtable + 0x8)
+            .is_some_and(|size| (0x100..=0x1000).contains(&size))
+         && image.read_usize(vtable + 0x10) == Some(8);
+      if !valid_vtable {
+         continue;
+      }
+      for site in indexes.leas.sites(vtable) {
+         if let Some((start, _)) = image.function_bounds(site) {
+            funcs.push(start);
          }
       }
    }
@@ -3844,6 +4550,16 @@ pub struct ComposerSvg {
    pub svg_size_bytes: usize,
 }
 
+/// Native Mana hover tooltip attachment and `Stateful<Div>::into_any_element`
+/// for composer toolbar buttons.
+#[derive(Debug, Clone, Copy)]
+pub struct ComposerTooltip {
+   /// `TooltipExt::tooltip_with_position(sret, div, text, pos) -> sret`.
+   pub tooltip_with_position: usize,
+   /// `Stateful<Div>::into_any_element(sret, div) -> sret`.
+   pub stateful_into_any: usize,
+}
+
 /// Chat composer renderer and GPUI element-tree layouts for injecting toolbar
 /// buttons to the left of the emoji picker button.
 #[derive(Debug, Clone, Copy)]
@@ -3871,6 +4587,240 @@ pub struct Composer {
    pub dismiss: Dismiss,
    /// Optional SVG + Mana Icon builders for vector toolbar icons.
    pub svg: Option<ComposerSvg>,
+   /// Optional Mana hover tooltip builder for composer toolbar buttons.
+   pub tooltip: Option<ComposerTooltip>,
+}
+
+/// Locates the `jne rel32` in `ChatComposer::render` that skips building the
+/// Nitro Gift button (`"gift-button.wrap"`).
+///
+/// Rewriting its two opcode bytes between `0F 85` (`jne`) and `90 E9`
+/// (`nop; jmp`) hides or restores the gift button dynamically without touching
+/// the rest of the composer toolbar.
+pub fn composer_gift(image: &Image<'_>) -> Found<usize> {
+   /// `mov qword ptr [rax - 8], 1; jmp rel32` (`Option::Some` arm joining the
+   /// `None` store).
+   const SOME_THEN_JMP: [u8; 9] = [0x48, 0xC7, 0x40, 0xF8, 0x01, 0x00, 0x00, 0x00, 0xE9];
+   /// `and qword ptr [rsp + disp32], 0` on System V and
+   /// `and qword ptr [rbp + disp32], 0` on Win64.
+   const NONE_STORES: [(Pattern, usize); 2] = [
+      (Pattern::new("48 83 A4 24 ?? ?? ?? ?? 00"), 9),
+      (Pattern::new("48 83 A5 ?? ?? ?? ?? 00"), 8),
+   ];
+   if let Some(hit) = preresolved(image, |s| s.composer_gift) {
+      return Ok(hit);
+   }
+
+   let loads = needle_leas(image, b"gift-button.wrap");
+   let lea = one("gift-button.wrap load", &loads)?;
+   let (start, end) = image
+      .function_bounds(lea)
+      .ok_or("composer gift has no unwind entry")?;
+   let after = image
+      .read(lea, end - lea)
+      .ok_or("composer gift body unreadable")?;
+   let jmp_off = after
+      .windows(SOME_THEN_JMP.len())
+      .position(|w| w == SOME_THEN_JMP)
+      .ok_or("composer gift Some arm join jump not found")?;
+   let jmp = lea + jmp_off + SOME_THEN_JMP.len() - 1;
+   let join = rel32_target(image, jmp + 1).ok_or("composer gift join jump does not decode")?;
+   if !(start..=end).contains(&join) {
+      return Err("composer gift join target leaves function".to_owned());
+   }
+   let none = NONE_STORES
+      .iter()
+      .find_map(|&(pat, len)| {
+         let at = join.checked_sub(len)?;
+         let bytes = image.read(at, len)?;
+         pat.matches_at(bytes, 0).then_some(at)
+      })
+      .ok_or("composer gift None store not found before join")?;
+   let before = image
+      .read(start, none.saturating_sub(start))
+      .ok_or("composer gift guard block unreadable")?;
+   let site = find_gift_guard_branch(before, start, none)
+      .ok_or("composer gift guard branch not found")?;
+   if site % 8 == 7 {
+      return Err(format!(
+         "composer gift guard at {site:#x} straddles an 8-byte word"
+      ));
+   }
+   Ok(site)
+}
+
+/// Finds the first decoded `jne rel32` (`0F 85`) in `code` (mapped at `start`)
+/// jumping into the `None` store prologue `none - 0x20..=none`.
+fn find_gift_guard_branch(code: &[u8], start: usize, none: usize) -> Option<usize> {
+   let target_window = none.saturating_sub(0x20)..=none;
+   let mut decoder = Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE);
+   while decoder.can_decode() {
+      let ins = decoder.decode();
+      if ins.is_invalid() {
+         continue;
+      }
+      if ins.mnemonic() == Mnemonic::Jne
+         && ins.len() == 6
+         && let Ok(ip) = usize::try_from(ins.ip())
+         && code.get(ip - start..ip - start + 2) == Some(&[0x0F, 0x85])
+         && let Ok(target) = usize::try_from(ins.near_branch_target())
+         && target_window.contains(&target)
+      {
+         return Some(ip);
+      }
+   }
+   None
+}
+
+/// Checks whether `body` is Mana's compact `tooltip_with_position` wrapper that
+/// builds default `TooltipOptions` on the stack with caller-provided `pos`.
+fn is_tooltip_with_position(abi: Abi, body: &[u8]) -> bool {
+   const REQUIRED: [&[u8]; 7] = [
+      &[0x83, 0x60, 0x08, 0x00],
+      &[0x83, 0x20, 0x00],
+      &[0x48, 0x83, 0x60, 0x10, 0x00],
+      &[0x83, 0x60, 0x18, 0x00],
+      &[0xC6, 0x40, 0x38, 0x02],
+      &[0x48, 0x83, 0x60, 0x70, 0x00],
+      &[0x66, 0xC7, 0x80, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01],
+   ];
+   let expected_reg = match abi {
+      Abi::Win64 => Register::R9L,
+      Abi::SysV => Register::CL,
+   };
+   let has_pos_store = Decoder::new(64, body, DecoderOptions::NONE)
+      .into_iter()
+      .any(|ins| {
+         ins.mnemonic() == Mnemonic::Mov
+            && ins.op0_kind() == OpKind::Memory
+            && ins.memory_base() == Register::RAX
+            && ins.memory_displacement64() == 0x82
+            && ins.op1_kind() == OpKind::Register
+            && ins.op1_register() == expected_reg
+      });
+   body.len() <= 0x80
+      && REQUIRED
+         .iter()
+         .all(|pat| body.windows(pat.len()).any(|w| w == *pat))
+      && has_pos_store
+}
+
+/// Checks whether `tooltip_with_options` takes `arg2` directly as a
+/// `SharedString` (saving `arg2` and copying `[saved]` with `movups`) rather
+/// than converting a `String` through a `From` call.
+fn tooltip_options_takes_shared_string(abi: Abi, body: &[u8]) -> bool {
+   let arg1 = abi.arg(1);
+   let arg2 = abi.arg(2);
+   let mut holders = vec![arg2];
+   for ins in Decoder::new(64, body, DecoderOptions::NONE) {
+      if ins.is_invalid() {
+         break;
+      }
+      if ins.mnemonic() == Mnemonic::Call {
+         holders.retain(|register| !abi.volatile().contains(register));
+         continue;
+      }
+      if ins.mnemonic() == Mnemonic::Movups
+         && ins.op1_kind() == OpKind::Memory
+         && holders.contains(&ins.memory_base())
+         && ins.memory_index() == Register::None
+         && ins.memory_displacement64() == 0
+      {
+         return true;
+      }
+      if ins.mnemonic() == Mnemonic::Xchg
+         && ins.op0_kind() == OpKind::Register
+         && ins.op1_kind() == OpKind::Register
+      {
+         let a = ins.op0_register().full_register();
+         let b = ins.op1_register().full_register();
+         let a_was = holders.contains(&ins.op0_register());
+         let b_was = holders.contains(&ins.op1_register());
+         holders.retain(|&reg| reg != a && reg != b);
+         if a_was && b != arg1 {
+            holders.push(b);
+         }
+         if b_was && a != arg1 {
+            holders.push(a);
+         }
+         continue;
+      }
+      if matches!(
+         ins.mnemonic(),
+         Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push | Mnemonic::Bt
+      ) {
+         continue;
+      }
+      if ins.op_count() > 0 && ins.op0_kind() == OpKind::Register {
+         let dst = ins.op0_register().full_register();
+         let copied = ins.mnemonic() == Mnemonic::Mov
+            && ins.op1_kind() == OpKind::Register
+            && holders.contains(&ins.op1_register())
+            && dst != arg1;
+         holders.retain(|&reg| reg != dst);
+         if copied {
+            holders.push(dst);
+         }
+      }
+   }
+   false
+}
+
+/// Locates `TooltipExt::tooltip_with_position(sret, div, text, pos)` for
+/// `Stateful<Div>` and `SharedString` two call hops above `"mana-tooltip-hover"`.
+///
+/// Multiple element types instantiate `"mana-tooltip-hover"`; only
+/// `Stateful<Div>` fetches its `StyleRefinement` through `div_style_mut` (or an
+/// identical non-folded copy on ELF) at the top of the attach helper, and only
+/// the `SharedString` overload reads `arg2` directly instead of converting a
+/// `String`.
+fn locate_tooltip_with_position(
+   image: &Image<'_>,
+   abi: Abi,
+   div_style_mut: usize,
+) -> Option<usize> {
+   let style_target = follow_jump(image, div_style_mut);
+   let strings = image.find_bytes(b"mana-tooltip-hover");
+   let attach_fns: HashSet<usize> = lea_refs_many(image, &strings)
+      .into_values()
+      .flatten()
+      .filter_map(|site| Some(image.function_bounds(site)?.0))
+      .filter(|&attach| {
+         calls_in(image, attach, 0xC0).into_iter().any(|(_, callee)| {
+            let target = follow_jump(image, callee);
+            target == style_target || same_code(image, target, style_target)
+         })
+      })
+      .collect();
+   let mut level1 = HashSet::new();
+   for attach in attach_fns {
+      for mid in callers(image, attach) {
+         if let Ok(body) = function_code(image, mid, "tooltip_with_options")
+            && tooltip_options_takes_shared_string(abi, body)
+         {
+            level1.insert(mid);
+         }
+      }
+   }
+   let mut level2 = HashSet::new();
+   for mid in level1 {
+      level2.extend(callers(image, mid));
+   }
+   let mut candidates: Vec<usize> = level2
+      .into_iter()
+      .filter(|&func| {
+         let Some((start, end)) = image.function_bounds(func) else {
+            return false;
+         };
+         start == func
+            && image
+               .read(start, end - start)
+               .is_some_and(|body| is_tooltip_with_position(abi, body))
+      })
+      .collect();
+   candidates.sort_unstable();
+   candidates.dedup();
+   one("composer tooltip_with_position", &candidates).ok()
 }
 
 /// Follows a single unconditional jump thunk (`jmp rel32` or `jmp [rip+disp]`).
@@ -3988,24 +4938,34 @@ fn decode_icon_svg_path(
 ) -> Option<(usize, usize)> {
    let mut icon_table = None;
    let mut next_addr = None;
-   for line in phoenix_hook::x86::disasm(code, addr, 0x40) {
+   let mut decoder = Decoder::with_ip(64, code, addr as u64, DecoderOptions::NONE);
+   for _ in 0..0x40 {
+      if !decoder.can_decode() {
+         break;
+      }
+      let ins = decoder.decode();
+      if ins.is_invalid() {
+         break;
+      }
+      let next_ip = usize::try_from(ins.next_ip()).ok()?;
       if let Some(cur) = next_addr {
-         if line.text == "int3" || line.text == "nop" || line.text.starts_with("nop ") {
-            next_addr = Some(line.addr + line.len);
+         if matches!(ins.mnemonic(), Mnemonic::Int3 | Mnemonic::Nop) {
+            next_addr = Some(next_ip);
             continue;
          }
          next_addr = Some(cur);
          break;
       }
       if icon_table.is_none()
-         && line.text.starts_with("lea ")
-         && let Some(target) = line.target
+         && ins.mnemonic() == Mnemonic::Lea
+         && ins.is_ip_rel_memory_operand()
+         && let Ok(target) = usize::try_from(ins.ip_rel_memory_address())
          && is_data(target)
       {
          icon_table = Some(target);
-      } else if line.text == "ret" {
+      } else if ins.mnemonic() == Mnemonic::Ret && ins.op_count() == 0 {
          icon_table?;
-         next_addr = Some(line.addr + line.len);
+         next_addr = Some(next_ip);
       }
    }
    let icon_table = icon_table?;
@@ -4127,29 +5087,15 @@ fn locate_composer_svg(image: &Image<'_>, abi: Abi, attach_leas: &[usize]) -> Op
    reason = "one locator block per composer symbol and vtable"
 )]
 pub fn composer(image: &Image<'_>, gpui: &Gpui, div: &DivLayout) -> Found<Composer> {
+   if let Some(hit) = preresolved(image, |s| s.composer) {
+      return Ok(hit);
+   }
    let abi = Abi::of(image);
-   let leas = string_leas(
-      image,
-      &[
-         b"nav-overlay-popout-layer",
-         b"emoji-tooltip",
-         b"composer-area",
-         b"composer-shaker",
-         b"ta-attach",
-      ],
-   );
-   let leas_of = |needle: &[u8]| -> Vec<usize> {
-      image
-         .find_bytes(needle)
-         .into_iter()
-         .flat_map(|addr| leas.get(&addr).cloned().unwrap_or_default())
-         .collect()
-   };
 
    // Mouse-down listener plumbing from `Workspace::render_overlays`'s backdrop.
    let overlay_lea = one(
       "nav-overlay-popout-layer load",
-      &leas_of(b"nav-overlay-popout-layer"),
+      &needle_leas(image, b"nav-overlay-popout-layer"),
    )?;
    let (overlay_render, overlay_end) = image
       .function_bounds(overlay_lea)
@@ -4158,11 +5104,11 @@ pub fn composer(image: &Image<'_>, gpui: &Gpui, div: &DivLayout) -> Found<Compos
 
    // Composer renderer contains `emoji-tooltip`, `composer-area`,
    // `composer-shaker`, and `ta-attach`.
-   let shaker_leas = leas_of(b"composer-shaker");
-   let area_leas = leas_of(b"composer-area");
-   let attach_leas = leas_of(b"ta-attach");
+   let shaker_leas = needle_leas(image, b"composer-shaker");
+   let area_leas = needle_leas(image, b"composer-area");
+   let attach_leas = needle_leas(image, b"ta-attach");
    let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
-   for emoji_lea in leas_of(b"emoji-tooltip") {
+   for emoji_lea in needle_leas(image, b"emoji-tooltip") {
       let Some((start, end)) = image.function_bounds(emoji_lea) else {
          continue;
       };
@@ -4186,6 +5132,9 @@ pub fn composer(image: &Image<'_>, gpui: &Gpui, div: &DivLayout) -> Found<Compos
       .1;
    let element_id_offset = decode_element_id_offset(image, div_id, div.interactivity_size)?;
 
+   let (div_vtbl, drawable_div_off) = decode_drawable_any(image, gpui.div_into_any, div.size, true)
+      .map_err(|_| "Div::into_any_element vtable did not decode".to_owned())?;
+
    let area_lea = one(
       "composer-area load",
       &area_leas
@@ -4198,15 +5147,13 @@ pub fn composer(image: &Image<'_>, gpui: &Gpui, div: &DivLayout) -> Found<Compos
       .iter()
       .rposition(|&(_, callee)| callee == gpui.div_new)
       .filter(|&idx| idx >= 2)
-      .ok_or("Stateful<Div>::into_any_element before composer-area not found")?;
-   let stateful_into_any = before_area[div_new_idx - 2].1;
-   let (stateful_div_vtbl, stateful_div_off) =
-      decode_drawable_any(image, stateful_into_any, div.size, true)?;
+      .ok_or("Div::into_any_element before composer-area not found")?;
+   let before_area_into_any = before_area[div_new_idx - 2].1;
 
    // `composer-shaker` wraps the inner composer box in a 0x50-byte element
    // (and in a 0x80-byte `Transform` whose inner `AnyElement` sits at +0x08
-   // during error shakes), and the outer `Div` converts to `sret` via
-   // `Div::into_any_element` immediately after pushing the shaker.
+   // during error shakes), and the outer `Stateful<Div>` converts to `sret`
+   // via `Stateful<Div>::into_any_element` immediately after pushing the shaker.
    let shaker_lea = one(
       "composer-shaker load",
       &shaker_leas
@@ -4218,14 +5165,15 @@ pub fn composer(image: &Image<'_>, gpui: &Gpui, div: &DivLayout) -> Found<Compos
    if after_shaker.len() < 3 {
       return Err("composer-shaker call sequence changed".to_owned());
    }
-   let (div_vtbl, drawable_div_off) = after_shaker[2..]
+   let (stateful_into_any, stateful_div_vtbl, stateful_div_off) = after_shaker[2..]
       .iter()
-      .find_map(|&(_, callee)| decode_drawable_any(image, callee, div.size, true).ok())
-      .or_else(|| decode_drawable_any(image, gpui.div_into_any, div.size, true).ok())
-      .ok_or("Div::into_any_element after composer-shaker not found")?;
-   if stateful_div_vtbl == div_vtbl {
-      return Err("Stateful<Div> vtable matched Div vtable".to_owned());
-   }
+      .map(|&(_, callee)| callee)
+      .chain(std::iter::once(before_area_into_any))
+      .find_map(|callee| {
+         let (vtbl, off) = decode_drawable_any(image, callee, div.size, true).ok()?;
+         (vtbl != div_vtbl).then_some((callee, vtbl, off))
+      })
+      .ok_or("Stateful<Div>::into_any_element not found in chat composer")?;
    let shaker_fn = after_shaker[1].1;
    let (sh_start, sh_end) = image
       .function_bounds(shaker_fn)
@@ -4259,6 +5207,13 @@ pub fn composer(image: &Image<'_>, gpui: &Gpui, div: &DivLayout) -> Found<Compos
       .filter(|&site| (render..render_end).contains(&site))
       .collect();
    let svg = locate_composer_svg(image, abi, &in_render_attach);
+   let tooltip =
+      locate_tooltip_with_position(image, abi, gpui.div_style_mut).map(|tooltip_with_position| {
+         ComposerTooltip {
+            tooltip_with_position,
+            stateful_into_any,
+         }
+      });
 
    Ok(Composer {
       render,
@@ -4274,7 +5229,329 @@ pub fn composer(image: &Image<'_>, gpui: &Gpui, div: &DivLayout) -> Found<Compos
       transform_any_off,
       dismiss,
       svg,
+      tooltip,
    })
+}
+
+/// Complete results of a cold parallel scan of every Desktop Phoenix locator.
+pub struct DesktopScan {
+   pub gateway: Result<GatewayRegistry, crate::registry::Error>,
+   pub http: Found<DesktopHttpTransport>,
+   pub access_gate: Found<usize>,
+   pub access_evaluator: Found<usize>,
+   pub windows_restart_script: Option<Found<usize>>,
+   pub pipewire_buffer: Option<Found<PipeWireBuffer>>,
+   pub staff: Found<StaffField>,
+   pub settings_label: Found<SettingsLabel>,
+   pub settings_visibility: Found<usize>,
+   pub settings_section: Found<Section>,
+   pub gpui: Found<Gpui>,
+   pub gpui_layouts: Found<GpuiLayout>,
+   pub modal: Found<Modal>,
+   pub text_fields: Found<TextFields>,
+   pub settings_layer: Found<usize>,
+   pub composer_gift: Found<usize>,
+   pub composer: Found<Composer>,
+   pub message_row: Found<MessageRow>,
+   pub message_body: Found<MessageBody>,
+   pub optimistic_delete: Found<usize>,
+   pub message_context_menu: Found<MessageContextMenu>,
+   pub message_json: Found<MessageJson>,
+   pub media_fetch: Found<usize>,
+   pub emoji_check: Found<EmojiCheck>,
+   pub typing_start: Found<usize>,
+   pub va_scaler_lookup: Option<Found<VaScalerSkip>>,
+   pub linux_primary_display: Option<Found<LinuxPrimaryDisplay>>,
+   pub wayland_frame: Option<Found<WaylandFrame>>,
+   pub window_title: Found<WindowTitle>,
+   pub tray_app_name: Found<TrayAppName>,
+   pub sni_title: Option<Found<SniTitle>>,
+   pub tray_tooltip: Option<Found<TrayTooltip>>,
+   pub tray_header: Option<Found<TrayHeader>>,
+}
+
+impl DesktopScan {
+   /// Runs every platform desktop locator in parallel after building the shared
+   /// call and `lea` indexes in a single `.text` pass. Always performs a live
+   /// uncached scan.
+   #[must_use]
+   #[expect(
+      clippy::too_many_lines,
+      reason = "parallel fan-out across all desktop locator groups"
+   )]
+   pub fn scan(image: &Image<'_>) -> Self {
+      let abi = Abi::of(image);
+      let _ = ref_indexes(image);
+
+      std::thread::scope(|scope| {
+         let h_gpui = scope.spawn(|| {
+            let gpui_res = gpui(image);
+            let layouts_res = gpui_res
+               .as_ref()
+               .map_err(|_| "needs the builders".to_owned())
+               .and_then(|g| gpui_layouts(image, g));
+            let (modal_res, composer_res) = match (&gpui_res, &layouts_res) {
+               (Ok(g), Ok(l)) => std::thread::scope(|inner| {
+                  let hm = inner.spawn(|| modal(image, g.div_into_any, &l.div));
+                  let comp = composer(image, g, &l.div);
+                  let m = hm
+                     .join()
+                     .unwrap_or_else(|_| Err("modal scan panicked".to_owned()));
+                  (m, comp)
+               }),
+               (Err(_), _) => (
+                  Err("needs the builders".to_owned()),
+                  Err("needs the builders".to_owned()),
+               ),
+               (Ok(_), Err(_)) => (
+                  Err("needs the layouts".to_owned()),
+                  Err("needs the layouts".to_owned()),
+               ),
+            };
+            (gpui_res, layouts_res, modal_res, composer_res)
+         });
+
+         let h_fields = scope.spawn(|| (text_fields(image), composer_gift(image)));
+
+         let h_gateway = scope.spawn(|| {
+            let reg = GatewayRegistry::locate_uncached(image);
+            let opt_del = reg
+               .as_ref()
+               .map_err(|_| "needs the registry".to_owned())
+               .and_then(|r| {
+                  let id = r.id("MESSAGE_DELETE").ok_or("no MESSAGE_DELETE")?;
+                  optimistic_delete(image, r.entry(id).handler)
+               });
+            (reg, opt_del)
+         });
+
+         let h_http = scope.spawn(|| {
+            (
+               DesktopHttpTransport::locate_uncached(image),
+               media_fetch(image),
+            )
+         });
+
+         let h_typing = scope.spawn(|| {
+            (
+               typing_start(image),
+               access_evaluator(image),
+               access_gate(image),
+            )
+         });
+
+         let h_msg = scope.spawn(|| {
+            (
+               message_context_menu(image),
+               message_json(image),
+               staff(image),
+               emoji_check(image),
+            )
+         });
+
+         let h_row = scope.spawn(|| {
+            let row = message_row(image);
+            let body = row
+               .as_ref()
+               .map_err(|_| "needs the message row".to_owned())
+               .and_then(|r| message_body(image, r.func));
+            (
+               row,
+               body,
+               window_title(image),
+               settings_layer(image),
+               settings_label_parts(image),
+               settings_visibility(image),
+               settings_section(image),
+            )
+         });
+
+         let tray_app = tray_app_name(image);
+         let (
+            windows_restart,
+            pipewire,
+            sni,
+            tooltip,
+            header,
+            wayland,
+            va_scaler,
+            primary_display,
+         ) = if abi == Abi::SysV {
+            let sni = tray_app
+               .as_ref()
+               .map_err(|_| "needs tray app name".to_owned())
+               .and_then(|app| sni_title(image, *app));
+            (
+               None,
+               Some(pipewire_buffer(image)),
+               Some(sni),
+               None,
+               None,
+               Some(wayland_frame(image)),
+               Some(va_scaler_lookup(image)),
+               Some(linux_primary_display(image)),
+            )
+         } else {
+            let header = tray_app
+               .as_ref()
+               .map_err(|_| "needs tray app name".to_owned())
+               .and_then(|app| tray_header(image, app.menu_fn));
+            (
+               Some(windows_restart_script(image)),
+               None,
+               None,
+               Some(tray_tooltip(image)),
+               Some(header),
+               None,
+               None,
+               None,
+            )
+         };
+
+         let (gpui_res, gpui_layouts_res, modal_res, composer_res) = h_gpui.join().unwrap_or_else(
+            |_| {
+               (
+                  Err("gpui scan panicked".to_owned()),
+                  Err("gpui layouts scan panicked".to_owned()),
+                  Err("modal scan panicked".to_owned()),
+                  Err("composer scan panicked".to_owned()),
+               )
+            },
+         );
+         let (text_fields_res, composer_gift_res) = h_fields.join().unwrap_or_else(|_| {
+            (
+               Err("text fields scan panicked".to_owned()),
+               Err("composer gift scan panicked".to_owned()),
+            )
+         });
+         let (gateway_res, optimistic_delete_res) = h_gateway.join().unwrap_or_else(|_| {
+            (
+               Err(crate::registry::Error::NotFound {
+                  seed: "MESSAGE_CREATE",
+               }),
+               Err("optimistic delete scan panicked".to_owned()),
+            )
+         });
+         let (http_res, media_fetch_res) = h_http.join().unwrap_or_else(|_| {
+            (
+               Err("http scan panicked".to_owned()),
+               Err("media fetch scan panicked".to_owned()),
+            )
+         });
+         let (typing_start_res, access_evaluator_res, access_gate_res) =
+            h_typing.join().unwrap_or_else(|_| {
+               (
+                  Err("typing start scan panicked".to_owned()),
+                  Err("access evaluator scan panicked".to_owned()),
+                  Err("access gate scan panicked".to_owned()),
+               )
+            });
+         let (context_menu_res, message_json_res, staff_res, emoji_check_res) =
+            h_msg.join().unwrap_or_else(|_| {
+               (
+                  Err("message context menu scan panicked".to_owned()),
+                  Err("message json scan panicked".to_owned()),
+                  Err("staff scan panicked".to_owned()),
+                  Err("emoji check scan panicked".to_owned()),
+               )
+            });
+         let (
+            message_row_res,
+            message_body_res,
+            window_title_res,
+            settings_layer_res,
+            settings_label_res,
+            settings_visibility_res,
+            settings_section_res,
+         ) = h_row.join().unwrap_or_else(|_| {
+            (
+               Err("message row scan panicked".to_owned()),
+               Err("message body scan panicked".to_owned()),
+               Err("window title scan panicked".to_owned()),
+               Err("settings layer scan panicked".to_owned()),
+               Err("settings label scan panicked".to_owned()),
+               Err("settings visibility scan panicked".to_owned()),
+               Err("settings section scan panicked".to_owned()),
+            )
+         });
+
+         Self {
+            gateway: gateway_res,
+            http: http_res,
+            access_gate: access_gate_res,
+            access_evaluator: access_evaluator_res,
+            windows_restart_script: windows_restart,
+            pipewire_buffer: pipewire,
+            staff: staff_res,
+            settings_label: settings_label_res,
+            settings_visibility: settings_visibility_res,
+            settings_section: settings_section_res,
+            gpui: gpui_res,
+            gpui_layouts: gpui_layouts_res,
+            modal: modal_res,
+            text_fields: text_fields_res,
+            settings_layer: settings_layer_res,
+            composer_gift: composer_gift_res,
+            composer: composer_res,
+            message_row: message_row_res,
+            message_body: message_body_res,
+            optimistic_delete: optimistic_delete_res,
+            message_context_menu: context_menu_res,
+            message_json: message_json_res,
+            media_fetch: media_fetch_res,
+            emoji_check: emoji_check_res,
+            typing_start: typing_start_res,
+            va_scaler_lookup: va_scaler,
+            linux_primary_display: primary_display,
+            wayland_frame: wayland,
+            window_title: window_title_res,
+            tray_app_name: tray_app,
+            sni_title: sni,
+            tray_tooltip: tooltip,
+            tray_header: header,
+         }
+      })
+   }
+
+   /// Extracts all succeeded locator results into [`DesktopSigs`] for caching.
+   #[must_use]
+   pub fn into_sigs(self) -> DesktopSigs {
+      DesktopSigs {
+         gateway: self.gateway.ok(),
+         http: self.http.ok(),
+         access_gate: self.access_gate.ok(),
+         access_evaluator: self.access_evaluator.ok(),
+         windows_restart_script: self.windows_restart_script.and_then(Result::ok),
+         pipewire_buffer: self.pipewire_buffer.and_then(Result::ok),
+         staff: self.staff.ok(),
+         settings_label: self.settings_label.ok(),
+         settings_visibility: self.settings_visibility.ok(),
+         settings_section: self.settings_section.ok(),
+         gpui: self.gpui.ok(),
+         gpui_layouts: self.gpui_layouts.ok(),
+         modal: self.modal.ok(),
+         text_fields: self.text_fields.ok(),
+         settings_layer: self.settings_layer.ok(),
+         composer_gift: self.composer_gift.ok(),
+         composer: self.composer.ok(),
+         message_row: self.message_row.ok(),
+         message_body: self.message_body.ok(),
+         optimistic_delete: self.optimistic_delete.ok(),
+         message_context_menu: self.message_context_menu.ok(),
+         message_json: self.message_json.ok(),
+         media_fetch: self.media_fetch.ok(),
+         emoji_check: self.emoji_check.ok(),
+         typing_start: self.typing_start.ok(),
+         va_scaler_lookup: self.va_scaler_lookup.and_then(Result::ok),
+         linux_primary_display: self.linux_primary_display.and_then(Result::ok),
+         wayland_frame: self.wayland_frame.and_then(Result::ok),
+         window_title: self.window_title.ok(),
+         tray_app_name: self.tray_app_name.ok(),
+         sni_title: self.sni_title.and_then(Result::ok),
+         tray_tooltip: self.tray_tooltip.and_then(Result::ok),
+         tray_header: self.tray_header.and_then(Result::ok),
+      }
+   }
 }
 
 /// Each `lea r64, [rip + disp32]` in `code` mapped at `addr`, as (instruction,
@@ -4342,5 +5619,176 @@ mod tests {
       // Ret before any table lea must fail.
       let early_ret = [0xC3, 0x48, 0x8D, 0x0D, 0x00, 0x10, 0x00, 0x00, 0xC3, 0x55];
       assert_eq!(decode_icon_svg_path(&early_ret, base, |_| true), None);
+   }
+
+   #[test]
+   fn finds_first_gift_guard_branch_into_none_prologue() {
+      let start: usize = 0x1000;
+      let none: usize = 0x1040;
+      let mut code = vec![0x90; none - start];
+      // Unrelated jne at +0x04 jumping past none (out of window).
+      code[0x04..0x06].copy_from_slice(&[0x0F, 0x85]);
+      code[0x06..0x0A].copy_from_slice(&0x50_i32.to_le_bytes());
+      // Guard jne at +0x10 jumping to none - 0x0C (0x1034, inside none-0x20..=none).
+      let rel: i32 = 0x1034 - 0x1016;
+      code[0x10..0x12].copy_from_slice(&[0x0F, 0x85]);
+      code[0x12..0x16].copy_from_slice(&rel.to_le_bytes());
+      // Second jne at +0x20 jumping directly to none (0x1040).
+      let rel2: i32 = 0x1040 - 0x1026;
+      code[0x20..0x22].copy_from_slice(&[0x0F, 0x85]);
+      code[0x22..0x26].copy_from_slice(&rel2.to_le_bytes());
+
+      assert_eq!(find_gift_guard_branch(&code, start, none), Some(0x1010));
+
+      // Embedded 0F 85 bytes inside a mov imm64 immediate must not match.
+      let mut embedded = vec![0x90; none - start];
+      let fake_rel: i32 = 0x1040 - (0x1002 + 6);
+      embedded[0x00..0x02].copy_from_slice(&[0x48, 0xB8]); // mov rax, imm64
+      embedded[0x02..0x04].copy_from_slice(&[0x0F, 0x85]);
+      embedded[0x04..0x08].copy_from_slice(&fake_rel.to_le_bytes());
+      embedded[0x08..0x0A].copy_from_slice(&[0x00, 0x00]);
+      assert_eq!(find_gift_guard_branch(&embedded, start, none), None);
+
+      // Exact 6-byte slice at the very end of the window still decodes.
+      let exact_rel: i32 = 0;
+      let mut exact = [0x0F, 0x85, 0, 0, 0, 0];
+      exact[2..6].copy_from_slice(&exact_rel.to_le_bytes());
+      assert_eq!(find_gift_guard_branch(&exact, 0x1000, 0x1006), Some(0x1000));
+   }
+
+   #[test]
+   fn ref_index_range_handles_empty_and_out_of_bounds_ranges() {
+      let idx = RefIndex {
+         base: 0x1000,
+         refs: vec![(0x20u64 << 32) | 0x10, (0x40u64 << 32) | 0x30],
+      };
+      // Inverted (empty) range must not panic.
+      #[allow(clippy::reversed_empty_ranges, reason = "explicitly tests empty range")]
+      let empty = 0x1050..=0x1010;
+      assert_eq!(idx.range(empty), Vec::<(usize, usize)>::new());
+      assert_eq!(idx.range(0x0..=0x0FFF), Vec::<(usize, usize)>::new());
+      assert_eq!(idx.range(0x1020..=0x1020), vec![(0x1010, 0x1020)]);
+   }
+
+   #[test]
+   fn same_code_matches_relocated_functions_with_local_and_external_refs() {
+      use std::borrow::Cow;
+
+      use phoenix_hook::image::Segment;
+
+      let base = 0x1000_0000usize;
+      let helper_rva = 0x5000usize;
+      // Two identical functions at RVA 0x1000 and RVA 0x2000 calling helper_rva
+      // and branching locally over a nop before `ret`.
+      let build_fn = |fn_rva: usize| -> Vec<u8> {
+         let mut out = Vec::new();
+         out.extend_from_slice(&[0x85, 0xFF]); // test edi, edi (2)
+         out.extend_from_slice(&[0x74, 0x06]); // je +6 -> past call+nop (2)
+         let call_next = fn_rva + 4 + 5;
+         let rel = i32::try_from(helper_rva.cast_signed() - call_next.cast_signed()).unwrap();
+         out.push(0xE8);
+         out.extend_from_slice(&rel.to_le_bytes()); // call helper (5)
+         out.push(0x90); // nop (1)
+         out.push(0xC3); // ret (1)
+         out
+      };
+      let fn_a = build_fn(0x1000);
+      let fn_b = build_fn(0x2000);
+      let mut fn_c = build_fn(0x3000);
+      fn_c[9] = 0xCC; // differs from nop
+
+      let mut text = vec![0u8; 0x6000];
+      text[0x1000..0x1000 + fn_a.len()].copy_from_slice(&fn_a);
+      text[0x2000..0x2000 + fn_b.len()].copy_from_slice(&fn_b);
+      text[0x3000..0x3000 + fn_c.len()].copy_from_slice(&fn_c);
+
+      let mut pdata = Vec::new();
+      for &(rva, len) in &[
+         (0x1000u32, fn_a.len()),
+         (0x2000u32, fn_b.len()),
+         (0x3000u32, fn_c.len()),
+      ] {
+         pdata.extend_from_slice(&rva.to_le_bytes());
+         pdata.extend_from_slice(&(rva + u32::try_from(len).unwrap()).to_le_bytes());
+         pdata.extend_from_slice(&0u32.to_le_bytes());
+      }
+      let pdata_len = pdata.len();
+
+      let image = Image {
+         path: String::new(),
+         build_id: None,
+         segments: vec![
+            Segment {
+               addr: base,
+               bytes: Cow::Owned(text),
+               executable: true,
+               writable: false,
+            },
+            Segment {
+               addr: base + 0x8000,
+               bytes: Cow::Owned(pdata),
+               executable: false,
+               writable: false,
+            },
+         ],
+         eh_frame_hdr: None,
+         arm_exidx: None,
+         pdata: Some((base, base + 0x8000, pdata_len)),
+         pointer_width: 8,
+      };
+      assert!(same_code(&image, base + 0x1000, base + 0x2000));
+      assert!(!same_code(&image, base + 0x1000, base + 0x3000));
+   }
+
+   #[test]
+   fn matches_tooltip_with_position_on_both_abis() {
+      let win64: &[u8] = &[
+         0x56, 0x48, 0x81, 0xEC, 0xB0, 0x00, 0x00, 0x00, 0x41, 0xB2, 0xFF, 0x48, 0x8D, 0x44, 0x24,
+         0x28, 0x44, 0x88, 0x50, 0x40, 0x44, 0x88, 0x88, 0x82, 0x00, 0x00, 0x00, 0x83, 0x60, 0x08,
+         0x00, 0x83, 0x20, 0x00, 0x48, 0x83, 0x60, 0x10, 0x00, 0x83, 0x60, 0x18, 0x00, 0xC6, 0x40,
+         0x38, 0x02, 0x48, 0x83, 0x60, 0x70, 0x00, 0x48, 0x89, 0xCE, 0x44, 0x88, 0x50, 0x58, 0x66,
+         0xC7, 0x80, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x49, 0x89, 0xC1,
+      ];
+      let sysv: &[u8] = &[
+         0x53, 0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00, 0x41, 0xB0, 0xFF, 0x48, 0x8D, 0x44, 0x24,
+         0x08, 0x44, 0x88, 0x40, 0x40, 0x88, 0x88, 0x82, 0x00, 0x00, 0x00, 0x83, 0x60, 0x08, 0x00,
+         0x83, 0x20, 0x00, 0x48, 0x83, 0x60, 0x10, 0x00, 0x83, 0x60, 0x18, 0x00, 0xC6, 0x40, 0x38,
+         0x02, 0x48, 0x83, 0x60, 0x70, 0x00, 0x48, 0x89, 0xFB, 0x44, 0x88, 0x40, 0x58, 0x66, 0xC7,
+         0x80, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x48, 0x89, 0xC1,
+      ];
+      assert!(is_tooltip_with_position(Abi::Win64, win64));
+      assert!(!is_tooltip_with_position(Abi::SysV, win64));
+      assert!(is_tooltip_with_position(Abi::SysV, sysv));
+      assert!(!is_tooltip_with_position(Abi::Win64, sysv));
+   }
+
+   #[test]
+   fn tooltip_options_tracks_shared_string_holders() {
+      // Win64: arg2 is R8. Save R8 to R14, test R14, call helper, then movups xmm0, [r14].
+      let saved_and_tested: &[u8] = &[
+         0x4D, 0x89, 0xC6, // mov r14, r8
+         0x4D, 0x85, 0xF6, // test r14, r14
+         0xE8, 0x00, 0x00, 0x00, 0x00, // call +0
+         0x41, 0x0F, 0x10, 0x06, // movups xmm0, [r14]
+         0xC3,
+      ];
+      assert!(tooltip_options_takes_shared_string(Abi::Win64, saved_and_tested));
+
+      // Clobbering R14 before movups must reject it.
+      let clobbered: &[u8] = &[
+         0x4D, 0x89, 0xC6, // mov r14, r8
+         0x45, 0x31, 0xF6, // xor r14d, r14d
+         0x41, 0x0F, 0x10, 0x06, // movups xmm0, [r14]
+         0xC3,
+      ];
+      assert!(!tooltip_options_takes_shared_string(Abi::Win64, clobbered));
+
+      // Volatile arg2 is invalidated across call.
+      let volatile_after_call: &[u8] = &[
+         0xE8, 0x00, 0x00, 0x00, 0x00, // call +0
+         0x41, 0x0F, 0x10, 0x00, // movups xmm0, [r8]
+         0xC3,
+      ];
+      assert!(!tooltip_options_takes_shared_string(Abi::Win64, volatile_after_call));
    }
 }

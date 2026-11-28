@@ -1,8 +1,17 @@
 // @description Sends custom and animated emojis as links, and renders fake emojis, stickers, and GIFs as real ones
-// @version 0.4.2
+// @version 0.4.4
 // @author mantikafasi
 
-const { gateway } = phoenix;
+const { gateway, unchanged } = phoenix;
+
+let emojiSize = "48";
+let useHyperLinks = true;
+let hyperLinkText = "{{NAME}}";
+let renderFakeEmojis = true;
+let renderFakeStickers = true;
+let renderFakeGifs = true;
+let renderOwnMessages = false;
+let forceFake = false;
 
 const settings = phoenix.settings.define({
   emojiSize: {
@@ -16,50 +25,83 @@ const settings = phoenix.settings.define({
       { value: "128" },
       { value: "160" },
     ],
+    onChange(v) {
+      emojiSize = v;
+    },
   },
   useHyperLinks: {
     type: "switch",
     title: "Hide links behind the name",
     description: "Send [name](link) instead of the bare link",
     default: true,
+    onChange(v) {
+      useHyperLinks = v;
+    },
   },
   hyperLinkText: {
     type: "text",
     title: "Link text",
     description: "{{NAME}} is replaced with the emoji's name",
     default: "{{NAME}}",
+    onChange(v) {
+      hyperLinkText = v;
+    },
   },
   renderFakeEmojis: {
     type: "switch",
     title: "Render fake emojis",
     description: "Display fake Nitro emoji links as real custom emojis",
     default: true,
+    onChange(v) {
+      renderFakeEmojis = v;
+    },
   },
   renderFakeStickers: {
     type: "switch",
     title: "Render fake stickers",
     description: "Display fake Nitro sticker links as real stickers",
     default: true,
+    onChange(v) {
+      renderFakeStickers = v;
+    },
   },
   renderFakeGifs: {
     type: "switch",
     title: "Render fake GIFs",
     description: "Display hyperlinked GIFs as clean native GIF embeds",
     default: true,
+    onChange(v) {
+      renderFakeGifs = v;
+    },
   },
   renderOwnMessages: {
     type: "switch",
     title: "Include your own messages",
     description: "Also render fake emojis, stickers, and GIFs in your own messages",
     default: false,
+    onChange(v) {
+      renderOwnMessages = v;
+    },
   },
   forceFake: {
     type: "switch",
     title: "Always spoof emojis",
     description: "Send external and animated emojis as links even when you have Nitro (useful when external emojis are blocked)",
     default: false,
+    onChange(v) {
+      forceFake = v;
+    },
   },
 });
+
+emojiSize = settings.emojiSize;
+useHyperLinks = settings.useHyperLinks;
+hyperLinkText = settings.hyperLinkText;
+renderFakeEmojis = settings.renderFakeEmojis;
+renderFakeStickers = settings.renderFakeStickers;
+renderFakeGifs = settings.renderFakeGifs;
+renderOwnMessages = settings.renderOwnMessages;
+forceFake = settings.forceFake;
 
 interface Emoji {
   id: string;
@@ -95,7 +137,9 @@ const addEmojis = (guild: string, list: Phoenix.Emoji[] | undefined) => {
     if (!e.id || !e.name || emojis.has(e.id)) continue;
     const emoji = { id: e.id, name: e.name, animated: !!e.animated, available: e.available !== false, guild };
     emojis.set(e.id, emoji);
-    byName.set(e.name, [...(byName.get(e.name) ?? []), emoji]);
+    const existing = byName.get(e.name);
+    if (existing) existing.push(emoji);
+    else byName.set(e.name, [emoji]);
   }
 };
 
@@ -108,12 +152,15 @@ const addStickers = (list: Phoenix.Sticker[] | undefined) => {
 
 // Phoenix loads guilds lazily and never hands READY to plugins: guilds and their
 // emojis/stickers live in its cache. Ids in keys are zero-padded to 20 digits.
-const SETTLE_MS = 5 * 60 * 1000;
-const REFRESH_GAP_MS = 3000;
-let settleUntil = Date.now() + SETTLE_MS;
+const BOOTSTRAP_GAP_MS = 5000;
+const BOOTSTRAP_WINDOW_MS = 30_000;
+const missingTables = new Set<string>();
 let lastLoad = 0;
 let loading = false;
+let pendingForce = false;
 let lastGuilds = 0;
+let bootstrapUntil = Date.now() + BOOTSTRAP_WINDOW_MS;
+let stableLoads = 0;
 
 const unpad = (id: string) => id.replace(/^0+/, "");
 const load = async () => {
@@ -124,61 +171,142 @@ const load = async () => {
     const prevStickers = stickers.size;
     const prevChannels = channelGuild.size;
     const prevGuilds = lastGuilds;
-    const guilds = await phoenix.stores.sql<{ g: string; e: string | null; s: string | null }>(
-      "SELECT k AS g, json_extract(CAST(v AS TEXT), '$.emojis') AS e," +
-        " json_extract(CAST(v AS TEXT), '$.stickers') AS s FROM guilds",
-    );
-    if (guilds.length > lastGuilds) {
-      lastGuilds = guilds.length;
-      settleUntil = Math.max(settleUntil, Date.now() + SETTLE_MS);
+    let guildCount = 0;
+    let schemaReady = false;
+    try {
+      const guilds = await phoenix.stores.sql<{ g: string; e: string | null; s: string | null }>(
+        "SELECT k AS g, json_extract(CAST(v AS TEXT), '$.emojis') AS e," +
+          " json_extract(CAST(v AS TEXT), '$.stickers') AS s FROM guilds",
+      );
+      schemaReady = true;
+      guildCount = guilds.length;
+      for (const { g, e, s } of guilds) {
+        if (e) addEmojis(unpad(g), JSON.parse(e));
+        if (s) addStickers(JSON.parse(s));
+      }
+    } catch {
+      // Older Android SQLite builds lack json_extract, so parse the rows in JS.
+      try {
+        const guilds = await phoenix.stores.sql<{ g: string; v: string | null }>(
+          "SELECT k AS g, CAST(v AS TEXT) AS v FROM guilds",
+        );
+        schemaReady = true;
+        guildCount = guilds.length;
+        for (const { g, v } of guilds) {
+          if (!v) continue;
+          try {
+            const parsed = JSON.parse(v) as { emojis?: Phoenix.Emoji[]; stickers?: Phoenix.Sticker[] };
+            addEmojis(unpad(g), parsed.emojis);
+            addStickers(parsed.stickers);
+          } catch {}
+        }
+      } catch {}
     }
-    for (const { g, e, s } of guilds) {
-      if (e) addEmojis(unpad(g), JSON.parse(e));
-      if (s) addStickers(JSON.parse(s));
+    if (guildCount > lastGuilds) {
+      lastGuilds = guildCount;
     }
     // `guild:channel` keys: Android keeps them in `channel_stubs`, Desktop in
     // `channels`. One row per guild keeps this under the 10000-row limit.
     for (const table of ["channel_stubs", "channels"]) {
-      const channels = await phoenix.stores
-        .sql<{ g: string; c: string }>(
+      if (missingTables.has(table)) continue;
+      try {
+        const channels = await phoenix.stores.sql<{ g: string; c: string | null }>(
           `SELECT substr(k, 1, 20) AS g, group_concat(substr(k, 22)) AS c FROM ${table}` +
             " WHERE k NOT LIKE '00000000000000000000:%' GROUP BY 1",
-        )
-        .catch(() => []);
-      for (const { g, c } of channels) for (const id of c.split(",")) channelGuild.set(unpad(id), unpad(g));
+        );
+        for (const { g, c } of channels) {
+          if (!c) continue;
+          for (const id of c.split(",")) channelGuild.set(unpad(id), unpad(g));
+        }
+      } catch (err) {
+        if (schemaReady && /no such table/i.test(String(err))) missingTables.add(table);
+      }
     }
-    if (
-      prevGuilds === 0 ||
-      guilds.length !== prevGuilds ||
+    const grew =
+      guildCount !== prevGuilds ||
       emojis.size !== prevEmojis ||
       stickers.size !== prevStickers ||
-      channelGuild.size !== prevChannels
-    ) {
+      channelGuild.size !== prevChannels;
+    if (guildCount > 0 && !grew) {
+      stableLoads += 1;
+      bootstrapUntil = 0;
+    } else if (grew) {
+      stableLoads = 0;
+    }
+    if (prevGuilds === 0 || grew) {
       phoenix.log.info(
-        `${emojis.size} emojis, ${stickers.size} stickers in ${guilds.length} servers, ${channelGuild.size} channels`,
+        `${emojis.size} emojis, ${stickers.size} stickers in ${guildCount} servers, ${channelGuild.size} channels`,
       );
     }
   } finally {
     loading = false;
+    if (pendingForce) {
+      pendingForce = false;
+      reload();
+    }
   }
 };
 const reload = () => load().catch((err) => phoenix.log.warn(`reading the cache: ${err}`));
+const needsBootstrap = () => lastGuilds === 0 || (stableLoads === 0 && Date.now() < bootstrapUntil);
 const refreshCache = (force = false) => {
-  if (loading) return;
-  const now = Date.now();
+  if (loading) {
+    if (force) pendingForce = true;
+    return;
+  }
   if (!force) {
-    if (now >= settleUntil && lastGuilds > 0) return;
-    if (now - lastLoad < REFRESH_GAP_MS) return;
+    if (!needsBootstrap()) return;
+    if (Date.now() - lastLoad < BOOTSTRAP_GAP_MS) return;
   }
   reload();
 };
 refreshCache(true);
 
+type GuildPayload = {
+  id?: string;
+  emojis?: Phoenix.Emoji[];
+  stickers?: Phoenix.Sticker[];
+  channels?: Phoenix.Channel[];
+  properties?: { id?: string };
+  guild?: GuildPayload;
+};
+
+const ingestGuild = (raw: unknown) => {
+  const payload = raw as GuildPayload | null | undefined;
+  const guild = payload?.guild ?? payload;
+  const id = guild?.id ?? guild?.properties?.id;
+  if (!id) return false;
+  let saw = false;
+  if (guild?.emojis?.length) {
+    addEmojis(id, guild.emojis);
+    saw = true;
+  }
+  if (guild?.stickers?.length) {
+    addStickers(guild.stickers);
+    saw = true;
+  }
+  if (guild?.channels?.length) {
+    for (const channel of guild.channels) {
+      if (channel?.id) channelGuild.set(channel.id, id);
+    }
+    saw = true;
+  }
+  return saw;
+};
+
 if (gateway.guildCreate) {
   phoenix.on(gateway.guildCreate, (guild) => {
-    addEmojis(guild.id, guild.emojis);
-    addStickers((guild as Phoenix.GatewayGuild & { stickers?: Phoenix.Sticker[] }).stickers);
-    for (const channel of guild.channels ?? []) channelGuild.set(channel.id, guild.id);
+    ingestGuild(guild);
+  });
+}
+if (gateway.initialGuild) {
+  phoenix.on(gateway.initialGuild, (guild) => {
+    if (!ingestGuild(guild) && needsBootstrap()) refreshCache();
+  });
+}
+if (gateway.channelCreate) {
+  phoenix.on(gateway.channelCreate, (channel) => {
+    const c = channel as Phoenix.Channel;
+    if (c?.id && c.guild_id) channelGuild.set(c.id, c.guild_id);
   });
 }
 if (gateway.guildEmojisUpdate) {
@@ -191,29 +319,101 @@ if (gateway.guildStickersUpdate) {
   });
 }
 
-const readTier = () =>
+const applyUser = (user: { id?: string; premium_type?: number } | null | undefined): boolean => {
+  if (!user?.id) return false;
+  premiumType = user.premium_type ?? 0;
+  // Desktop switches accounts without reloading plugins.
+  let switched = false;
+  if (currentUserId !== null && currentUserId !== user.id) {
+    switched = true;
+    for (const map of [emojis, byName, stickers, channelGuild, picked, transformed] as Map<string, unknown>[]) {
+      map.clear();
+    }
+    missingTables.clear();
+    lastGuilds = 0;
+    stableLoads = 0;
+    bootstrapUntil = Date.now() + BOOTSTRAP_WINDOW_MS;
+    refreshCache(true);
+  }
+  currentUserId = user.id;
+  return switched;
+};
+
+let fetchingMe = false;
+let pendingFetchMeForce = false;
+const fetchMeFallback = (force = false) => {
+  if (!force && premiumType !== null) return;
+  if (fetchingMe) {
+    if (force) pendingFetchMeForce = true;
+    return;
+  }
+  fetchingMe = true;
+  phoenix.discord
+    .get("/users/@me")
+    .then((res) => {
+      if (res.ok) applyUser(res.json<Phoenix.CurrentUser>());
+    })
+    .catch(() => {})
+    .finally(() => {
+      fetchingMe = false;
+      if (pendingFetchMeForce) {
+        pendingFetchMeForce = false;
+        fetchMeFallback(true);
+      }
+    });
+};
+
+let readingTier = false;
+let pendingTierForce = false;
+const readTier = (force = false) => {
+  if (!force && premiumType !== null) return;
+  if (readingTier) {
+    if (force) pendingTierForce = true;
+    return;
+  }
+  readingTier = true;
   phoenix.discord
     .me()
     .then((user) => {
-      if (!user) return;
-      premiumType = user.premium_type ?? 0;
-      // Desktop switches accounts without reloading plugins.
-      if (currentUserId !== null && currentUserId !== user.id) {
-        for (const map of [emojis, byName, stickers, channelGuild, picked] as Map<string, unknown>[]) map.clear();
-        lastGuilds = 0;
-        settleUntil = Date.now() + SETTLE_MS;
-        refreshCache(true);
-      }
-      currentUserId = user.id;
+      if (user) applyUser(user);
+      else fetchMeFallback(force);
     })
-    .catch((err) => phoenix.log.warn(`reading the account: ${err}`));
-readTier();
+    .catch((err) => {
+      phoenix.log.warn(`reading the account: ${err}`);
+      fetchMeFallback(force);
+    })
+    .finally(() => {
+      readingTier = false;
+      if (pendingTierForce) {
+        pendingTierForce = false;
+        readTier(true);
+      }
+    });
+};
+readTier(true);
+// READY skips the event registry on mobile, so this only fires on Desktop.
+if (gateway.ready) {
+  phoenix.on(gateway.ready, (ready) => {
+    const switched = applyUser(ready.user);
+    const guilds = (ready as Phoenix.Ready & { guilds?: unknown[] }).guilds;
+    if (Array.isArray(guilds)) {
+      for (const guild of guilds) ingestGuild(guild);
+    }
+    stableLoads = 0;
+    bootstrapUntil = Date.now() + BOOTSTRAP_WINDOW_MS;
+    if (!switched && lastGuilds === 0) refreshCache(true);
+  });
+}
+if (gateway.userUpdate) {
+  phoenix.on(gateway.userUpdate, (user) => applyUser(user));
+}
 // A first login fills the cache by now.
 // ponytail: a tier bought or lost mid-session shows on the next sync.
 if (gateway.readySupplemental) {
   phoenix.on(gateway.readySupplemental, () => {
-    settleUntil = Date.now() + SETTLE_MS;
-    readTier();
+    stableLoads = 0;
+    bootstrapUntil = Date.now() + BOOTSTRAP_WINDOW_MS;
+    readTier(true);
     refreshCache(true);
   });
 }
@@ -223,14 +423,13 @@ if (gateway.readySupplemental) {
 // tier is unknown, emojis go out untouched rather than as links for Nitro users.
 const usable = (emoji: Emoji, guild: string | undefined) =>
   emoji.available &&
-  ((!settings.forceFake && (premiumType ?? 1) > 0) || (!emoji.animated && emoji.guild === guild));
+  ((!forceFake && (premiumType ?? 1) > 0) || (!emoji.animated && emoji.guild === guild));
 
 const link = (emoji: Emoji) => {
-  const size = settings.emojiSize;
   const name = encodeURIComponent(emoji.name);
-  const url = `https://cdn.discordapp.com/emojis/${emoji.id}.${emoji.animated ? "gif" : "webp"}?size=${size}&name=${name}&lossless=true`;
-  if (!settings.useHyperLinks) return url;
-  return `[${settings.hyperLinkText.replaceAll("{{NAME}}", emoji.name)}](${url})`;
+  const url = `https://cdn.discordapp.com/emojis/${emoji.id}.${emoji.animated ? "gif" : "webp"}?size=${emojiSize}&name=${name}&lossless=true`;
+  if (!useHyperLinks) return url;
+  return `[${hyperLinkText.replaceAll("{{NAME}}", emoji.name)}](${url})`;
 };
 
 // Rewrites `<a:name:id>` tokens the sender can't use into links, and `:name:`
@@ -239,9 +438,15 @@ const link = (emoji: Emoji) => {
 // between adjacent ones.
 // ponytail: a `:name:` shared by several servers picks the first one we saw
 // when none of them is usable here.
+// Skip already-rewritten CDN emoji links so `hyperLinkText` values like
+// `:{{NAME}}:` are not rewritten again by `onRequest` or on message edit.
+const REWRITE_RE =
+  /\[[^\]\n]*\]\(https?:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/emojis\/\d+\.(?:png|jpe?g|webp|gif)(?:[?#][^\s)<>]*)?\)|(?<!\\)<a?:(\w+):(\d+)>|(?<![\\<]):(\w+):(?!\d)/g;
+
 const rewrite = (text: string, guild: string | undefined) => {
   let linked = -1;
-  return text.replace(/(?<!\\)<a?:(\w+):(\d+)>|(?<![\\<]):(\w+):(?!\d)/g, (match, _n, id, name, offset: number, whole: string) => {
+  return text.replace(REWRITE_RE, (match, _n, id, name, offset: number, whole: string) => {
+    if (!id && !name) return match;
     let emoji: Emoji | undefined;
     if (id) {
       emoji = emojis.get(id);
@@ -267,20 +472,51 @@ const guildOf = (ctx: Phoenix.UiContext) => (ctx.channelId ? channelGuild.get(ct
 // was, since several servers can have one by that name.
 phoenix.messages.onEmojiPick((id, ctx) => {
   const emoji = emojis.get(id);
-  if (!emoji || usable(emoji, guildOf(ctx))) return;
+  if (!emoji) {
+    refreshCache();
+    return;
+  }
+  if (usable(emoji, guildOf(ctx))) return;
   picked.set(emoji.name, emoji);
   return `:${emoji.name}: `;
 });
 
-// ponytail: the tier and account are re-read for the next send, so the first
-// send after an account switch still uses the last one's.
 phoenix.messages.onSend((text, ctx) => {
-  readTier();
-  refreshCache();
+  if (ctx.currentUserId && currentUserId !== null && ctx.currentUserId !== currentUserId) {
+    premiumType = null;
+    readTier(true);
+  } else if (premiumType === null) {
+    readTier(true);
+  }
+  if (needsBootstrap()) refreshCache();
   if (!text.includes(":")) return;
   const result = rewrite(text, guildOf(ctx));
   return result === text ? undefined : result;
 });
+
+const sendChannelId = (path: string) => {
+  const clean = path.split(/[?#]/, 1)[0];
+  const match = /^\/channels\/(\d+)\/messages(?:\/\d+)?$/.exec(clean);
+  return match ? match[1] : undefined;
+};
+
+// Sends and edits the composer hook missed, like a picked emoji the mirror
+// didn't see. Text onSend already rewrote comes through unchanged.
+const rewriteRequest = (req: Phoenix.InterceptedRequest): Phoenix.RequestHookResult => {
+  if (premiumType === null) readTier();
+  if (needsBootstrap()) refreshCache();
+  if (!req.body.includes(":")) return;
+  const channelId = sendChannelId(req.path);
+  if (!channelId) return;
+  const body = req.json<{ content?: unknown }>();
+  if (!body || typeof body.content !== "string" || !body.content.includes(":")) return;
+  const result = rewrite(body.content, channelGuild.get(channelId));
+  if (result === body.content) return;
+  return { body: { ...body, content: result } };
+};
+
+phoenix.discord.onRequest({ method: "POST", pathPrefix: "/channels/", pathSuffix: "/messages" }, rewriteRequest);
+phoenix.discord.onRequest({ method: "PATCH", pathPrefix: "/channels/", pathIncludes: "/messages/" }, rewriteRequest);
 
 // --- Incoming rendering: turn fake Nitro emojis, stickers, and GIFs into real ones ---
 
@@ -373,15 +609,18 @@ type TransformableMessage = {
   message_snapshots?: { message?: TransformableMessage }[];
 };
 
-const rendering = () => settings.renderFakeEmojis || settings.renderFakeStickers || settings.renderFakeGifs;
+const rendering = () => renderFakeEmojis || renderFakeStickers || renderFakeGifs;
 
 // Rewrites fake emoji and sticker links outside code into real ones, and
-// unwraps hyperlinked GIFs. Returns whether the text changed.
+// unwraps hyperlinked GIFs.
 const renderContent = (content: string, ids: Set<string>, found: Phoenix.StickerItem[]) => {
+  const fakeEmojis = renderFakeEmojis;
+  const fakeStickers = renderFakeStickers;
+  const fakeGifs = renderFakeGifs;
   const parts = content.split(CODE_SPLIT);
   for (let i = 0; i < parts.length; i += 2) {
     if (!parts[i].includes("http")) continue;
-    if (settings.renderFakeEmojis) {
+    if (fakeEmojis) {
       parts[i] = parts[i].replace(EMOJI_LINK_RE, (_m, label, mdUrl, bareUrl) => {
         const url: string = mdUrl ?? bareUrl;
         const [, , id, ext] = ASSET_RE.exec(url)!;
@@ -394,7 +633,7 @@ const renderContent = (content: string, ids: Set<string>, found: Phoenix.Sticker
         return `<${animated ? "a" : ""}:${name}:${id}>`;
       });
     }
-    if (settings.renderFakeStickers) {
+    if (fakeStickers) {
       parts[i] = parts[i].replace(STICKER_LINK_RE, (_m, label, mdUrl, bareUrl) => {
         const url: string = mdUrl ?? bareUrl;
         const [, , id, ext] = ASSET_RE.exec(url)!;
@@ -411,7 +650,7 @@ const renderContent = (content: string, ids: Set<string>, found: Phoenix.Sticker
   let text = parts.join("");
   if (found.length) text = text.replace(/[ \t]{2,}/g, " ").trim();
 
-  if (settings.renderFakeGifs && text.includes("](")) {
+  if (fakeGifs && text.includes("](")) {
     // A message that is only a hyperlinked GIF shows as the GIF alone when the link is bare.
     const alone = /^\[[^\]\n]*\]\((https?:\/\/[^\s)<>]+)\)$/.exec(text.trim());
     if (alone && GIF_URL_RE.test(alone[1])) return alone[1];
@@ -430,7 +669,7 @@ const renderContent = (content: string, ids: Set<string>, found: Phoenix.Sticker
 
 const transformSingle = (message: TransformableMessage): boolean => {
   if (!rendering()) return false;
-  if (!settings.renderOwnMessages && currentUserId && message.author?.id === currentUserId) return false;
+  if (!renderOwnMessages && currentUserId && message.author?.id === currentUserId) return false;
 
   // Embed-only MESSAGE_UPDATE frames carry no `content`; strip fake embeds we already converted.
   if (typeof message.content !== "string") {
@@ -469,12 +708,14 @@ const transformMessage = (message: TransformableMessage | null | undefined): boo
 };
 
 for (const event of [gateway.messageCreate, gateway.messageUpdate]) {
-  phoenix.hook(event, {
-    before(message) {
-      refreshCache();
-      transformMessage(message);
-    },
-  });
+  if (event) {
+    phoenix.hook(event, {
+      before(message) {
+        if (needsBootstrap()) refreshCache();
+        if (!transformMessage(message)) return unchanged;
+      },
+    });
+  }
 }
 
 // History loads pass through here on every channel open, so pages with

@@ -14,6 +14,7 @@ DEFAULT_PLUGINS=(
    global-badges
    message-latency
    message-logger
+   no-gift-button
    no-profile-themes
    no-reply-mention
    silent-typing

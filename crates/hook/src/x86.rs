@@ -3,12 +3,15 @@
 
 #[cfg(any(windows, target_os = "linux"))]
 use std::ffi::c_void;
+#[cfg(feature = "disasm")]
 use std::ops::Range;
 
 pub use iced_x86::Register;
 #[cfg(windows)]
 use iced_x86::{BlockEncoder, BlockEncoderOptions, FlowControl, InstructionBlock};
-use iced_x86::{Decoder, DecoderOptions, Formatter as _, Instruction, IntelFormatter};
+use iced_x86::{Decoder, DecoderOptions, Instruction};
+#[cfg(feature = "disasm")]
+use iced_x86::{Formatter as _, IntelFormatter};
 
 use crate::image::Image;
 #[cfg(windows)]
@@ -18,6 +21,7 @@ use crate::{
 };
 
 /// One decoded instruction.
+#[cfg(feature = "disasm")]
 pub struct Line {
    pub addr: usize,
    pub len: usize,
@@ -52,6 +56,7 @@ pub fn relocatable(code: &[u8], ip: usize) -> bool {
 
 /// Up to `count` instructions decoded from `code`, which starts at `ip`. Stops
 /// early at bytes that do not decode.
+#[cfg(feature = "disasm")]
 #[must_use]
 pub fn disasm(code: &[u8], ip: usize, count: usize) -> Vec<Line> {
    let mut decoder = Decoder::with_ip(64, code, ip as u64, DecoderOptions::NONE);
@@ -913,6 +918,7 @@ pub fn jump_target(image: &Image<'_>, code: &[u8], ip: usize) -> Option<usize> {
 }
 
 /// An instruction that points at an address, and the function holding it.
+#[cfg(feature = "disasm")]
 pub struct CodeRef {
    pub function: usize,
    pub line: Line,
@@ -920,6 +926,7 @@ pub struct CodeRef {
 
 /// The instructions in `image` whose RIP-relative operand or near branch
 /// points into `targets`, confirmed by decoding their function.
+#[cfg(feature = "disasm")]
 #[must_use]
 pub fn code_refs(image: &Image<'_>, targets: Range<usize>) -> Vec<CodeRef> {
    image
@@ -940,10 +947,12 @@ pub fn code_refs(image: &Image<'_>, targets: Range<usize>) -> Vec<CodeRef> {
 
 /// How far before a match a string literal can start. Rust merges literals
 /// into one blob, so code loads the start of the literal, not the match.
+#[cfg(feature = "disasm")]
 const LITERAL_REACH: usize = 512;
 
 /// The code that loads the string literal holding the bytes at `at`: the
 /// loads of the closest literal start at or before it.
+#[cfg(feature = "disasm")]
 #[must_use]
 pub fn literal_loads(image: &Image<'_>, at: usize) -> Vec<CodeRef> {
    let mut loads = code_refs(image, at.saturating_sub(LITERAL_REACH)..at + 1);
@@ -1337,10 +1346,10 @@ mod tests {
       assert_eq!(debug_fields(Abi::Win64, &code, 0x1546_E250), []);
    }
 
-   #[cfg(windows)]
+   #[cfg(all(windows, feature = "disasm"))]
    extern "C" fn ignore(_: usize, _: &Regs) {}
 
-   #[cfg(windows)]
+   #[cfg(all(windows, feature = "disasm"))]
    #[test]
    fn stub_decodes_as_written() {
       let stub = stub(ignore, 7, 0x1000);

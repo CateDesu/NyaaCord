@@ -9,9 +9,10 @@
 
 use std::{
    collections::HashMap,
+   ops::Range,
    sync::{
-      LazyLock, Mutex, PoisonError,
-      atomic::{AtomicUsize, Ordering},
+      Arc, LazyLock, Mutex, PoisonError,
+      atomic::{AtomicU64, AtomicUsize, Ordering},
       mpsc,
    },
    time::{Duration, Instant},
@@ -102,6 +103,46 @@ pub enum RequestAction {
    Replace(Vec<u8>),
 }
 
+/// Body produced by an `onResponse` hook chain.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResponseBody {
+   Unchanged,
+   Replaced(Vec<u8>),
+}
+
+/// One-shot completion callback for an `onResponse` hook chain. Dropping it
+/// without calling [`Self::finish`] delivers the original body unchanged.
+pub struct ResponseResponder {
+   fallback_status: i32,
+   callback: Option<Box<dyn FnOnce(i32, ResponseBody) + Send>>,
+}
+
+impl ResponseResponder {
+   pub fn new(
+      fallback_status: i32,
+      callback: impl FnOnce(i32, ResponseBody) + Send + 'static,
+   ) -> Self {
+      Self {
+         fallback_status,
+         callback: Some(Box::new(callback)),
+      }
+   }
+
+   pub fn finish(mut self, status: i32, body: ResponseBody) {
+      if let Some(callback) = self.callback.take() {
+         callback(status, body);
+      }
+   }
+}
+
+impl Drop for ResponseResponder {
+   fn drop(&mut self) {
+      if let Some(callback) = self.callback.take() {
+         callback(self.fallback_status, ResponseBody::Unchanged);
+      }
+   }
+}
+
 /// Headers Discord sets per request, or the transport sets itself, which a
 /// plugin's request must not inherit.
 const PER_REQUEST: [&str; 8] = [
@@ -124,6 +165,13 @@ struct Session {
 }
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic counter bumped whenever the captured Discord API session changes.
+#[must_use]
+pub fn session_generation() -> u64 {
+   SESSION_GEN.load(Ordering::Acquire)
+}
 
 /// A request whose response `onResponse` hooks wait for.
 pub struct InFlight {
@@ -133,35 +181,129 @@ pub struct InFlight {
    at: Instant,
 }
 
+impl InFlight {
+   #[must_use]
+   pub fn method(&self) -> &str {
+      &self.method
+   }
+
+   #[must_use]
+   pub fn path(&self) -> &str {
+      &self.path
+   }
+
+   /// Whether at least one hook tracked for this request is still registered.
+   #[must_use]
+   pub fn has_live_hooks(&self) -> bool {
+      if RESPONSE_HOOK_COUNT.load(Ordering::Acquire) == 0 {
+         return false;
+      }
+      let hooks = RESPONSE_HOOKS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner);
+      self
+         .hooks
+         .iter()
+         .any(|id| hooks.iter().any(|hook| hook.id == *id))
+   }
+}
+
 /// By the platform's id for the request.
 static IN_FLIGHT: LazyLock<Mutex<HashMap<u64, InFlight>>> = LazyLock::new(Mutex::default);
 static IN_FLIGHT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// Keeps the base and session headers of one of Discord's own API requests.
+fn is_per_request_header(name: &str) -> bool {
+   PER_REQUEST
+      .iter()
+      .any(|blocked| name.eq_ignore_ascii_case(blocked))
+}
+
+fn headers_same<'a>(
+   existing: &[(String, String)],
+   incoming: &(impl IntoIterator<Item = (&'a str, &'a str)> + Clone),
+   incoming_len: usize,
+) -> bool {
+   if existing.len() != incoming_len {
+      return false;
+   }
+   let filtered = || {
+      incoming
+         .clone()
+         .into_iter()
+         .filter(|(name, _)| !is_per_request_header(name))
+   };
+   if existing
+      .iter()
+      .zip(filtered())
+      .all(|((en, ev), (n, v))| en == n && ev == v)
+   {
+      return true;
+   }
+   existing.iter().all(|(en, ev)| {
+      let expected = existing
+         .iter()
+         .filter(|(n, v)| n == en && v == ev)
+         .count();
+      let actual = filtered()
+         .filter(|(n, v)| *n == en.as_str() && *v == ev.as_str())
+         .count();
+      expected == actual
+   })
+}
+
+/// Keeps the base and session headers of one of Discord's own API requests
+/// without allocating when the cached session snapshot is already identical.
 /// Never logs them.
-fn record_session(url: &str, headers: &[(String, String)]) {
+pub fn record_session_refs<'a>(
+   url: &str,
+   headers: impl IntoIterator<Item = (&'a str, &'a str)> + Clone,
+) {
    let Some(base) = api_base(url) else {
       return;
    };
-   let headers = headers
-      .iter()
-      .filter(|(name, _)| !PER_REQUEST.contains(&name.to_ascii_lowercase().as_str()))
-      .cloned()
-      .collect::<Vec<_>>();
-   if !headers
-      .iter()
-      .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-   {
+   let mut has_auth = false;
+   let mut filtered_count = 0usize;
+   for (name, _) in headers.clone() {
+      if !is_per_request_header(name) {
+         filtered_count += 1;
+         if name.eq_ignore_ascii_case("authorization") {
+            has_auth = true;
+         }
+      }
+   }
+   if !has_auth {
       return;
    }
    let mut session = SESSION.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(existing) = session.as_ref()
+      && existing.base == base
+      && headers_same(&existing.headers, &headers, filtered_count)
+   {
+      return;
+   }
    if session.is_none() {
       log::info!("discord: API session found at {base}");
    }
+   let owned = headers
+      .into_iter()
+      .filter(|(name, _)| !is_per_request_header(name))
+      .map(|(name, value)| (name.to_owned(), value.to_owned()))
+      .collect::<Vec<_>>();
    *session = Some(Session {
       base: base.to_owned(),
-      headers,
+      headers: owned,
    });
+   SESSION_GEN.fetch_add(1, Ordering::AcqRel);
+   drop(session);
+}
+
+/// Keeps the base and session headers of one of Discord's own API requests.
+/// Never logs them.
+fn record_session(url: &str, headers: &[(String, String)]) {
+   record_session_refs(
+      url,
+      headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
+   );
 }
 
 /// Keeps the session of one of Discord's own API requests and runs matching
@@ -179,11 +321,7 @@ pub fn observe_request(
       return RequestAction::Pass;
    };
    // The query can hold search terms, so the trace keeps the path only.
-   crate::remote::record(&crate::remote::Trace::Http {
-      method,
-      path: path.split('?').next().unwrap_or(path),
-      bytes: body.len(),
-   });
+   crate::remote::record_http(method, path.split('?').next().unwrap_or(path), body.len());
    let matched = matching_request_hooks(method, path);
    if matched.is_empty() {
       return RequestAction::Pass;
@@ -211,12 +349,12 @@ pub fn track_response(id: u64, in_flight: InFlight) {
       tracked.retain(|_, entry| entry.at.elapsed() < Duration::from_mins(1));
    }
    tracked.insert(id, in_flight);
-   IN_FLIGHT_COUNT.store(tracked.len(), Ordering::Relaxed);
+   IN_FLIGHT_COUNT.store(tracked.len(), Ordering::Release);
 }
 
 /// Whether any request waits for [`take_response`].
 pub fn responses_pending() -> bool {
-   IN_FLIGHT_COUNT.load(Ordering::Relaxed) > 0
+   IN_FLIGHT_COUNT.load(Ordering::Acquire) > 0
 }
 
 /// The hooks tracked for request `id`, once its response arrives.
@@ -226,34 +364,123 @@ pub fn take_response(id: u64) -> Option<InFlight> {
    }
    let mut tracked = IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner);
    let in_flight = tracked.remove(&id);
-   IN_FLIGHT_COUNT.store(tracked.len(), Ordering::Relaxed);
+   IN_FLIGHT_COUNT.store(tracked.len(), Ordering::Release);
    in_flight
+}
+
+/// Starts `in_flight`'s `onResponse` hooks on `body` and invokes `responder`
+/// once the chain completes, returning without waiting on async promises.
+pub fn dispatch_response_hooks(
+   in_flight: InFlight,
+   status: i32,
+   body: Arc<Vec<u8>>,
+   responder: ResponseResponder,
+) {
+   if let Some(engine) = crate::engine() {
+      engine.intercept_response_shared(
+         in_flight.hooks,
+         in_flight.method,
+         in_flight.path,
+         status,
+         body,
+         responder,
+      );
+   } else {
+      responder.finish(status, ResponseBody::Unchanged);
+   }
+}
+
+/// Runs `in_flight`'s `onResponse` hooks on shared `body` and returns the
+/// resulting status and body outcome, falling back to `Unchanged` after 4
+/// seconds. Blocks.
+#[must_use]
+pub fn run_response_hooks_shared(
+   in_flight: InFlight,
+   status: i32,
+   body: Arc<Vec<u8>>,
+) -> (i32, ResponseBody) {
+   let method = in_flight.method.clone();
+   let path = in_flight.path.clone();
+   let (sender, receiver) = mpsc::channel::<(i32, ResponseBody)>();
+   dispatch_response_hooks(
+      in_flight,
+      status,
+      body,
+      ResponseResponder::new(status, move |new_status, outcome| {
+         let _ = sender.send((new_status, outcome));
+      }),
+   );
+   receiver
+      .recv_timeout(Duration::from_secs(4))
+      .unwrap_or_else(|_| {
+         log::warn!("discord onResponse: {method} {path} timed out, delivering original");
+         (status, ResponseBody::Unchanged)
+      })
 }
 
 /// Runs `in_flight`'s `onResponse` hooks on `body` and returns the status and
 /// body to deliver, the originals when they take longer than 4 seconds. Blocks.
 #[must_use]
 pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
-   let original = body.clone();
-   let (sender, receiver) = mpsc::channel::<(i32, Vec<u8>)>();
-   crate::intercept_response(
-      in_flight.hooks,
-      in_flight.method.clone(),
-      in_flight.path.clone(),
-      status,
-      body,
-      sender,
-   );
-   receiver
-      .recv_timeout(Duration::from_secs(4))
-      .unwrap_or_else(|_| {
-         log::warn!(
-            "discord onResponse: {} {} timed out, delivering original",
-            in_flight.method,
-            in_flight.path
-         );
-         (status, original)
-      })
+   let shared = Arc::new(body);
+   let (new_status, outcome) = run_response_hooks_shared(in_flight, status, Arc::clone(&shared));
+   let final_body = match outcome {
+      ResponseBody::Replaced(new_body) => new_body,
+      ResponseBody::Unchanged => Arc::try_unwrap(shared).unwrap_or_else(|arc| (*arc).clone()),
+   };
+   (new_status, final_body)
+}
+
+/// Locates the `payload_json` part inside a multipart/form-data request body
+/// using SIMD substring search.
+#[must_use]
+pub fn multipart_payload(body: &[u8]) -> Option<Range<usize>> {
+   let opening = body.get(..body.len().min(256))?;
+   let boundary_end = memchr::memmem::find(opening, b"\r\n")?;
+   let boundary = opening[..boundary_end].strip_prefix(b"--")?;
+   if boundary.is_empty() || !boundary.iter().all(u8::is_ascii_graphic) {
+      return None;
+   }
+   let mut marker = Vec::with_capacity(4 + boundary.len());
+   marker.extend_from_slice(b"\r\n--");
+   marker.extend_from_slice(boundary);
+   let marker_finder = memchr::memmem::Finder::new(&marker);
+   let header_end_finder = memchr::memmem::Finder::new(b"\r\n\r\n");
+   let mut start = boundary_end + 2;
+   loop {
+      let header_window = body
+         .get(start..)?
+         .get(..(body.len() - start).min(8192))?;
+      let header_end = start + header_end_finder.find(header_window)?;
+      let payload_start = header_end + 4;
+      let tail = body.get(payload_start..)?;
+      let delimiter = marker_finder.find_iter(tail).find(|&offset| {
+         matches!(
+            tail.get(offset + marker.len()..offset + marker.len() + 2),
+            Some(b"--" | b"\r\n")
+         )
+      })?;
+      let header = String::from_utf8_lossy(body.get(start..header_end)?);
+      let is_payload = header.lines().any(|line| {
+         line.split_once(':').is_some_and(|(name, value)| {
+            name.eq_ignore_ascii_case("content-disposition")
+               && value.split(';').skip(1).any(|field| {
+                  field.split_once('=').is_some_and(|(key, val)| {
+                     key.trim().eq_ignore_ascii_case("name")
+                        && matches!(val.trim(), "\"payload_json\"" | "payload_json")
+                  })
+               })
+         })
+      });
+      if is_payload {
+         return Some(payload_start..payload_start + delimiter);
+      }
+      let after_marker = payload_start + delimiter + marker.len();
+      if body.get(after_marker..after_marker + 2)? != b"\r\n" {
+         return None;
+      }
+      start = after_marker + 2;
+   }
 }
 
 /// The URL and headers of a plugin's request to `path`: Discord's session
@@ -295,19 +522,19 @@ pub struct Authorization {
 pub fn add_request_hook(id: u64, plugin: String, filter: RequestFilter) {
    let mut hooks = REQUEST_HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
    hooks.push(RequestHook { id, plugin, filter });
-   REQUEST_HOOK_COUNT.store(hooks.len(), Ordering::Relaxed);
+   REQUEST_HOOK_COUNT.store(hooks.len(), Ordering::Release);
 }
 
 pub fn remove_request_hook(id: u64) {
    let mut hooks = REQUEST_HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
    hooks.retain(|hook| hook.id != id);
-   REQUEST_HOOK_COUNT.store(hooks.len(), Ordering::Relaxed);
+   REQUEST_HOOK_COUNT.store(hooks.len(), Ordering::Release);
 }
 
 pub fn forget_request_hooks(plugin: &str) {
    let mut hooks = REQUEST_HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
    hooks.retain(|hook| hook.plugin != plugin);
-   REQUEST_HOOK_COUNT.store(hooks.len(), Ordering::Relaxed);
+   REQUEST_HOOK_COUNT.store(hooks.len(), Ordering::Release);
 }
 
 pub fn add_response_hook(id: u64, plugin: String, filter: RequestFilter) {
@@ -315,7 +542,7 @@ pub fn add_response_hook(id: u64, plugin: String, filter: RequestFilter) {
       .lock()
       .unwrap_or_else(PoisonError::into_inner);
    hooks.push(RequestHook { id, plugin, filter });
-   RESPONSE_HOOK_COUNT.store(hooks.len(), Ordering::Relaxed);
+   RESPONSE_HOOK_COUNT.store(hooks.len(), Ordering::Release);
 }
 
 pub fn remove_response_hook(id: u64) {
@@ -323,7 +550,7 @@ pub fn remove_response_hook(id: u64) {
       .lock()
       .unwrap_or_else(PoisonError::into_inner);
    hooks.retain(|hook| hook.id != id);
-   RESPONSE_HOOK_COUNT.store(hooks.len(), Ordering::Relaxed);
+   RESPONSE_HOOK_COUNT.store(hooks.len(), Ordering::Release);
 }
 
 pub fn forget_response_hooks(plugin: &str) {
@@ -331,13 +558,13 @@ pub fn forget_response_hooks(plugin: &str) {
       .lock()
       .unwrap_or_else(PoisonError::into_inner);
    hooks.retain(|hook| hook.plugin != plugin);
-   RESPONSE_HOOK_COUNT.store(hooks.len(), Ordering::Relaxed);
+   RESPONSE_HOOK_COUNT.store(hooks.len(), Ordering::Release);
 }
 
 /// Returns the registered `onRequest` hook ids matching `(method, path)`.
 #[must_use]
 pub fn matching_request_hooks(method: &str, path: &str) -> Vec<u64> {
-   if REQUEST_HOOK_COUNT.load(Ordering::Relaxed) == 0 {
+   if REQUEST_HOOK_COUNT.load(Ordering::Acquire) == 0 {
       return Vec::new();
    }
    let hooks = REQUEST_HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -351,7 +578,7 @@ pub fn matching_request_hooks(method: &str, path: &str) -> Vec<u64> {
 /// Returns the registered `onResponse` hook ids matching `(method, path)`.
 #[must_use]
 pub fn matching_response_hooks(method: &str, path: &str) -> Vec<u64> {
-   if RESPONSE_HOOK_COUNT.load(Ordering::Relaxed) == 0 {
+   if RESPONSE_HOOK_COUNT.load(Ordering::Acquire) == 0 {
       return Vec::new();
    }
    let hooks = RESPONSE_HOOKS
@@ -430,5 +657,72 @@ mod tests {
       assert!(filter.matches("get", "/users/@me/badges?with_hidden=true"));
       assert!(!filter.matches("POST", "/users/@me/badges"));
       assert!(!filter.matches("GET", "/users/@me/profile"));
+   }
+
+   #[test]
+   fn record_session_refs_skips_redundant_writes_and_updates_on_change() {
+      let url = "https://discord.com/api/v9/channels/1/messages";
+      let initial = [
+         ("authorization", "tok-1"),
+         ("user-agent", "ua-1"),
+         ("content-length", "12"),
+      ];
+      record_session_refs(url, initial);
+      let (base, header_len, first_ptr) = SESSION
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .as_ref()
+         .map(|session| {
+            (
+               session.base.clone(),
+               session.headers.len(),
+               session.headers.as_ptr(),
+            )
+         })
+         .expect("session cached");
+      assert_eq!(base, "https://discord.com/api/v9");
+      assert_eq!(header_len, 2);
+
+      // Identical session headers with different per-request header must not reallocate SESSION.
+      let unchanged = [
+         ("user-agent", "ua-1"),
+         ("authorization", "tok-1"),
+         ("content-length", "99"),
+      ];
+      record_session_refs(url, unchanged);
+      let second_ptr = SESSION
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .as_ref()
+         .expect("session still cached")
+         .headers
+         .as_ptr();
+      assert_eq!(first_ptr, second_ptr);
+
+      // Changed token must update SESSION.
+      let updated = [("authorization", "tok-2"), ("user-agent", "ua-1")];
+      record_session_refs(url, updated);
+      let (_, merged) = session_request("/users/@me", Vec::new()).expect("session request");
+      assert!(
+         merged
+            .iter()
+            .any(|(name, value)| name == "authorization" && value == "tok-2")
+      );
+   }
+
+   #[test]
+   fn simd_multipart_payload_handles_large_binary_attachments_and_partial_boundaries() {
+      let mut body = Vec::new();
+      body.extend_from_slice(
+         b"--bnd123\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"bin.dat\"\r\n\r\n",
+      );
+      body.extend(std::iter::repeat_n(0xFF_u8, 128 * 1024));
+      body.extend_from_slice(b"\r\n--bnd123-not-end\r\n");
+      body.extend(std::iter::repeat_n(0xAA_u8, 64 * 1024));
+      body.extend_from_slice(
+         b"\r\n--bnd123\r\ncontent-disposition: form-data; name=\"payload_json\"\r\n\r\n{\"content\":\"hi\"}\r\n--bnd123--\r\n",
+      );
+      let range = multipart_payload(&body).expect("payload_json found");
+      assert_eq!(&body[range], br#"{"content":"hi"}"#);
    }
 }

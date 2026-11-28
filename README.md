@@ -12,7 +12,7 @@ Set `SUNBIRD_TRAY=1` if you want the extra NyaaCord tray menu.
 
 - Latest Linux AppImage: [NyaaCord-x86_64.AppImage](https://github.com/CateDesu/NyaaCord/releases/latest/download/NyaaCord-x86_64.AppImage)
 - Latest Windows executable: [NyaaCord-x86_64.exe](https://github.com/CateDesu/NyaaCord/releases/latest/download/NyaaCord-x86_64.exe)
-- Release page: [v0.2.3](https://github.com/CateDesu/NyaaCord/releases/tag/v0.2.3)
+- Release page: [v0.2.4](https://github.com/CateDesu/NyaaCord/releases/tag/v0.2.4)
 - Checksums: [SHA256SUMS.txt](https://github.com/CateDesu/NyaaCord/releases/latest/download/SHA256SUMS.txt)
 
 On Linux, make the AppImage executable and run it:
@@ -31,14 +31,14 @@ On Windows, download and run `NyaaCord-x86_64.exe`. It extracts itself and Disco
 - Discord Phoenix Linux x86-64 client, build 2233
 - NyaaCord launcher and whole-AppImage updater: `AppRun` and `nyaacord-updater`
 - NyaaCord native runtime `libphoenix.so` with Linux build 2233 startup and plugin settings fixes, single tray behavior, NyaaCord branding, and icon
-- 14 bundled default desktop plugins: `clear-urls`, `dearrow`, `fakenitro`, `fix-embeds`, `global-badges`, `message-latency`, `message-logger`, `no-profile-themes`, `no-reply-mention`, `silent-typing`, `spoiler-mode`, `text-replace`, `translate`, `view-raw`
+- 15 bundled default desktop plugins: `clear-urls`, `dearrow`, `fakenitro`, `fix-embeds`, `global-badges`, `message-latency`, `message-logger`, `no-gift-button`, `no-profile-themes`, `no-reply-mention`, `silent-typing`, `spoiler-mode`, `text-replace`, `translate`, `view-raw`
 
 **Windows executable (`NyaaCord-x86_64.exe`)**
 
 - Discord Phoenix Windows x86-64 client, build 2208
 - Self-contained launcher, updater, and tray icon in one static-CRT executable
 - NyaaCord native runtime `phoenix.dll`
-- Same 14 bundled default desktop plugins (`libplm.plugins.so`)
+- Same 15 bundled default desktop plugins (`libplm.plugins.so`)
 
 Plugins live in `plugins/*/src/index.ts` and use the [Phoenix plugin API](crates/runtime/phoenix.d.ts).
 

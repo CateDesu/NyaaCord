@@ -92,28 +92,32 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
       },
    };
    let at = |addr: usize| format!("{addr:#x}");
-   let registry = GatewayRegistry::locate(image).map_err(|err| err.to_string());
-   report(
-      "gateway registry",
-      registry
-         .as_ref()
-         .map(|registry| format!("{} events", registry.iter().count()))
-         .map_err(Clone::clone),
-   );
    match machine {
       Machine::X86_64 => {
          let abi = x86::Abi::of(image);
+         let scan = desktop::DesktopScan::scan(image);
+         report(
+            "gateway registry",
+            scan
+               .gateway
+               .as_ref()
+               .map(|registry| format!("{} events", registry.iter().count()))
+               .map_err(ToString::to_string),
+         );
+         if let Some(restart) = scan.windows_restart_script {
+            report("Windows restart", restart.map(at));
+         }
          let prologues = desktop::Prologues::of(abi);
          report(
             "window title",
-            desktop::window_title(image).map(|title| {
+            scan.window_title.map(|title| {
                format!(
                   "initial {:#x}, field {:#x}, setter {:#x}",
                   title.options, title.inline_title, title.setter
                )
             }),
          );
-         let http = DesktopHttpTransport::locate(image);
+         let http = scan.http;
          report(
             "http transport",
             http.as_ref().map_err(Clone::clone).and_then(|http| {
@@ -135,8 +139,9 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
             "http responses",
             http.as_ref().map_err(Clone::clone).and_then(|http| {
                http
-                  .poll_fits()
-                  .map(|()| format!("{} (fills {:#x})", at(http.poll_fn), http.poll_output))
+                  .response
+                  .clone()
+                  .map(|layout| format!("{} {layout:x?}", at(http.poll_fn)))
             }),
          );
          report(
@@ -157,13 +162,13 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                None => Err("no http transport".to_owned()),
             },
          );
-         report("settings layer", desktop::settings_layer(image).map(at));
-         report("access gate", desktop::access_gate(image).map(at));
-         report("access evaluator", desktop::access_evaluator(image).map(at));
-         let tray_app = desktop::tray_app_name(image);
+         report("settings layer", scan.settings_layer.map(at));
+         report("access gate", scan.access_gate.map(at));
+         report("access evaluator", scan.access_evaluator.map(at));
          report(
             "tray app name",
-            tray_app
+            scan
+               .tray_app_name
                .as_ref()
                .map(|found| {
                   format!(
@@ -176,18 +181,16 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                .map_err(Clone::clone),
          );
          if abi == x86::Abi::SysV {
-            report(
-               "PipeWire render buffer",
-               desktop::pipewire_buffer(image)
-                  .map(|found| format!("shrink {}, target {}", at(found.shrink), at(found.target))),
-            );
-            report(
-               "sni title",
-               tray_app
-                  .as_ref()
-                  .map_err(|_| "needs tray app name".to_owned())
-                  .and_then(|app| desktop::sni_title(image, *app))
-                  .map(|found| {
+            if let Some(pw) = scan.pipewire_buffer {
+               report(
+                  "PipeWire render buffer",
+                  pw.map(|found| format!("shrink {}, target {}", at(found.shrink), at(found.target))),
+               );
+            }
+            if let Some(sni) = scan.sni_title {
+               report(
+                  "sni title",
+                  sni.map(|found| {
                      format!(
                         "{} (got {}, clone {})",
                         at(found.func),
@@ -195,67 +198,83 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                         at(found.clone_fn)
                      )
                   }),
-            );
+               );
+            }
          } else {
-            report(
-               "tray tooltip",
-               desktop::tray_tooltip(image).map(|found| {
-                  format!(
-                     "{} (prologue {}, string_from {})",
-                     at(found.setter),
-                     found.prologue.len,
-                     found.string_from.map_or_else(|| "none".to_owned(), at),
-                  )
-               }),
-            );
-            report(
-               "tray header",
-               tray_app
-                  .as_ref()
-                  .map_err(|_| "needs tray app name".to_owned())
-                  .and_then(|app| desktop::tray_header(image, app.menu_fn))
-                  .map(|found| {
+            if let Some(tooltip) = scan.tray_tooltip {
+               report(
+                  "tray tooltip",
+                  tooltip.map(|found| {
+                     format!(
+                        "{} (prologue {}, string_from {})",
+                        at(found.setter),
+                        found.prologue.len,
+                        found.string_from.map_or_else(|| "none".to_owned(), at),
+                     )
+                  }),
+               );
+            }
+            if let Some(header) = scan.tray_header {
+               report(
+                  "tray header",
+                  header.map(|found| {
                      format!("{} (prologue {})", at(found.menu_push), found.prologue.len)
                   }),
-            );
+               );
+            }
          }
          if abi == x86::Abi::SysV {
-            report(
-               "wayland frame",
-               desktop::wayland_frame(image).map(|found| {
-                  format!(
-                     "{} (force_render +{:#x}, ping {})",
-                     at(found.frame),
-                     found.force_render,
-                     at(found.ping)
-                  )
-               }),
-            );
+            if let Some(wf) = scan.wayland_frame {
+               report(
+                  "wayland frame",
+                  wf.map(|found| {
+                     format!(
+                        "{} (force_render +{:#x}, ping {})",
+                        at(found.frame),
+                        found.force_render,
+                        at(found.ping)
+                     )
+                  }),
+               );
+            }
+            if let Some(va) = scan.va_scaler_lookup {
+               report("va scaler lookup", va.map(|skip| at(skip.at)));
+            }
+            if let Some(lpd) = scan.linux_primary_display {
+               report(
+                  "linux primary display",
+                  lpd.map(|found| {
+                     format!(
+                        "{} (displays {})",
+                        at(found.primary_display),
+                        at(found.displays)
+                     )
+                  }),
+               );
+            }
          }
          report(
             "staff flag",
-            desktop::staff(image).map(|field| format!("{field:x?}")),
+            scan.staff.map(|field| format!("{field:x?}")),
          );
          report(
             "settings label",
-            desktop::settings_label_parts(image)
+            scan
+               .settings_label
                .map(|label| format!("{} (id {})", at(label.name), at(label.id))),
          );
-         report(
-            "settings visibility",
-            desktop::settings_visibility(image).map(at),
-         );
+         report("settings visibility", scan.settings_visibility.map(at));
          report(
             "settings section",
-            desktop::settings_section(image)
+            scan
+               .settings_section
                .map(|section| format!("{} (page +{:#x})", at(section.func), section.page_offset)),
          );
-         let gpui = desktop::gpui(image);
          // The runtime skips message accessories without the text and push
          // primitives, so a miss here is a miss of the builders.
          report(
             "gpui builders",
-            gpui.as_ref().map_err(Clone::clone).and_then(|gpui| {
+            scan.gpui.as_ref().map_err(Clone::clone).and_then(|gpui| {
                match (gpui.div_push_any, gpui.str_into_any) {
                   (Some(push), Some(text)) => Ok(format!(
                      "{} (push_any {}, str_into_any {})",
@@ -267,10 +286,7 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                }
             }),
          );
-         let layouts = gpui
-            .as_ref()
-            .map_err(|_| "needs the builders".to_owned())
-            .and_then(|gpui| desktop::gpui_layouts(image, gpui));
+         let layouts = scan.gpui_layouts;
          report(
             "gpui layouts",
             layouts
@@ -285,41 +301,27 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                .map(|l| format!("{:x?}", l.style))
                .map_err(|_| "needs the layouts".to_owned()),
          );
-         let row = desktop::message_row(image);
          report(
             "message row",
-            row.as_ref()
-               .map(|row| format!("{} (id +{:#x})", at(row.func), row.msg_id_offset))
-               .map_err(Clone::clone),
+            scan
+               .message_row
+               .map(|row| format!("{} (id +{:#x})", at(row.func), row.msg_id_offset)),
          );
          report(
             "message body",
-            row.as_ref()
-               .map_err(|_| "needs the message row".to_owned())
-               .and_then(|row| desktop::message_body(image, row.func))
-               .map(|body| {
-                  format!(
-                     "{} (id +{:#x}, colors +{:#x})",
-                     at(body.func),
-                     body.msg_id_offset,
-                     body.row_colors_offset
-                  )
-               }),
+            scan.message_body.map(|body| {
+               format!(
+                  "{} (id +{:#x}, colors +{:#x})",
+                  at(body.func),
+                  body.msg_id_offset,
+                  body.row_colors_offset
+               )
+            }),
          );
-         report(
-            "optimistic delete",
-            registry
-               .as_ref()
-               .map_err(|_| "needs the registry".to_owned())
-               .and_then(|registry| {
-                  let id = registry.id("MESSAGE_DELETE").ok_or("no MESSAGE_DELETE")?;
-                  desktop::optimistic_delete(image, registry.entry(id).handler)
-               })
-               .map(at),
-         );
+         report("optimistic delete", scan.optimistic_delete.map(at));
          report(
             "message context menu",
-            desktop::message_context_menu(image).map(|menu| {
+            scan.message_context_menu.map(|menu| {
                format!(
                   "{} (msg +{:#x}, id +{:#x}, ch +{:#x}) {:x?}",
                   at(menu.build_fn),
@@ -332,36 +334,27 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
          );
          report(
             "native modal",
-            gpui
-               .as_ref()
-               .map_err(|_| "needs the builders".to_owned())
-               .and_then(|gpui| {
-                  let layouts = layouts
-                     .as_ref()
-                     .map_err(|_| "needs the layouts".to_owned())?;
-                  desktop::modal(image, gpui.div_into_any, &layouts.div)
-               })
-               .map(|m| {
-                  format!(
-                     "overlay={}, push={}, new={}, into_any={}, div_id={}, val=+{:#x}, \
-                      mouse_down=+{:#x}, listener_push={}, is_hovered={}, propagate=+{:#x} {:x?}",
-                     at(m.overlay_render),
-                     at(m.vec_push_any),
-                     at(m.modal_new),
-                     at(m.modal_into_any),
-                     at(m.div_id),
-                     m.window_validation_offset,
-                     m.dismiss.mouse_down_listeners,
-                     at(m.dismiss.listener_push),
-                     at(m.dismiss.hitbox_is_hovered),
-                     m.dismiss.propagate_event,
-                     m.layout,
-                  )
-               }),
+            scan.modal.map(|m| {
+               format!(
+                  "overlay={}, push={}, new={}, into_any={}, div_id={}, val=+{:#x}, \
+                   mouse_down=+{:#x}, listener_push={}, is_hovered={}, propagate=+{:#x} {:x?}",
+                  at(m.overlay_render),
+                  at(m.vec_push_any),
+                  at(m.modal_new),
+                  at(m.modal_into_any),
+                  at(m.div_id),
+                  m.window_validation_offset,
+                  m.dismiss.mouse_down_listeners,
+                  at(m.dismiss.listener_push),
+                  at(m.dismiss.hitbox_is_hovered),
+                  m.dismiss.propagate_event,
+                  m.layout,
+               )
+            }),
          );
          report(
             "native text fields",
-            desktop::text_fields(image).map(|tf| {
+            scan.text_fields.map(|tf| {
                format!(
                   "single={}, multi={}, ti={}, ta={}, get={}, set={} {:x?}",
                   at(tf.cx_new_single),
@@ -374,10 +367,10 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                )
             }),
          );
-         report("media fetch", desktop::media_fetch(image).map(at));
+         report("media fetch", scan.media_fetch.map(at));
          report(
             "emoji check",
-            desktop::emoji_check(image).and_then(|check| {
+            scan.emoji_check.and_then(|check| {
                prologues
                   .emoji_check
                   .at(image, check.func)
@@ -387,7 +380,7 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
          );
          report(
             "message json",
-            desktop::message_json(image).map(|found| {
+            scan.message_json.map(|found| {
                format!(
                   "to_value {}, drop {}",
                   at(found.to_value),
@@ -395,35 +388,40 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                )
             }),
          );
-         report("typing start", desktop::typing_start(image).map(at));
+         report("typing start", scan.typing_start.map(at));
+         report("composer gift", scan.composer_gift.map(at));
          report(
             "chat composer",
-            gpui
-               .as_ref()
-               .map_err(|_| "needs the builders".to_owned())
-               .and_then(|gpui| {
-                  let layouts = layouts
-                     .as_ref()
-                     .map_err(|_| "needs the layouts".to_owned())?;
-                  desktop::composer(image, gpui, &layouts.div)
-               })
-               .map(|c| {
-                  format!(
-                     "{} (div_id={}, elem_id=+{:#x}, div_off=+{:#x}, shaker_off=+{:#x}, svg={})",
-                     at(c.render),
-                     at(c.div_id),
-                     c.element_id_offset,
-                     c.drawable_div_off,
-                     c.shaker_any_off,
-                     c.svg.map_or_else(
-                        || "none".to_owned(),
-                        |s| format!("ok(sz={:#x})", s.svg_size_bytes)
-                     ),
-                  )
-               }),
+            scan.composer.and_then(|c| {
+               let tip = c
+                  .tooltip
+                  .ok_or_else(|| "composer tooltip builder not found".to_owned())?;
+               Ok(format!(
+                  "{} (div_id={}, elem_id=+{:#x}, div_off=+{:#x}, shaker_off=+{:#x}, svg={}, \
+                   tooltip=ok({}))",
+                  at(c.render),
+                  at(c.div_id),
+                  c.element_id_offset,
+                  c.drawable_div_off,
+                  c.shaker_any_off,
+                  c.svg.map_or_else(
+                     || "none".to_owned(),
+                     |s| format!("ok(sz={:#x})", s.svg_size_bytes)
+                  ),
+                  at(tip.tooltip_with_position),
+               ))
+            }),
          );
       },
       Machine::Aarch64 if macho => {
+         let registry = GatewayRegistry::locate(image).map_err(|err| err.to_string());
+         report(
+            "gateway registry",
+            registry
+               .as_ref()
+               .map(|registry| format!("{} events", registry.iter().count()))
+               .map_err(Clone::clone),
+         );
          report(
             "guest bridge",
             ios::bridge(image).map(|bridge| {
@@ -449,6 +447,14 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
          );
       },
       Machine::Aarch64 => {
+         let registry = GatewayRegistry::locate(image).map_err(|err| err.to_string());
+         report(
+            "gateway registry",
+            registry
+               .as_ref()
+               .map(|registry| format!("{} events", registry.iter().count()))
+               .map_err(Clone::clone),
+         );
          report(
             "staff flag",
             mobile::staff_aarch64(image).map(|field| format!("{field:x?}")),
@@ -456,6 +462,14 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
          report("emoji check", mobile::emoji_aarch64(image).map(at));
       },
       Machine::Arm => {
+         let registry = GatewayRegistry::locate(image).map_err(|err| err.to_string());
+         report(
+            "gateway registry",
+            registry
+               .as_ref()
+               .map(|registry| format!("{} events", registry.iter().count()))
+               .map_err(Clone::clone),
+         );
          report("staff check", mobile::staff_arm(image).map(at));
          report("emoji check", mobile::emoji_arm(image).map(at));
       },

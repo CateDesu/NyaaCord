@@ -3,6 +3,7 @@
 //! fetch off. Headers stay in this process, never on a command line.
 
 use std::{
+   cell::RefCell,
    ffi::{
       CStr,
       CString,
@@ -53,12 +54,17 @@ type Easy = *mut c_void;
 type Slist = *mut c_void;
 type WriteFn = extern "C" fn(*const c_char, usize, usize, *mut c_void) -> usize;
 
+struct EasyOps {
+   init:    unsafe extern "C" fn() -> Easy,
+   reset:   unsafe extern "C" fn(Easy),
+   cleanup: unsafe extern "C" fn(Easy),
+}
+
 struct Curl {
-   easy_init:      unsafe extern "C" fn() -> Easy,
+   easy:           EasyOps,
    easy_setopt:    unsafe extern "C" fn(Easy, c_int, ...) -> c_int,
    easy_perform:   unsafe extern "C" fn(Easy) -> c_int,
    easy_getinfo:   unsafe extern "C" fn(Easy, c_int, ...) -> c_int,
-   easy_cleanup:   unsafe extern "C" fn(Easy),
    easy_strerror:  unsafe extern "C" fn(c_int) -> *const c_char,
    slist_append:   unsafe extern "C" fn(Slist, *const c_char) -> Slist,
    slist_free_all: unsafe extern "C" fn(Slist),
@@ -93,11 +99,14 @@ fn curl() -> Option<&'static Curl> {
                return None;
             }
             Curl {
-               easy_init:      sym(lib, c"curl_easy_init")?,
+               easy:           EasyOps {
+                  init:    sym(lib, c"curl_easy_init")?,
+                  reset:   sym(lib, c"curl_easy_reset")?,
+                  cleanup: sym(lib, c"curl_easy_cleanup")?,
+               },
                easy_setopt:    sym(lib, c"curl_easy_setopt")?,
                easy_perform:   sym(lib, c"curl_easy_perform")?,
                easy_getinfo:   sym(lib, c"curl_easy_getinfo")?,
-               easy_cleanup:   sym(lib, c"curl_easy_cleanup")?,
                easy_strerror:  sym(lib, c"curl_easy_strerror")?,
                slist_append:   sym(lib, c"curl_slist_append")?,
                slist_free_all: sym(lib, c"curl_slist_free_all")?,
@@ -108,12 +117,71 @@ fn curl() -> Option<&'static Curl> {
       .as_ref()
 }
 
-struct Handle<'a>(&'a Curl, Easy);
+struct CachedEasy {
+   ops:  &'static EasyOps,
+   easy: Easy,
+}
 
-impl Drop for Handle<'_> {
+impl Drop for CachedEasy {
    fn drop(&mut self) {
-      // SAFETY: `self.1` is a live easy handle owned by this guard.
-      unsafe { (self.0.easy_cleanup)(self.1) };
+      if !self.easy.is_null() {
+         // SAFETY: `self.easy` is a live easy handle owned by this thread slot.
+         unsafe { (self.ops.cleanup)(self.easy) };
+      }
+   }
+}
+
+thread_local! {
+   static EASY_HANDLE: RefCell<Option<CachedEasy>> = const { RefCell::new(None) };
+}
+
+/// Thread-local easy handle guard that resets before reuse and returns the
+/// handle to TLS on drop so DNS, TCP, TLS, and HTTP/2 connections stay warm.
+struct ReusableHandle {
+   ops:  &'static EasyOps,
+   easy: Easy,
+}
+
+impl ReusableHandle {
+   fn acquire(ops: &'static EasyOps) -> Option<Self> {
+      let cached = EASY_HANDLE
+         .try_with(|slot| slot.borrow_mut().take())
+         .ok()
+         .flatten();
+      if let Some(mut cached) = cached
+         && ptr::eq(cached.ops, ops)
+      {
+         let easy = std::mem::replace(&mut cached.easy, ptr::null_mut());
+         // SAFETY: `easy` is a live easy handle ready to reset before reuse.
+         unsafe { (ops.reset)(easy) };
+         return Some(Self { ops, easy });
+      }
+      // SAFETY: `curl_easy_init` has no preconditions after `curl_global_init`.
+      let easy = unsafe { (ops.init)() };
+      (!easy.is_null()).then_some(Self { ops, easy })
+   }
+}
+
+impl Drop for ReusableHandle {
+   fn drop(&mut self) {
+      if self.easy.is_null() {
+         return;
+      }
+      // Reset before caching so no request stack pointers stay referenced.
+      // SAFETY: `self.easy` is a live easy handle owned by this guard.
+      unsafe { (self.ops.reset)(self.easy) };
+      let easy = std::mem::replace(&mut self.easy, ptr::null_mut());
+      let cached = CachedEasy {
+         ops: self.ops,
+         easy,
+      };
+      // If TLS is tearing down or already occupied, `cached` drops and frees.
+      let _ = EASY_HANDLE.try_with(|slot| {
+         let mut slot = slot.borrow_mut();
+         if slot.is_none() {
+            *slot = Some(cached);
+         }
+      });
    }
 }
 
@@ -145,6 +213,9 @@ extern "C" fn write_body(
       return 0;
    }
    if len > 0 {
+      if data.is_null() {
+         return 0;
+      }
       // SAFETY: curl hands `len` readable bytes at `data`.
       sink
          .body
@@ -203,20 +274,6 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
       headers.1 = next;
    }
 
-   // SAFETY: `curl_easy_init` has no preconditions after `curl_global_init`.
-   let easy = Handle(curl, unsafe { (curl.easy_init)() });
-   if easy.1.is_null() {
-      return Err(fail("curl_easy_init failed".to_owned()));
-   }
-   let set_ptr = |option: c_int, value: *const c_void| {
-      // SAFETY: `option` takes a pointer that outlives `curl_easy_perform`.
-      unsafe { (curl.easy_setopt)(easy.1, option, value) }
-   };
-   let set_long = |option: c_int, value: c_long| {
-      // SAFETY: `option` takes a `long`.
-      unsafe { (curl.easy_setopt)(easy.1, option, value) }
-   };
-
    let mut sink = Sink {
       body:      Vec::new(),
       too_large: false,
@@ -231,6 +288,19 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
          url: url.to_owned(),
       }
    })?;
+
+   // Acquire after `url_cstr`, `method`, `headers`, and `sink` so `easy` drops
+   // and resets first while every pointer set on it is still live.
+   let easy = ReusableHandle::acquire(&curl.easy)
+      .ok_or_else(|| fail("curl_easy_init failed".to_owned()))?;
+   let set_ptr = |option: c_int, value: *const c_void| {
+      // SAFETY: `option` takes a pointer that outlives `curl_easy_perform`.
+      unsafe { (curl.easy_setopt)(easy.easy, option, value) }
+   };
+   let set_long = |option: c_int, value: c_long| {
+      // SAFETY: `option` takes a `long`.
+      unsafe { (curl.easy_setopt)(easy.easy, option, value) }
+   };
 
    let mut codes = vec![
       set_ptr(CURLOPT_URL, url_cstr.as_ptr().cast()),
@@ -258,8 +328,13 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
    } else if !is_get {
       // Always send a body, even an empty one, so PUT and DELETE carry
       // `Content-Length: 0` the way Discord's API wants.
+      let postfields = if body.is_empty() {
+         c"".as_ptr().cast()
+      } else {
+         body.as_ptr().cast()
+      };
       codes.push(set_long(CURLOPT_POSTFIELDSIZE_LARGE, body_len));
-      codes.push(set_ptr(CURLOPT_POSTFIELDS, body.as_ptr().cast()));
+      codes.push(set_ptr(CURLOPT_POSTFIELDS, postfields));
    }
    if !is_get && !is_head && !is_post {
       codes.push(set_ptr(CURLOPT_CUSTOMREQUEST, method.as_ptr().cast()));
@@ -274,7 +349,7 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
    }
 
    // SAFETY: every pointer set above lives until this function returns.
-   let code = unsafe { (curl.easy_perform)(easy.1) };
+   let code = unsafe { (curl.easy_perform)(easy.easy) };
    if sink.too_large {
       return Err(FetchError::TooLarge {
          url: url.to_owned(),
@@ -288,7 +363,7 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
 
    let mut status: c_long = 0;
    // SAFETY: `CURLINFO_RESPONSE_CODE` writes one `long`.
-   let code = unsafe { (curl.easy_getinfo)(easy.1, CURLINFO_RESPONSE_CODE, &raw mut status) };
+   let code = unsafe { (curl.easy_getinfo)(easy.easy, CURLINFO_RESPONSE_CODE, &raw mut status) };
    if code != 0 {
       return Err(curl_err(code));
    }
@@ -296,4 +371,57 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
       status: i32::try_from(status).unwrap_or(0),
       body:   sink.body,
    })
+}
+
+#[cfg(test)]
+mod tests {
+   use std::sync::atomic::{AtomicUsize, Ordering};
+
+   use super::*;
+
+   static INITS: AtomicUsize = AtomicUsize::new(0);
+   static RESETS: AtomicUsize = AtomicUsize::new(0);
+   static CLEANUPS: AtomicUsize = AtomicUsize::new(0);
+
+   unsafe extern "C" fn fake_init() -> Easy {
+      let id = INITS.fetch_add(1, Ordering::Relaxed) + 1;
+      ptr::without_provenance_mut(id * 0x100)
+   }
+
+   unsafe extern "C" fn fake_reset(_easy: Easy) {
+      RESETS.fetch_add(1, Ordering::Relaxed);
+   }
+
+   unsafe extern "C" fn fake_cleanup(_easy: Easy) {
+      CLEANUPS.fetch_add(1, Ordering::Relaxed);
+   }
+
+   static FAKE_OPS: EasyOps = EasyOps {
+      init:    fake_init,
+      reset:   fake_reset,
+      cleanup: fake_cleanup,
+   };
+
+   #[test]
+   fn thread_local_easy_handle_reuses_resets_and_cleans_up_on_exit() {
+      INITS.store(0, Ordering::Relaxed);
+      RESETS.store(0, Ordering::Relaxed);
+      CLEANUPS.store(0, Ordering::Relaxed);
+
+      std::thread::spawn(|| {
+         let first = ReusableHandle::acquire(&FAKE_OPS).expect("first handle");
+         let first_ptr = first.easy;
+         drop(first);
+
+         let second = ReusableHandle::acquire(&FAKE_OPS).expect("reused handle");
+         assert_eq!(second.easy, first_ptr);
+         drop(second);
+      })
+      .join()
+      .expect("worker thread finished");
+
+      assert_eq!(INITS.load(Ordering::Relaxed), 1);
+      assert!(RESETS.load(Ordering::Relaxed) >= 2);
+      assert_eq!(CLEANUPS.load(Ordering::Relaxed), 1);
+   }
 }
