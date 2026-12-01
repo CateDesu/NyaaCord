@@ -113,7 +113,8 @@ fn desktop() {
          return;
       }
       let started = std::time::Instant::now();
-      if let Err(err) = phoenix_runtime_desktop::prepare() {
+      // SAFETY: the preload constructor and the main thread APC both run before the host entry.
+      if let Err(err) = unsafe { phoenix_runtime_desktop::prepare() } {
          log::error!("phoenix could not hook Discord: {err}");
       }
       log::info!("hooked Discord in {:?}", started.elapsed());

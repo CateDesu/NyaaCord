@@ -151,6 +151,10 @@ pub fn dispatch(event: EventId, data: &str) -> Option<bool> {
       .get()
       .expect("start swaps the registry before plugins load");
    let handling = HANDLING.get()?;
+   Some(dispatch_inside(gateway, handling, event, data))
+}
+
+fn dispatch_inside(gateway: &Gateway, handling: Handling, event: EventId, data: &str) -> bool {
    let name = &gateway.registry.entry(event).name;
    let synthetic = GatewayEvent {
       name: RawStr {
@@ -168,7 +172,7 @@ pub fn dispatch(event: EventId, data: &str) -> Option<bool> {
    // thread's stack, and the event borrows strings that outlive the call.
    let original = gateway.originals[event.index()];
    let result = unsafe { original(handling.store, &raw const synthetic, handling.ctx) };
-   Some(result.is_ok())
+   result.is_ok()
 }
 
 /// The live registry entry named `name`, like `MESSAGE_CREATE`.
@@ -327,22 +331,34 @@ unsafe extern "C" fn detour(
    let static_name = gateway.registry.entry(id).name.as_str();
    crate::remote::record_gateway(static_name, data.map_or(0, str::len));
    let original = gateway.originals[id.index()];
+   let handling = Handling {
+      store,
+      ctx,
+      rest: event.rest,
+   };
    // SAFETY: forwarded to the registry's own handler unchanged or with
    // replaced data.
    let call = |event: &GatewayEvent| unsafe { original(store, event, ctx) };
+   let notify = |result: &HandlerResult, data: Option<&str>| {
+      if result.is_ok()
+         && let (Some(platform), Some(data)) = (crate::platform(), data)
+      {
+         platform.gateway_applied(store, name, data, &mut |id, data| {
+            dispatch_inside(gateway, handling, id, data)
+         });
+      }
+   };
 
    let has_before = gateway.hooks.has_before(id.index());
    let has_after = gateway.hooks.has_after(id.index());
    let (true, Some(state), Some(data), false) =
       (has_before || has_after, STATE.get(), data, IN_JS.get())
    else {
-      return call(event);
+      let result = call(event);
+      notify(&result, data);
+      return result;
    };
-   HANDLING.set(Some(Handling {
-      store,
-      ctx,
-      rest: event.rest,
-   }));
+   HANDLING.set(Some(handling));
    let original_data = data;
    let before = if has_before {
       run_js(state, |engine| engine.before(id, name, data)).unwrap_or(Before::Keep)
@@ -373,6 +389,7 @@ unsafe extern "C" fn detour(
       run_js(state, |engine| engine.after(id, name, data, result.is_ok()));
    }
    HANDLING.set(None);
+   notify(&result, Some(data));
    result
 }
 

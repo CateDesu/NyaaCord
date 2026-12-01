@@ -3,7 +3,7 @@
 //! memory byte fingerprints before acceptance.
 
 use std::{
-   collections::HashSet,
+   collections::HashMap,
    env, fs,
    io::{self, Write as _},
    path::{Path, PathBuf},
@@ -14,12 +14,13 @@ use phoenix_hook::{image::Image, x86::Abi};
 use phoenix_sigs::{
    StaffField,
    desktop::{
-      ButtonLayout, Composer, ComposerSvg, ComposerTooltip, DesktopSigs, Dismiss, DivLayout,
-      EmojiCheck, FieldLayout, Gpui, GpuiLayout, LinuxPrimaryDisplay, MenuLayout, MessageBody,
-      MessageContextMenu, MessageJson, MessageRow, Modal, ModalLayout, PipeWireBuffer, Prologues,
-      Section, SettingsLabel, SniTitle, StyleOffsets, TRAY_HEADER_PROLOGUES,
-      TRAY_TOOLTIP_PROLOGUES, TextFields, TrayAppName, TrayHeader, TrayTooltip, VaScalerSkip,
-      WaylandFrame, WindowTitle, window_title_prologues,
+      ButtonLayout, CodePatch, Composer, ComposerSvg, ComposerTooltip, DesktopSigs, Dismiss,
+      DivLayout, EmojiCheck, FieldLayout, Gpui, GpuiLayout, IncompleteRangeCheck,
+      LinuxPrimaryDisplay, MemberListResync, MenuLayout, MessageBody, MessageContextMenu,
+      MessageJson, MessageRow, Modal, ModalLayout, PipeWireBuffer, Prologues, Section,
+      SettingsLabel, SniTitle, StyleOffsets, TRAY_HEADER_PROLOGUES, TRAY_TOOLTIP_PROLOGUES,
+      TextFields, TrayAppName, TrayHeader, TrayTooltip, VaScalerSkip, WaylandFrame, WindowTitle,
+      window_title_prologues,
    },
    http::{BodyTags, DesktopHttpTransport, RequestLayout, ResponseLayout},
    registry::{GatewayEntry, GatewayRegistry},
@@ -27,7 +28,7 @@ use phoenix_sigs::{
 
 const CACHE_MAGIC: [u8; 8] = *b"NYCASIG\0";
 /// Bump whenever any cached locator layout or wire field changes.
-pub const SIGS_CACHE_SCHEMA_VERSION: u32 = 1;
+pub const SIGS_CACHE_SCHEMA_VERSION: u32 = 2;
 const TARGET_ARCH_X86_64: u8 = 1;
 const MAX_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_VEC_ITEMS: usize = 16_384;
@@ -264,7 +265,7 @@ impl<'a> Reader<'a> {
 fn push_fingerprint(
    image: &Image<'_>,
    base: usize,
-   seen: &mut HashSet<usize>,
+   seen: &mut HashMap<usize, usize>,
    out: &mut Vec<Fingerprint>,
    addr: usize,
    want_len: usize,
@@ -272,9 +273,6 @@ fn push_fingerprint(
    let Some(rva) = addr.checked_sub(base) else {
       return false;
    };
-   if !seen.insert(rva) {
-      return true;
-   }
    let Some(avail) = image
       .segments
       .iter()
@@ -298,21 +296,32 @@ fn push_fingerprint(
    };
    let mut bytes = [0u8; FINGERPRINT_MAX];
    bytes[..slice.len()].copy_from_slice(slice);
-   out.push(Fingerprint {
+   let fp = Fingerprint {
       rva: rva_u64,
       len: len_u8,
       bytes,
-   });
+   };
+   if let Some(&index) = seen.get(&rva) {
+      if out[index].len < fp.len {
+         out[index] = fp;
+      }
+   } else {
+      seen.insert(rva, out.len());
+      out.push(fp);
+   }
    true
 }
 
-#[expect(clippy::too_many_lines, reason = "one fingerprint entry per cached group")]
+#[expect(
+   clippy::too_many_lines,
+   reason = "one fingerprint entry per cached group"
+)]
 fn collect_fingerprints(
    image: &Image<'_>,
    base: usize,
    sigs: &DesktopSigs,
 ) -> Option<Vec<Fingerprint>> {
-   let mut seen = HashSet::new();
+   let mut seen = HashMap::new();
    let mut fps = Vec::with_capacity(96);
    let mut ok = true;
    let mut add = |addr: usize, len: usize| {
@@ -321,6 +330,15 @@ fn collect_fingerprints(
       }
    };
 
+   if let Some(ml) = sigs.member_list_resync {
+      if !ml.matches(image) {
+         return None;
+      }
+      for (addr, len) in member_fingerprints(image, ml)? {
+         image.read(addr, len)?;
+         add(addr, len);
+      }
+   }
    if let Some(a) = sigs.access_gate {
       add(a, 16);
    }
@@ -500,6 +518,66 @@ fn collect_fingerprints(
       }
    }
    (ok && !fps.is_empty()).then_some(fps)
+}
+
+fn member_fingerprints(image: &Image<'_>, ml: MemberListResync) -> Option<[(usize, usize); 6]> {
+   let [throttle, delay, clear, guard] = ml.patches().map(|p| (p.addr, usize::from(p.len)));
+   if [throttle, delay, clear, guard]
+      .iter()
+      .any(|&(_, len)| len == 0 || len > 15)
+   {
+      return None;
+   }
+   let count_addr = ml.incomplete_check.count_populated;
+   let count_avail = image
+      .segments
+      .iter()
+      .find(|segment| segment.executable && segment.contains(count_addr))
+      .map(|segment| segment.bytes.len() - (count_addr - segment.addr))?;
+   Some([
+      throttle,
+      delay,
+      clear,
+      guard,
+      (
+         ml.incomplete_check.func,
+         phoenix_sigs::desktop::MEMBER_LIST_JUMP_LEN,
+      ),
+      (count_addr, count_avail.min(FINGERPRINT_MAX)),
+   ])
+}
+
+fn encode_member_list_resync(w: &mut Writer, ml: MemberListResync, base: usize) -> Option<()> {
+   for patch in ml.patches() {
+      w.put_rva(patch.addr, base)?;
+      w.put_u8(patch.len);
+   }
+   let check = ml.incomplete_check;
+   w.put_rva(check.func, base)?;
+   w.put_usize(check.total_len_offset)?;
+   w.put_usize(check.runs_offset)?;
+   w.put_rva(check.count_populated, base)
+}
+
+fn decode_member_list_resync(r: &mut Reader<'_>, base: usize) -> Option<MemberListResync> {
+   let mut patch = || {
+      Some(CodePatch {
+         addr: r.get_rva(base)?,
+         len: r.get_u8()?,
+      })
+   };
+   Some(MemberListResync {
+      throttle_cap: patch()?,
+      delay_cap: patch()?,
+      clear_anchored: patch()?,
+      anchored_check: patch()?,
+      incomplete_check: IncompleteRangeCheck {
+         func: r.get_rva(base)?,
+         total_len_offset: r.get_usize()?,
+         runs_offset: r.get_usize()?,
+         count_populated: r.get_rva(base)?,
+      },
+   })
 }
 
 fn encode_dismiss(w: &mut Writer, d: Dismiss, base: usize) -> Option<()> {
@@ -952,7 +1030,10 @@ fn decode_gateway(r: &mut Reader<'_>, base: usize) -> Option<GatewayRegistry> {
    Some(GatewayRegistry::from_entries(entries))
 }
 
-#[expect(clippy::too_many_lines, reason = "encodes every desktop locator record")]
+#[expect(
+   clippy::too_many_lines,
+   reason = "encodes every desktop locator record"
+)]
 fn encode_payload(image: &Image<'_>, sigs: &DesktopSigs) -> Option<Vec<u8>> {
    let base = image.base();
    let abi = Abi::of(image);
@@ -975,6 +1056,9 @@ fn encode_payload(image: &Image<'_>, sigs: &DesktopSigs) -> Option<Vec<u8>> {
    w.put_opt(sigs.pipewire_buffer, |w, pw| {
       w.put_rva(pw.shrink, base)?;
       w.put_rva(pw.target, base)
+   })?;
+   w.put_opt(sigs.member_list_resync, |w, ml| {
+      encode_member_list_resync(w, ml, base)
    })?;
    w.put_opt(sigs.staff, |w, st| {
       w.put_usize(st.tag)?;
@@ -1088,7 +1172,10 @@ fn encode_payload(image: &Image<'_>, sigs: &DesktopSigs) -> Option<Vec<u8>> {
    Some(w.buf)
 }
 
-#[expect(clippy::too_many_lines, reason = "decodes and verifies every desktop locator record")]
+#[expect(
+   clippy::too_many_lines,
+   reason = "decodes and verifies every desktop locator record"
+)]
 fn decode_and_verify_payload(image: &Image<'_>, payload: &[u8]) -> Option<DesktopSigs> {
    let base = image.base();
    let abi = Abi::of(image);
@@ -1100,6 +1187,7 @@ fn decode_and_verify_payload(image: &Image<'_>, payload: &[u8]) -> Option<Deskto
    if fp_count == 0 || fp_count > MAX_VEC_ITEMS {
       return None;
    }
+   let mut coverage = HashMap::with_capacity(fp_count);
    for _ in 0..fp_count {
       let rva = usize::try_from(r.get_u64()?).ok()?;
       let len = usize::from(r.get_u8()?);
@@ -1108,7 +1196,7 @@ fn decode_and_verify_payload(image: &Image<'_>, payload: &[u8]) -> Option<Deskto
       }
       let expected = r.take(len)?;
       let addr = base.checked_add(rva)?;
-      if image.read(addr, len) != Some(expected) {
+      if image.read(addr, len) != Some(expected) || coverage.insert(addr, len).is_some() {
          return None;
       }
    }
@@ -1124,6 +1212,15 @@ fn decode_and_verify_payload(image: &Image<'_>, payload: &[u8]) -> Option<Deskto
          target: r.get_rva(base)?,
       })
    })?;
+   let member_list_resync = r.get_opt(|r| decode_member_list_resync(r, base))?;
+   if let Some(ml) = member_list_resync
+      && member_fingerprints(image, ml).is_none_or(|fps| {
+         fps.iter()
+            .any(|(addr, len)| coverage.get(addr).is_none_or(|got| got < len))
+      })
+   {
+      return None;
+   }
    let staff = r.get_opt(|r| {
       Some(StaffField {
          tag: r.get_usize()?,
@@ -1284,6 +1381,7 @@ fn decode_and_verify_payload(image: &Image<'_>, payload: &[u8]) -> Option<Deskto
       access_evaluator,
       windows_restart_script,
       pipewire_buffer,
+      member_list_resync,
       staff,
       settings_label,
       settings_visibility,
@@ -1367,7 +1465,7 @@ fn verify_live_slots(image: &Image<'_>, sigs: &DesktopSigs) -> bool {
          return false;
       }
    }
-   true
+   sigs.member_list_resync.is_none_or(|ml| ml.matches(image))
 }
 
 /// Captures RVAs, layout offsets, and live byte fingerprints from untouched
@@ -1391,9 +1489,21 @@ pub fn capture(image: &Image<'_>, sigs: &DesktopSigs) -> Option<Vec<u8>> {
    let mut id_buf = [0u8; 32];
    id_buf[..id_bytes.len()].copy_from_slice(id_bytes);
    let version_bytes = SIGS_CACHE_SCHEMA_VERSION.to_le_bytes();
-   let meta = [abi_tag(Abi::of(image)), TARGET_ARCH_X86_64, ptr_width, id_len];
+   let meta = [
+      abi_tag(Abi::of(image)),
+      TARGET_ARCH_X86_64,
+      ptr_width,
+      id_len,
+   ];
    let len_bytes = payload_len.to_le_bytes();
-   let hash = fnv1a64(&[&CACHE_MAGIC, &version_bytes, &meta, &id_buf, &len_bytes, &payload]);
+   let hash = fnv1a64(&[
+      &CACHE_MAGIC,
+      &version_bytes,
+      &meta,
+      &id_buf,
+      &len_bytes,
+      &payload,
+   ]);
 
    let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
    out.extend_from_slice(&CACHE_MAGIC);
@@ -1469,7 +1579,11 @@ fn create_temp_sibling(path: &Path) -> io::Result<(PathBuf, fs::File)> {
       let mut os = path.as_os_str().to_os_string();
       os.push(format!(".tmp.{pid}.{seq}"));
       let tmp = PathBuf::from(os);
-      match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+      match fs::OpenOptions::new()
+         .write(true)
+         .create_new(true)
+         .open(&tmp)
+      {
          Ok(file) => return Ok((tmp, file)),
          Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {},
          Err(err) => return Err(err),
@@ -1508,7 +1622,12 @@ mod tests {
 
    use super::*;
 
+   mod member_fixture {
+      include!("../../sigs/src/desktop/member_list_fixture.rs");
+   }
+
    fn synthetic_image(base: usize, build_id: Option<BuildId>) -> Image<'static> {
+      use member_fixture::{ANCHORED_CHECK, CLEAR, DELAY, THROTTLE, WIN_CHECK};
       let mut ro = vec![0xAAu8; 0x200];
       ro[0x10..0x17].copy_from_slice(b"Phoenix");
       ro[0x20..0x27].copy_from_slice(b"PHOENIX");
@@ -1541,6 +1660,24 @@ mod tests {
       let sni_fn = base + 0x1300;
       put_word(&mut data, 0x80, sni_fn);
 
+      // PE unwind records give each member-list fixture its own function bounds.
+      let functions = [
+         (0x720usize, THROTTLE),
+         (0x750, DELAY),
+         (0x780, CLEAR),
+         (0x7A0, ANCHORED_CHECK),
+         (0x800, WIN_CHECK),
+         (0x840, &[0xC3][..]),
+      ];
+      for (i, (offset, body)) in functions.iter().copied().enumerate() {
+         code[offset..offset + body.len()].copy_from_slice(body);
+         let row = 0xC0 + i * 12;
+         let rva = u32::try_from(0x1000 + offset).unwrap();
+         data[row..row + 4].copy_from_slice(&rva.to_le_bytes());
+         data[row + 4..row + 8]
+            .copy_from_slice(&(rva + u32::try_from(body.len()).unwrap()).to_le_bytes());
+      }
+
       Image {
          path: "discord-phoenix".to_owned(),
          build_id,
@@ -1566,8 +1703,35 @@ mod tests {
          ],
          eh_frame_hdr: None,
          arm_exidx: None,
-         pdata: None,
+         pdata: Some((base, base + 0x20C0, functions.len() * 12)),
          pointer_width: 8,
+      }
+   }
+
+   const fn synthetic_member_list_resync(base: usize) -> MemberListResync {
+      MemberListResync {
+         throttle_cap: CodePatch {
+            addr: base + 0x1723,
+            len: 2,
+         },
+         delay_cap: CodePatch {
+            addr: base + 0x1753,
+            len: 2,
+         },
+         clear_anchored: CodePatch {
+            addr: base + 0x1784,
+            len: 4,
+         },
+         anchored_check: CodePatch {
+            addr: base + 0x17AF,
+            len: 6,
+         },
+         incomplete_check: IncompleteRangeCheck {
+            func: base + 0x1800,
+            total_len_offset: 0x48,
+            runs_offset: 0x30,
+            count_populated: base + 0x1840,
+         },
       }
    }
 
@@ -1656,13 +1820,17 @@ mod tests {
             clone_fn: base + 0x16C0,
          }),
          typing_start: Some(base + 0x1700),
+         member_list_resync: Some(synthetic_member_list_resync(base)),
          ..DesktopSigs::default()
       }
    }
 
    fn temp_cache_file(tag: &str) -> PathBuf {
       env::temp_dir()
-         .join(format!("nyaacord-sigs-cache-test-{}-{tag}", std::process::id()))
+         .join(format!(
+            "nyaacord-sigs-cache-test-{}-{tag}",
+            std::process::id()
+         ))
          .join("sigs-cache.bin")
    }
 
@@ -1691,6 +1859,10 @@ mod tests {
       assert_eq!(loaded.composer_gift, Some(base2 + 0x1400));
       assert_eq!(loaded.typing_start, Some(base2 + 0x1700));
       assert_eq!(
+         loaded.member_list_resync,
+         Some(synthetic_member_list_resync(base2))
+      );
+      assert_eq!(
          loaded.staff,
          Some(StaffField {
             tag: 0x8F68,
@@ -1700,7 +1872,9 @@ mod tests {
       let comp = loaded.composer.expect("composer cached");
       assert_eq!(comp.render, base2 + 0x1420);
       assert_eq!(
-         comp.tooltip.map(|t| (t.tooltip_with_position, t.stateful_into_any)),
+         comp
+            .tooltip
+            .map(|t| (t.tooltip_with_position, t.stateful_into_any)),
          Some((base2 + 0x1600, base2 + 0x1640))
       );
       assert_eq!(comp.svg.map(|s| s.svg_size_bytes), Some(0x558));
@@ -1761,25 +1935,125 @@ mod tests {
       let img = synthetic_image(base, id);
       let blob = capture(&img, &synthetic_sigs(base)).expect("capture");
 
-      // Same BuildId and base, but mutate one instruction byte at composer_gift.
-      let mut mutated = synthetic_image(base, id);
-      mutated.segments[1].bytes.to_mut()[0x400] ^= 0xFF;
-      assert!(decode(&mutated, &blob).is_none());
-
-      // Mutate one byte at composer.tooltip.tooltip_with_position (+0x600 in code).
-      let mut mutated_tip = synthetic_image(base, id);
-      mutated_tip.segments[1].bytes.to_mut()[0x600] ^= 0xFF;
-      assert!(decode(&mutated_tip, &blob).is_none());
-
-      // Mutate one byte at composer.tooltip.stateful_into_any (+0x640 in code).
-      let mut mutated_stateful = synthetic_image(base, id);
-      mutated_stateful.segments[1].bytes.to_mut()[0x640] ^= 0xFF;
-      assert!(decode(&mutated_stateful, &blob).is_none());
-
-      // Same BuildId and base, but mutate one live gateway slot pointer.
+      for off in [
+         0x400, 0x600, 0x640, 0x724, 0x754, 0x787, 0x7B4, 0x80D, 0x84F,
+      ] {
+         let mut changed = synthetic_image(base, id);
+         changed.segments[1].bytes.to_mut()[off] ^= 1;
+         assert!(decode(&changed, &blob).is_none(), "code +{off:#x}");
+      }
       let mut bad_slot = synthetic_image(base, id);
-      bad_slot.segments[2].bytes.to_mut()[0x10] ^= 0x01;
+      bad_slot.segments[2].bytes.to_mut()[0x10] ^= 1;
       assert!(decode(&bad_slot, &blob).is_none());
+   }
+
+   #[test]
+   fn rejects_invalid_member_list_metadata_in_either_direction() {
+      let base = 0x5000_0000;
+      let img = synthetic_image(base, BuildId::from_bytes(&[1, 2, 3, 4]));
+      let good = synthetic_member_list_resync(base);
+      let sigs = synthetic_sigs(base);
+      assert!(capture(&img, &sigs).is_some());
+      let payload = encode_payload(&img, &sigs).unwrap();
+      assert!(decode_and_verify_payload(&img, &payload).is_some());
+      let wire = |sites| {
+         let mut w = Writer::new();
+         encode_member_list_resync(&mut w, sites, base).unwrap();
+         w.buf
+      };
+      let original = wire(good);
+      let offset = payload
+         .windows(original.len())
+         .position(|s| s == original)
+         .unwrap();
+      let fields: &[fn(&mut MemberListResync)] = &[
+         |m| m.throttle_cap.len = 0,
+         |m| m.delay_cap.len = 16,
+         |m| m.clear_anchored.len -= 1,
+         |m| m.anchored_check.len -= 1,
+         |m| m.anchored_check.addr += 1,
+         |m| m.incomplete_check.total_len_offset = 0x1000,
+         |m| m.incomplete_check.runs_offset = 0x1000,
+         |m| m.incomplete_check.total_len_offset = m.incomplete_check.runs_offset,
+         |m| m.incomplete_check.runs_offset += 8,
+         |m| m.throttle_cap.addr += 1,
+         |m| m.delay_cap = m.throttle_cap,
+         |m| m.incomplete_check.count_populated = m.incomplete_check.func,
+         |m| m.incomplete_check.func = 0x5000_1FF8,
+         |m| m.incomplete_check.count_populated = 0x5000_2000,
+         |m| m.clear_anchored.addr = 0x5000_0010,
+      ];
+      for field in fields {
+         let mut bad = good;
+         field(&mut bad);
+         assert!(
+            capture(
+               &img,
+               &DesktopSigs {
+                  member_list_resync: Some(bad),
+                  ..synthetic_sigs(base)
+               }
+            )
+            .is_none(),
+            "{bad:?}"
+         );
+         let mut forged = payload.clone();
+         forged[offset..offset + original.len()].copy_from_slice(&wire(bad));
+         assert!(
+            decode_and_verify_payload(&img, &forged).is_none(),
+            "{bad:?}"
+         );
+      }
+
+      // Dropping any of the six member list fingerprints or shortening one must fail decode.
+      for (target_addr, target_len) in member_fingerprints(&img, good).unwrap() {
+         let target_rva = (target_addr - base) as u64;
+         let mut stripped = payload.clone();
+         let mut shortened = payload.clone();
+         let mut r = Reader::new(&payload);
+         let count = r.get_u32().unwrap();
+         let mut found = false;
+         for _ in 0..count {
+            let pos = payload.len() - r.bytes.len();
+            let rva = r.get_u64().unwrap();
+            let len = r.get_u8().unwrap();
+            r.take(usize::from(len)).unwrap();
+            if rva == target_rva {
+               assert_eq!(usize::from(len), target_len);
+               stripped.drain(pos..pos + 9 + usize::from(len));
+               stripped[..4].copy_from_slice(&(count - 1).to_le_bytes());
+               if len > 1 {
+                  shortened[pos + 8] = len - 1;
+                  shortened.remove(pos + 9 + usize::from(len - 1));
+               }
+               found = true;
+               break;
+            }
+         }
+         assert!(found, "missing fingerprint for {target_addr:#x}");
+         assert!(decode_and_verify_payload(&img, &stripped).is_none());
+         if target_len > 1 {
+            assert!(decode_and_verify_payload(&img, &shortened).is_none());
+         }
+      }
+
+      // Absent member_list_resync still roundtrips cleanly.
+      let without_ml = DesktopSigs {
+         member_list_resync: None,
+         ..synthetic_sigs(base)
+      };
+      let blob = capture(&img, &without_ml).expect("capture without member_list_resync");
+      let decoded = decode(&img, &blob).expect("decode without member_list_resync");
+      assert_eq!(decoded.member_list_resync, None);
+
+      // count_populated near the end of the code segment uses its remaining bytes.
+      let mut short_tail = synthetic_image(base, BuildId::from_bytes(&[1, 2, 3, 4]));
+      short_tail.segments[1].bytes.to_mut().truncate(0x844);
+      let short_blob = capture(&short_tail, &sigs).expect("capture short count_populated tail");
+      let short_decoded = decode(&short_tail, &short_blob).expect("decode short tail");
+      assert_eq!(short_decoded.member_list_resync, Some(good));
+      short_tail.segments[1].bytes.to_mut()[0x843] ^= 1;
+      assert!(decode(&short_tail, &short_blob).is_none());
    }
 
    #[test]
@@ -1791,6 +2065,7 @@ mod tests {
 
       // Map image near usize::MAX so base + rva overflows cleanly into None.
       let mut high = synthetic_image(0, id);
+      high.pdata = Some((usize::MAX - 0x400, 0, 0));
       high.segments[0].addr = usize::MAX - 0x400;
       high.segments[1].addr = usize::MAX - 0x200;
       high.segments[2].addr = usize::MAX - 0x100;

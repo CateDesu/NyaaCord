@@ -166,6 +166,39 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
          report("access gate", scan.access_gate.map(at));
          report("access evaluator", scan.access_evaluator.map(at));
          report(
+            "member list metadata",
+            desktop::member_list_metadata(image).map(|m| {
+               format!(
+                  "watch={}, lookup={}, channel={}, overwrites={}",
+                  at(m.watch_return),
+                  at(m.lookup),
+                  at(m.channel_location),
+                  at(m.overwrites)
+               )
+            }),
+         );
+         report(
+            "member list resync",
+            scan.member_list_resync.map(|m| {
+               format!(
+                  "throttle={} ({}B), delay={} ({}B), clear={} ({}B), guard={} ({}B), check={} \
+                   (len=+{:#x}, runs=+{:#x}, count={})",
+                  at(m.throttle_cap.addr),
+                  m.throttle_cap.len,
+                  at(m.delay_cap.addr),
+                  m.delay_cap.len,
+                  at(m.clear_anchored.addr),
+                  m.clear_anchored.len,
+                  at(m.anchored_check.addr),
+                  m.anchored_check.len,
+                  at(m.incomplete_check.func),
+                  m.incomplete_check.total_len_offset,
+                  m.incomplete_check.runs_offset,
+                  at(m.incomplete_check.count_populated),
+               )
+            }),
+         );
+         report(
             "tray app name",
             scan
                .tray_app_name
@@ -184,7 +217,9 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
             if let Some(pw) = scan.pipewire_buffer {
                report(
                   "PipeWire render buffer",
-                  pw.map(|found| format!("shrink {}, target {}", at(found.shrink), at(found.target))),
+                  pw.map(|found| {
+                     format!("shrink {}, target {}", at(found.shrink), at(found.target))
+                  }),
                );
             }
             if let Some(sni) = scan.sni_title {
@@ -253,10 +288,7 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                );
             }
          }
-         report(
-            "staff flag",
-            scan.staff.map(|field| format!("{field:x?}")),
-         );
+         report("staff flag", scan.staff.map(|field| format!("{field:x?}")));
          report(
             "settings label",
             scan

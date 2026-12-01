@@ -344,7 +344,12 @@ fn scan_ref_chunk(
    bytes: &[u8],
    chunk_start: usize,
    chunk_end: usize,
-) -> (Vec<u64>, [usize; REF_BUCKETS], Vec<u64>, [usize; REF_BUCKETS]) {
+) -> (
+   Vec<u64>,
+   [usize; REF_BUCKETS],
+   Vec<u64>,
+   [usize; REF_BUCKETS],
+) {
    let chunk_len = chunk_end.saturating_sub(chunk_start);
    let mut calls = Vec::with_capacity(chunk_len / 48);
    let mut leas = Vec::with_capacity(chunk_len / 72);
@@ -421,10 +426,7 @@ fn scan_ref_chunk(
    (calls, call_hist, leas, lea_hist)
 }
 
-fn scatter_and_sort(
-   chunks: Vec<(Vec<u64>, [usize; REF_BUCKETS])>,
-   workers: usize,
-) -> Vec<u64> {
+fn scatter_and_sort(chunks: Vec<(Vec<u64>, [usize; REF_BUCKETS])>, workers: usize) -> Vec<u64> {
    let mut totals = [0usize; REF_BUCKETS];
    for (_, hist) in &chunks {
       for (total, &count) in totals.iter_mut().zip(hist.iter()) {
@@ -515,28 +517,29 @@ fn ref_indexes(image: &Image<'_>) -> Arc<RefIndexes> {
       }
    }
 
-   let chunk_results: Vec<_> = if tasks.len() <= 1 {
-      tasks
-         .into_iter()
-         .map(|(seg_addr, bytes, start, end)| {
-            scan_ref_chunk(image, &exec_ranges, base, seg_addr, bytes, start, end)
-         })
-         .collect()
-   } else {
-      std::thread::scope(|scope| {
-         let mut handles = Vec::with_capacity(tasks.len());
-         for (seg_addr, bytes, start, end) in tasks {
-            let exec_ref = &exec_ranges;
-            handles.push(scope.spawn(move || {
-               scan_ref_chunk(image, exec_ref, base, seg_addr, bytes, start, end)
-            }));
-         }
-         handles
+   let chunk_results: Vec<_> =
+      if tasks.len() <= 1 {
+         tasks
             .into_iter()
-            .filter_map(|handle| handle.join().ok())
+            .map(|(seg_addr, bytes, start, end)| {
+               scan_ref_chunk(image, &exec_ranges, base, seg_addr, bytes, start, end)
+            })
             .collect()
-      })
-   };
+      } else {
+         std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(tasks.len());
+            for (seg_addr, bytes, start, end) in tasks {
+               let exec_ref = &exec_ranges;
+               handles.push(scope.spawn(move || {
+                  scan_ref_chunk(image, exec_ref, base, seg_addr, bytes, start, end)
+               }));
+            }
+            handles
+               .into_iter()
+               .filter_map(|handle| handle.join().ok())
+               .collect()
+         })
+      };
 
    let mut call_chunks = Vec::with_capacity(chunk_results.len());
    let mut lea_chunks = Vec::with_capacity(chunk_results.len());
@@ -626,6 +629,39 @@ impl RefIndex {
    }
 }
 
+/// A verified single-instruction NOP patch site in Desktop Phoenix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodePatch {
+   pub addr: usize,
+   pub len: u8,
+}
+
+/// `MemberList` incomplete-range check and its decoded offsets and helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IncompleteRangeCheck {
+   pub func: usize,
+   pub total_len_offset: usize,
+   pub runs_offset: usize,
+   pub count_populated: usize,
+}
+
+/// Patch sites for Desktop Phoenix's lazy member-list resync bugs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemberListResync {
+   /// The `ja` branch in `resync_throttle` that caps resyncs at 3 attempts.
+   pub throttle_cap: CodePatch,
+   /// The `ja` branch in `resync_delay` that stops scheduling sync watches
+   /// after 3 attempts.
+   pub delay_cap: CodePatch,
+   /// The `mov byte ptr [ml + anchored], 0` store in `clear_anchored` that
+   /// lets the dummy Op 37 `SYNC` wipe visible runs to placeholders.
+   pub clear_anchored: CodePatch,
+   /// The `jne` in `resync_incomplete` that aborts if `ml.anchored` stayed set.
+   pub anchored_check: CodePatch,
+   /// The `is_half_unsynced` check that ignores ranges with under 50% blanks.
+   pub incomplete_check: IncompleteRangeCheck,
+}
+
 /// All desktop locator results that can be pre-resolved from disk cache or a
 /// parallel cold scan during startup.
 #[derive(Default)]
@@ -636,6 +672,7 @@ pub struct DesktopSigs {
    pub access_evaluator: Option<usize>,
    pub windows_restart_script: Option<usize>,
    pub pipewire_buffer: Option<PipeWireBuffer>,
+   pub member_list_resync: Option<MemberListResync>,
    pub staff: Option<StaffField>,
    pub settings_label: Option<SettingsLabel>,
    pub settings_visibility: Option<usize>,
@@ -1130,11 +1167,7 @@ fn straight_calls(image: &Image<'_>, func: usize) -> Vec<(usize, usize)> {
          break;
       }
    }
-   let mut calls = calls_in(
-      image,
-      func,
-      end_addr.map_or(code.len(), |addr| addr - func),
-   );
+   let mut calls = calls_in(image, func, end_addr.map_or(code.len(), |addr| addr - func));
    if let Some(addr) = end_addr
       && let Some(target) = jump_target(image, &code[addr - func..], addr)
       && image.is_function(target)
@@ -1437,6 +1470,890 @@ pub fn sni_title(image: &Image<'_>, app_name: TrayAppName) -> Found<SniTitle> {
 pub struct PipeWireBuffer {
    pub shrink: usize,
    pub target: usize,
+}
+
+const RESYNC_COOLDOWN_MS: u64 = 30_000;
+const MAX_MEMBER_LIST_OFFSET: usize = 0x1000;
+/// Length of an indirect RIP-relative jump followed by its 64-bit destination.
+pub const MEMBER_LIST_JUMP_LEN: usize = 14;
+
+fn member_function<'a>(image: &'a Image<'_>, site: usize) -> Option<(usize, &'a [u8])> {
+   let (start, end) = image.function_bounds(site)?;
+   let len = end.checked_sub(start)?;
+   // Limit scratch space when walking untrusted unwind entries.
+   if start == 0 || len == 0 || len > 64 * 1024 || !(start..end).contains(&site) {
+      return None;
+   }
+   let code = image.segments.iter().find_map(|seg| {
+      let offset = start.checked_sub(seg.addr)?;
+      if !seg.executable {
+         return None;
+      }
+      seg.bytes.get(offset..offset.checked_add(len)?)
+   })?;
+   Some((start, code))
+}
+
+fn member_call(image: &Image<'_>, code: &[u8], start: usize, ins: &Instruction) -> Option<usize> {
+   let ip = usize::try_from(ins.ip()).ok()?;
+   let _ = ip.checked_add(ins.len().max(6))?;
+   let body = code.get(ip.checked_sub(start)?..)?;
+   let target = match ins.mnemonic() {
+      Mnemonic::Call => {
+         let (size, callee) = call_target(image, body, ip)?;
+         (size == ins.len()).then_some(callee)?
+      },
+      Mnemonic::Jmp => {
+         let target = jump_target(image, body, ip)?;
+         if (start..start.checked_add(code.len())?).contains(&target) {
+            return None;
+         }
+         target
+      },
+      _ => return None,
+   };
+   image.is_code(target).then(|| {
+      target
+         .checked_add(8)
+         .map_or(target, |_| follow_jump(image, target))
+   })
+}
+
+fn decoded(code: &[u8], start: usize) -> Vec<Instruction> {
+   Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE)
+      .into_iter()
+      .collect()
+}
+
+fn reg_imm(ins: &Instruction, mnemonic: Mnemonic, reg: Register, value: u64) -> bool {
+   ins.mnemonic() == mnemonic
+      && ins.op0_register() == reg
+      && ins.try_immediate(1).ok() == Some(value)
+}
+
+fn reg_pair(ins: &Instruction, mnemonic: Mnemonic, dst: Register, src: Register) -> bool {
+   ins.mnemonic() == mnemonic && ins.op0_register() == dst && ins.op1_register() == src
+}
+
+fn is_low_gpr8(reg: Register) -> bool {
+   reg.is_gpr8()
+      && !matches!(
+         reg,
+         Register::AH | Register::BH | Register::CH | Register::DH
+      )
+}
+
+fn no_inner_refs(ins: &[Instruction], lo: u64, hi: u64) -> bool {
+   ins.iter().all(|op| {
+      let target = op.near_branch_target();
+      let rip = op
+         .is_ip_rel_memory_operand()
+         .then(|| op.ip_rel_memory_address());
+      !(lo..hi).contains(&target) && !rip.is_some_and(|addr| (lo..hi).contains(&addr))
+   })
+}
+
+fn strip_some_tag(tail: &[Instruction]) -> Option<&[Instruction]> {
+   match tail {
+      [tag, rest @ ..] if reg_imm(tag, Mnemonic::Mov, Register::EAX, 1) => Some(rest),
+      [push, pop, rest @ ..]
+         if push.mnemonic() == Mnemonic::Push
+            && push.try_immediate(0).ok() == Some(1)
+            && pop.mnemonic() == Mnemonic::Pop
+            && pop.op0_register() == Register::RAX =>
+      {
+         Some(rest)
+      },
+      _ => None,
+   }
+}
+
+fn plain_field(ins: &Instruction, base: Register) -> Option<usize> {
+   let offset = usize::try_from(ins.memory_displacement64()).ok()?;
+   (ins.memory_base() == base
+      && base.is_gpr64()
+      && ins.memory_index() == Register::None
+      && ins.segment_prefix() == Register::None
+      && offset < MAX_MEMBER_LIST_OFFSET)
+      .then_some(offset)
+}
+
+fn unique_patch<'a>(mut sites: impl Iterator<Item = &'a Instruction>) -> Option<CodePatch> {
+   let site = sites.next()?;
+   if sites.next().is_some() {
+      return None;
+   }
+   let addr = usize::try_from(site.ip()).ok()?;
+   let len = u8::try_from(site.len()).ok()?;
+   ((1..=15).contains(&len) && addr.checked_add(usize::from(len)).is_some())
+      .then_some(CodePatch { addr, len })
+}
+
+#[derive(Clone, Copy)]
+enum RetryCap {
+   Throttle,
+   Delay,
+}
+
+fn decode_retry_cap(code: &[u8], start: usize, cap: RetryCap) -> Option<CodePatch> {
+   let ins = decoded(code, start);
+   if ins.iter().any(Instruction::is_invalid) {
+      return None;
+   }
+   unique_patch(ins.iter().enumerate().filter_map(|(i, cmp)| {
+      let reg = cmp.op0_register();
+      let [branch, tail @ ..] = ins.get(i + 1..)? else {
+         return None;
+      };
+      if !reg.is_gpr32()
+         || !reg_imm(cmp, Mnemonic::Cmp, reg, 2)
+         || branch.mnemonic() != Mnemonic::Ja
+      {
+         return None;
+      }
+      let (tagged_before, tail) = match cap {
+         RetryCap::Throttle => (false, tail),
+         RetryCap::Delay => strip_some_tag(tail).map_or((false, tail), |rest| (true, rest)),
+      };
+      let [test, zero, rest @ ..] = tail else {
+         return None;
+      };
+      if !reg_pair(test, Mnemonic::Test, reg, reg) || zero.mnemonic() != Mnemonic::Je {
+         return None;
+      }
+      let rest = match cap {
+         RetryCap::Throttle => rest,
+         RetryCap::Delay if tagged_before => rest,
+         RetryCap::Delay => strip_some_tag(rest)?,
+      };
+      let last = match (cap, rest) {
+         (RetryCap::Throttle, [clear, elapsed, clamp, ms, result, ..]) => {
+            let dst = clear.op0_register();
+            if dst.is_gpr32()
+               && reg_pair(clear, Mnemonic::Xor, dst, dst)
+               && elapsed.mnemonic() == Mnemonic::Sub
+               && elapsed.op0_register().is_gpr64()
+               && elapsed.op0_register() != dst.full_register()
+               && elapsed.op1_kind() == OpKind::Memory
+               && elapsed.memory_size() == MemorySize::UInt64
+               && reg_pair(
+                  clamp,
+                  Mnemonic::Cmovae,
+                  dst.full_register(),
+                  elapsed.op0_register(),
+               )
+               && reg_imm(ms, Mnemonic::Cmp, dst.full_register(), RESYNC_COOLDOWN_MS)
+               && result.mnemonic() == Mnemonic::Setae
+               && result.op0_register() == Register::AL
+            {
+               result
+            } else {
+               return None;
+            }
+         },
+         (RetryCap::Delay, [clear, ms, sub, clamp, ..])
+            if reg_pair(clear, Mnemonic::Xor, Register::EDX, Register::EDX)
+               && ms.op0_register().is_gpr32()
+               && ms.op0_register() != Register::EDX
+               && reg_imm(ms, Mnemonic::Mov, ms.op0_register(), RESYNC_COOLDOWN_MS)
+               && sub.mnemonic() == Mnemonic::Sub
+               && sub.op0_register() == ms.op0_register().full_register()
+               && sub.op1_register().is_gpr64()
+               && sub.op1_register() != sub.op0_register()
+               && sub.op1_register() != Register::RDX
+               && reg_pair(clamp, Mnemonic::Cmovae, Register::RDX, sub.op0_register()) =>
+         {
+            clamp
+         },
+         _ => return None,
+      };
+      let branch_dest = branch.near_branch_target();
+      let zero_dest = zero.near_branch_target();
+      (branch_dest != zero_dest
+         && no_inner_refs(&ins, branch.ip().saturating_add(1), branch.next_ip())
+         && [branch_dest, zero_dest].into_iter().all(|dest| {
+            dest > last.ip() && ins.binary_search_by_key(&dest, Instruction::ip).is_ok()
+         }))
+      .then_some(branch)
+   }))
+}
+
+fn decode_clear_anchored(code: &[u8], start: usize) -> Option<(CodePatch, usize)> {
+   let ins = decoded(code, start);
+   if ins.iter().any(Instruction::is_invalid) {
+      return None;
+   }
+   let mut found = None;
+   for pair in ins.windows(2) {
+      let (load, store) = (&pair[0], &pair[1]);
+      let base = load.memory_base();
+      let Some(offset) = plain_field(load, base) else {
+         continue;
+      };
+      let byte_load = match load.mnemonic() {
+         Mnemonic::Movzx => load.op0_register().is_gpr32() || load.op0_register().is_gpr64(),
+         Mnemonic::Mov => load.op0_register().is_gpr8(),
+         _ => false,
+      };
+      if !(byte_load
+         && load.op1_kind() == OpKind::Memory
+         && offset != 0
+         && load.memory_size() == MemorySize::UInt8
+         && load.op0_register().full_register() != base
+         && !matches!(base, Register::RBP | Register::RSP)
+         && store.mnemonic() == Mnemonic::Mov
+         && store.op0_kind() == OpKind::Memory
+         && plain_field(store, base) == Some(offset)
+         && store.memory_size() == MemorySize::UInt8
+         && store.try_immediate(1).ok() == Some(0)
+         && no_inner_refs(&ins, store.ip().saturating_add(1), store.next_ip()))
+      {
+         continue;
+      }
+      let patch = unique_patch(std::iter::once(store))?;
+      if found.replace((patch, offset)).is_some() {
+         return None;
+      }
+   }
+   found
+}
+
+fn decode_anchored_check(code: &[u8], start: usize, anchored_offset: usize) -> Option<CodePatch> {
+   let ins = decoded(code, start);
+   if anchored_offset == 0 || ins.iter().any(Instruction::is_invalid) {
+      return None;
+   }
+   unique_patch(ins.iter().enumerate().filter_map(|(i, cmp)| {
+      let jne = ins.get(i + 1)?;
+      let base = cmp.memory_base();
+      if cmp.mnemonic() != Mnemonic::Cmp
+         || cmp.op0_kind() != OpKind::Memory
+         || cmp.memory_size() != MemorySize::UInt8
+         || !base.is_gpr64()
+         || matches!(base, Register::RBP | Register::RSP)
+         || plain_field(cmp, base) != Some(anchored_offset)
+         || cmp.try_immediate(1).ok() != Some(0)
+         || jne.mnemonic() != Mnemonic::Jne
+      {
+         return None;
+      }
+      let abort = jne.near_branch_target();
+      if ins.binary_search_by_key(&abort, Instruction::ip).is_err()
+         || !no_inner_refs(&ins, jne.ip().saturating_add(1), jne.next_ip())
+      {
+         return None;
+      }
+      // Require the preceding null and epoch guards jumping to the same abort label.
+      let rev_jne = ins.get(i.checked_sub(1)?)?;
+      let rev_cmp = ins.get(i.checked_sub(2)?)?;
+      let rev_mem = (rev_cmp.op0_kind() == OpKind::Memory
+         && rev_cmp.op1_kind() == OpKind::Register)
+         || (rev_cmp.op1_kind() == OpKind::Memory && rev_cmp.op0_kind() == OpKind::Register);
+      let rev_off = plain_field(rev_cmp, base)?;
+      if rev_jne.mnemonic() != Mnemonic::Jne
+         || rev_jne.near_branch_target() != abort
+         || rev_cmp.mnemonic() != Mnemonic::Cmp
+         || !rev_mem
+         || rev_cmp.memory_size() != MemorySize::UInt64
+         || rev_off == anchored_offset
+      {
+         return None;
+      }
+      let lo = i.saturating_sub(8);
+      let null_guard = (lo..i.saturating_sub(2)).any(|j| {
+         reg_pair(&ins[j], Mnemonic::Test, base, base)
+            && ins[j + 1..i.saturating_sub(2)]
+               .iter()
+               .take(2)
+               .any(|op| op.mnemonic() == Mnemonic::Je && op.near_branch_target() == abort)
+      });
+      null_guard.then_some(jne)
+   }))
+}
+
+fn tests_clear_result(tail: &[Instruction]) -> bool {
+   let mut result = None;
+   for ins in tail.iter().take(4) {
+      match ins.mnemonic() {
+         Mnemonic::Nop => {},
+         Mnemonic::Mov
+            if ins.op1_kind() == OpKind::Register
+               && ((ins.op1_register() == Register::EAX && ins.op0_register().is_gpr32())
+                  || (ins.op1_register() == Register::AL && is_low_gpr8(ins.op0_register()))) =>
+         {
+            result = Some(ins.op0_register().full_register());
+         },
+         Mnemonic::Movzx
+            if ins.op1_kind() == OpKind::Register
+               && ins.op1_register() == Register::AL
+               && (ins.op0_register().is_gpr32() || ins.op0_register().is_gpr64()) =>
+         {
+            result = Some(ins.op0_register().full_register());
+         },
+         Mnemonic::Cmp => {
+            let reg = ins.op0_register();
+            return (reg == Register::AL
+               || (is_low_gpr8(reg) && Some(reg.full_register()) == result))
+               && ins.try_immediate(1).ok() == Some(2);
+         },
+         _ => return false,
+      }
+   }
+   false
+}
+
+fn range_body(abi: Abi, ins: &[Instruction]) -> Option<(Register, &[Instruction])> {
+   let [push, body @ .., pop, ret] = ins else {
+      return None;
+   };
+   let span = push.op0_register();
+   if push.mnemonic() != Mnemonic::Push
+      || !span.is_gpr64()
+      || span == Register::RSP
+      || abi.volatile().contains(&span)
+      || pop.mnemonic() != Mnemonic::Pop
+      || pop.op0_register() != span
+      || ret.code() != Code::Retnq
+   {
+      return None;
+   }
+   let body = match abi {
+      Abi::SysV => body,
+      Abi::Win64 => {
+         let [enter, body @ .., leave] = body else {
+            return None;
+         };
+         let frame = enter.try_immediate(1).ok()?;
+         if frame < 32
+            || frame % 16 != 0
+            || !reg_imm(enter, Mnemonic::Sub, Register::RSP, frame)
+            || !reg_imm(leave, Mnemonic::Add, Register::RSP, frame)
+         {
+            return None;
+         }
+         body
+      },
+   };
+   Some((span, body))
+}
+
+fn decode_incomplete_check(
+   abi: Abi,
+   code: &[u8],
+   start: usize,
+   resolve_call: impl Fn(&[u8], usize, usize) -> Option<usize>,
+) -> Option<IncompleteRangeCheck> {
+   let end = start.checked_add(code.len())?;
+   let jump_end = start.checked_add(MEMBER_LIST_JUMP_LEN)?;
+   if code.len() < MEMBER_LIST_JUMP_LEN {
+      return None;
+   }
+   let ins = decoded(code, start);
+   let (obj, first, last) = (abi.arg(0), abi.arg(1), abi.arg(2));
+   let (span, body) = range_body(abi, &ins)?;
+   let [
+      save,
+      load,
+      one,
+      dec,
+      limit,
+      clamp,
+      copy,
+      sub,
+      valid,
+      empty,
+      skip,
+      runs,
+      call,
+      twice,
+      cmp,
+      set,
+   ] = body
+   else {
+      return None;
+   };
+   let saved = save.op0_register();
+   let total_len_offset = plain_field(load, obj)?;
+   let clamps_min = (reg_pair(limit, Mnemonic::Cmp, last, saved)
+      && (reg_pair(clamp, Mnemonic::Cmovae, last, saved)
+         || reg_pair(clamp, Mnemonic::Cmova, last, saved)))
+      || (reg_pair(limit, Mnemonic::Cmp, saved, last)
+         && (reg_pair(clamp, Mnemonic::Cmovbe, last, saved)
+            || reg_pair(clamp, Mnemonic::Cmovb, last, saved)));
+   if !saved.is_gpr64()
+      || [obj, first, last, Register::RSP].contains(&saved)
+      || !reg_pair(save, Mnemonic::Mov, saved, last)
+      || load.mnemonic() != Mnemonic::Mov
+      || load.op0_register() != last
+      || load.op1_kind() != OpKind::Memory
+      || !reg_imm(one, Mnemonic::Cmp, last, 1)
+      || !reg_imm(dec, Mnemonic::Adc, last, u64::MAX)
+      || !clamps_min
+      || !reg_pair(copy, Mnemonic::Mov, span, last)
+      || !reg_pair(sub, Mnemonic::Sub, span, first)
+      || valid.mnemonic() != Mnemonic::Jae
+      || valid.near_branch_target() != runs.ip()
+      || !reg_pair(empty, Mnemonic::Xor, Register::EAX, Register::EAX)
+      || skip.mnemonic() != Mnemonic::Jmp
+      || skip.near_branch_target() != set.next_ip()
+      || !no_inner_refs(&ins, (start as u64).saturating_add(1), jump_end as u64)
+   {
+      return None;
+   }
+   let runs_offset = match runs.mnemonic() {
+      Mnemonic::Add if runs.op0_register() == obj => {
+         usize::try_from(runs.try_immediate(1).ok()?).ok()?
+      },
+      Mnemonic::Lea if runs.op0_register() == obj => plain_field(runs, obj)?,
+      _ => return None,
+   };
+   let ip = usize::try_from(call.ip()).ok()?;
+   let at_most_half = (reg_pair(cmp, Mnemonic::Cmp, Register::RAX, span)
+      && set.mnemonic() == Mnemonic::Setbe)
+      || (reg_pair(cmp, Mnemonic::Cmp, span, Register::RAX) && set.mnemonic() == Mnemonic::Setae);
+   if runs_offset >= MAX_MEMBER_LIST_OFFSET
+      || total_len_offset.abs_diff(runs_offset) < size_of::<usize>()
+      || call.mnemonic() != Mnemonic::Call
+      || (call.is_ip_rel_memory_operand()
+         && (start as u64..end as u64).contains(&call.ip_rel_memory_address()))
+      || !(reg_pair(twice, Mnemonic::Add, Register::RAX, Register::RAX)
+         || reg_imm(twice, Mnemonic::Shl, Register::RAX, 1))
+      || !at_most_half
+      || set.op0_register() != Register::AL
+   {
+      return None;
+   }
+   Some(IncompleteRangeCheck {
+      func: start,
+      total_len_offset,
+      runs_offset,
+      count_populated: resolve_call(code.get(ip.checked_sub(start)?..)?, ip, call.len())?,
+   })
+}
+
+fn live_range_check(image: &Image<'_>, func: usize) -> Option<IncompleteRangeCheck> {
+   let (start, code) = member_function(image, func)?;
+   let end = start.checked_add(code.len())?;
+   if func != start || code.len() < MEMBER_LIST_JUMP_LEN {
+      return None;
+   }
+   decode_incomplete_check(Abi::of(image), code, start, |bytes, ip, call_len| {
+      let _ = ip.checked_add(call_len.max(6))?;
+      let (size, raw) = call_target(image, bytes, ip)?;
+      if size != call_len {
+         return None;
+      }
+      let target = raw.checked_add(8).map_or(raw, |_| follow_jump(image, raw));
+      (target != 0
+         && !(start..end).contains(&target)
+         && image.is_code(target)
+         && image.is_function(target))
+      .then_some(target)
+   })
+}
+
+fn patch_words_mapped(image: &Image<'_>, addr: usize, len: usize) -> bool {
+   let Some(end) = addr.checked_add(len) else {
+      return false;
+   };
+   if len == 0 {
+      return false;
+   }
+   let last = (end - 1) & !7;
+   let mut slot = addr & !7;
+   loop {
+      if image.read(slot, 8).is_none() {
+         return false;
+      }
+      if slot == last {
+         return true;
+      }
+      let Some(next) = slot.checked_add(8) else {
+         return false;
+      };
+      slot = next;
+   }
+}
+
+impl MemberListResync {
+   #[must_use]
+   pub const fn patches(self) -> [CodePatch; 4] {
+      [
+         self.throttle_cap,
+         self.delay_cap,
+         self.clear_anchored,
+         self.anchored_check,
+      ]
+   }
+
+   /// Recheck live instructions and resolved helper calls before trusting cached RVAs.
+   #[must_use]
+   pub fn matches(self, image: &Image<'_>) -> bool {
+      let mut funcs = HashSet::from([
+         self.incomplete_check.func,
+         self.incomplete_check.count_populated,
+      ]);
+      if image.pointer_width != 8
+         || funcs.len() != 2
+         || live_range_check(image, self.incomplete_check.func) != Some(self.incomplete_check)
+      {
+         return false;
+      }
+      let mut ranges = [(0usize, 0usize); 5];
+      let Some(jump_end) = self.incomplete_check.func.checked_add(MEMBER_LIST_JUMP_LEN) else {
+         return false;
+      };
+      if !patch_words_mapped(image, self.incomplete_check.func, MEMBER_LIST_JUMP_LEN) {
+         return false;
+      }
+      ranges[4] = (self.incomplete_check.func, jump_end);
+      let mut anchored_offset = None;
+      for (i, patch) in self.patches().into_iter().enumerate() {
+         let Some((start, code)) = member_function(image, patch.addr) else {
+            return false;
+         };
+         let site = match i {
+            0 => decode_retry_cap(code, start, RetryCap::Throttle),
+            1 => decode_retry_cap(code, start, RetryCap::Delay),
+            2 => decode_clear_anchored(code, start).map(|(clear, off)| {
+               anchored_offset = Some(off);
+               clear
+            }),
+            _ => anchored_offset.and_then(|off| decode_anchored_check(code, start, off)),
+         };
+         let len = usize::from(patch.len);
+         let Some(end) = patch.addr.checked_add(len) else {
+            return false;
+         };
+         if !funcs.insert(start)
+            || site != Some(patch)
+            || !patch_words_mapped(image, patch.addr, len)
+         {
+            return false;
+         }
+         ranges[i] = (patch.addr, end);
+      }
+      let helper = self.incomplete_check.count_populated;
+      ranges.iter().enumerate().all(|(i, &(a_start, a_end))| {
+         !(a_start..a_end).contains(&helper)
+            && ranges[i + 1..]
+               .iter()
+               .all(|&(b_start, b_end)| a_end <= b_start || b_end <= a_start)
+      })
+   }
+}
+
+pub fn member_list_resync(image: &Image<'_>) -> Found<MemberListResync> {
+   if image.pointer_width != 8 {
+      return Err("member list resync requires x86-64".to_owned());
+   }
+   if let Some(hit) = preresolved(image, |s| s.member_list_resync) {
+      return Ok(hit);
+   }
+   let anchor = |needle: &[u8], name| {
+      let mut funcs: Vec<_> = needle_leas(image, needle)
+         .into_iter()
+         .filter_map(|site| Some(image.function_bounds(site)?.0))
+         .collect();
+      funcs.sort_unstable();
+      funcs.dedup();
+      one(name, &funcs)
+   };
+   let root = anchor(b"resyncing incomplete member list", "resync_incomplete")?;
+   let (_, code) = member_function(image, root)
+      .filter(|&(start, _)| start == root)
+      .ok_or("resync_incomplete unreadable")?;
+   let ins = decoded(code, root);
+   let mut clear = HashSet::new();
+   let mut delay = Vec::new();
+   let mut frontier = HashSet::new();
+   for (i, op) in ins.iter().enumerate() {
+      if let Some(callee) = member_call(image, code, root, op) {
+         frontier.insert(callee);
+         if op.mnemonic() == Mnemonic::Call && tests_clear_result(&ins[i + 1..]) {
+            clear.insert(callee);
+         }
+      }
+   }
+   let mut clear_hits = Vec::new();
+   let mut throttle_hits = Vec::new();
+   let mut visited = HashSet::from([root]);
+   // The watch scheduler reaches the delay calculation through two wrappers.
+   for depth in 1..=3 {
+      let mut next = HashSet::new();
+      for callee in frontier {
+         if !visited.insert(callee) {
+            continue;
+         }
+         let Some((start, body)) = member_function(image, callee) else {
+            continue;
+         };
+         if callee != start {
+            continue;
+         }
+         if depth == 1
+            && clear.contains(&callee)
+            && let Some(site) = decode_clear_anchored(body, start)
+         {
+            clear_hits.push(site);
+         }
+         if memchr::memmem::find(body, &RESYNC_COOLDOWN_MS.to_le_bytes()[..4]).is_some() {
+            if depth == 1
+               && let Some(site) = decode_retry_cap(body, start, RetryCap::Throttle)
+            {
+               throttle_hits.push(site);
+            }
+            if let Some(site) = decode_retry_cap(body, start, RetryCap::Delay) {
+               delay.push(site);
+            }
+         }
+         if depth < 3 {
+            for op in Decoder::with_ip(64, body, start as u64, DecoderOptions::NONE) {
+               if let Some(target) = member_call(image, body, start, &op) {
+                  next.insert(target);
+               }
+            }
+         }
+      }
+      frontier = next;
+   }
+   let reason = anchor(b"half_unsynced", "check_incomplete_reason")?;
+   let (_, body) = member_function(image, reason)
+      .filter(|&(start, _)| start == reason)
+      .ok_or("check_incomplete_reason unreadable")?;
+   let callees: HashSet<_> = Decoder::with_ip(64, body, reason as u64, DecoderOptions::NONE)
+      .into_iter()
+      .filter_map(|op| member_call(image, body, reason, &op))
+      .collect();
+   let checks: Vec<_> = callees
+      .into_iter()
+      .filter_map(|func| live_range_check(image, func))
+      .collect();
+   let (clear_anchored, anchored_offset) = one("clear_anchored", &clear_hits)?;
+   let anchored_check = decode_anchored_check(code, root, anchored_offset)
+      .ok_or("anchored re-check in resync_incomplete not found")?;
+   let result = MemberListResync {
+      throttle_cap: one("resync_throttle", &throttle_hits)?,
+      delay_cap: one("resync_delay", &delay)?,
+      clear_anchored,
+      anchored_check,
+      incomplete_check: one("is_half_unsynced", &checks)?,
+   };
+   result
+      .matches(image)
+      .then_some(result)
+      .ok_or_else(|| "overlapping or invalid member list sites".to_owned())
+}
+
+#[derive(Clone, Copy)]
+pub struct MemberListMetadata {
+   pub lookup: usize,
+   pub watch_return: usize,
+   pub prologue: Prologue,
+   pub channel_index: usize,
+   pub channel_location: usize,
+   pub guild_offset: usize,
+   pub overwrites: usize,
+   pub overwrites_base: usize,
+   pub account_tag: usize,
+   pub account_id: usize,
+   pub sync_len_offset: usize,
+}
+
+/// Follows the missing SYNC watch to its member list lookup and the channel
+/// location and overwrite lookups used to derive the list key.
+pub fn member_list_metadata(image: &Image<'_>) -> Found<MemberListMetadata> {
+   if image.pointer_width != 8 {
+      return Err("member list metadata requires x86-64".to_owned());
+   }
+   let windows = Abi::of(image) == Abi::Win64;
+   let watch = if windows {
+      Pattern::new(
+         "E8 ?? ?? ?? ?? 90 49 89 C7 48 8B 55 ?? 4C 8B 45 ?? C6 85 ?? ?? ?? ?? 01 C6 85 ?? ?? ?? ?? 01 48 89 C1 E8 ?? ?? ?? ?? 90 84 C0 0F 84 ?? ?? ?? ?? 4D 85 FF 0F 84 ?? ?? ?? ?? 49 83 7F ?? 00",
+      )
+   } else {
+      Pattern::new(
+         "FF 15 ?? ?? ?? ?? 49 89 C4 48 8B B4 24 ?? ?? ?? ?? 48 8B 94 24 ?? ?? ?? ?? B3 01 48 89 C7 FF 15 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? 4D 85 E4 0F 84 ?? ?? ?? ?? 49 83 7C 24 ?? 00",
+      )
+   };
+   let anchors = image.find_bytes(b"resyncing missing member list SYNC");
+   let sites = image
+      .scan(watch)
+      .into_iter()
+      .filter_map(|site| {
+         let (start, code) = member_function(image, site)?;
+         let refs_anchor = decoded(code, start).iter().any(|op| {
+            op.mnemonic() == Mnemonic::Lea
+               && op.is_ip_rel_memory_operand()
+               && usize::try_from(op.ip_rel_memory_address())
+                  .is_ok_and(|address| anchors.contains(&address))
+         });
+         refs_anchor.then_some(site)
+      })
+      .collect::<Vec<_>>();
+   let site = one("missing member list lookup call", &sites)?;
+   let sync_len_offset = image
+      .read(site + if windows { 60 } else { 57 }, 1)
+      .map(|bytes| usize::from(bytes[0]))
+      .filter(|offset| (8..=0x78).contains(offset) && offset % 8 == 0)
+      .ok_or("member list sync length offset")?;
+   let (call_len, lookup) = call_target(image, image.read(site, 6).ok_or("watch call")?, site)
+      .ok_or("invalid member list lookup call")?;
+   let prologue = if windows {
+      Prologue {
+         pattern: Pattern::new("41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC ?? ?? ?? ??"),
+         len: 19,
+      }
+   } else {
+      Prologue {
+         pattern: Pattern::new("55 41 57 41 56 41 55 41 54 53 48 81 EC ?? ?? ?? ??"),
+         len: 17,
+      }
+   };
+   let (start, code) = member_function(image, lookup).ok_or("member list lookup bounds")?;
+   if start != lookup || !prologue.pattern.matches_at(code, 0) {
+      return Err("member list lookup prologue changed".to_owned());
+   }
+   let (location, location_call, calc_call) = if windows {
+      (
+         Pattern::new(
+            "48 81 C1 ?? ?? ?? ?? 48 8D 54 24 ?? E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? 80 38 00 0F 84 ?? ?? ?? ?? 48 8B 48 ??",
+         ),
+         12,
+         Pattern::new("E8 ?? ?? ?? ?? 83 7C 24 ?? 02 75 ??"),
+      )
+   } else {
+      (
+         Pattern::new(
+            "48 81 C7 ?? ?? ?? ?? 48 8D B4 24 ?? ?? ?? ?? FF 15 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? 80 38 00 0F 84 ?? ?? ?? ?? 48 8B 48 ??",
+         ),
+         15,
+         Pattern::new("FF 15 ?? ?? ?? ?? 83 7C 24 ?? 02 75 ??"),
+      )
+   };
+   let (loc, after, channel_location) = metadata_call(image, code, start, location, location_call)
+      .ok_or("channel location lookup changed")?;
+   let channel_index = imm32(image, start + loc + 3).ok_or("channel index offset")?;
+   let guild_offset = usize::from(*code.get(after + 21).ok_or("channel guild offset")?);
+   if guild_offset != 8 {
+      return Err("channel location guild offset changed".to_owned());
+   }
+   let (_, _, calc) =
+      metadata_call(image, code, start, calc_call, 0).ok_or("member list key lookup")?;
+   let (_, calc_body) = member_function(image, calc).ok_or("member list key lookup bounds")?;
+   let (overwrites, overwrites_base) = metadata_overwrites(image, calc, calc_body, windows)?;
+   let (account_tag, account_id) = metadata_account(image, calc, calc_body, windows)?;
+   Ok(MemberListMetadata {
+      lookup,
+      watch_return: site + call_len,
+      prologue,
+      channel_index,
+      channel_location,
+      guild_offset,
+      overwrites,
+      overwrites_base,
+      account_tag,
+      account_id,
+      sync_len_offset,
+   })
+}
+
+fn metadata_call(
+   image: &Image<'_>,
+   body: &[u8],
+   base: usize,
+   pattern: Pattern,
+   offset: usize,
+) -> Option<(usize, usize, usize)> {
+   let [found] = *pattern.find_in(body).as_slice() else {
+      return None;
+   };
+   let at = found + offset;
+   let (len, target) = call_target(image, body.get(at..)?, base + at)?;
+   (image.function_bounds(target)?.0 == target).then_some((found, at + len, target))
+}
+
+fn metadata_overwrites(
+   image: &Image<'_>,
+   calc: usize,
+   calc_body: &[u8],
+   windows: bool,
+) -> Found<(usize, usize)> {
+   const OVERWRITE_STRIDE: Pattern = Pattern::new("48 83 C0 E0 F6 41 11 04 48 8D 49 20 74");
+   let (overwrites_call, call_offset, base_offset) = if windows {
+      (
+         Pattern::new("48 8D 8F ?? ?? ?? ?? 48 8B 10 4C 8B 40 08 49 89 D9 E8 ?? ?? ?? ?? 48 85 C0"),
+         17,
+         3,
+      )
+   } else {
+      (
+         Pattern::new("48 8B 30 48 8B 50 08 4C 89 F7 4C 89 F9 E8 ?? ?? ?? ?? 48 85 C0"),
+         13,
+         0,
+      )
+   };
+   let (at, _, overwrites) = metadata_call(image, calc_body, calc, overwrites_call, call_offset)
+      .ok_or("channel overwrite lookup changed")?;
+   let overwrites_base = if windows {
+      imm32(image, calc + at + base_offset).ok_or("channel overwrite store offset")?
+   } else {
+      0
+   };
+   let (_, overwrite_body) = member_function(image, overwrites).ok_or("overwrite lookup bounds")?;
+   let slice_return = if windows {
+      Pattern::new("48 89 C8 48 89 F2 0F 28 74 24 ??")
+   } else {
+      Pattern::new("48 89 C8 48 89 DA 48 81 C4 ?? ?? ?? ??")
+   };
+   if slice_return.find_in(overwrite_body).len() != 1 {
+      return Err("channel overwrite slice return changed".to_owned());
+   }
+   let (hash_call, offset) = if windows {
+      (
+         Pattern::new("4C 89 54 24 30 48 89 4C 24 28 48 89 44 24 20 48 89 F1 E8 ?? ?? ?? ?? E9"),
+         18,
+      )
+   } else {
+      (
+         Pattern::new("48 83 C2 10 48 89 04 24 48 89 DF FF 15 ?? ?? ?? ?? E9"),
+         11,
+      )
+   };
+   let (_, _, hash) = metadata_call(image, calc_body, calc, hash_call, offset)
+      .ok_or("member list visibility hash call")?;
+   let (_, hash_body) = member_function(image, hash).ok_or("member list visibility hash bounds")?;
+   if OVERWRITE_STRIDE.find_in(hash_body).len() != 1 {
+      return Err("member list visibility overwrite layout changed".to_owned());
+   }
+   Ok((overwrites, overwrites_base))
+}
+
+fn metadata_account(
+   image: &Image<'_>,
+   calc: usize,
+   calc_body: &[u8],
+   windows: bool,
+) -> Found<(usize, usize)> {
+   let account_pattern = if windows {
+      Pattern::new(
+         "83 BF ?? ?? ?? ?? 02 75 ?? 48 C7 44 24 ?? 02 00 00 00 45 31 C9 E9 ?? ?? ?? ?? 49 8D 9E ?? ?? ?? ?? 4C 8B BF ?? ?? ?? ?? E8",
+      )
+   } else {
+      Pattern::new(
+         "41 83 BE ?? ?? ?? ?? 02 49 89 EF 75 ?? 48 C7 44 24 ?? 02 00 00 00 31 C9 E9 ?? ?? ?? ?? 4D 8D A7 ?? ?? ?? ?? 4D 8B AE ?? ?? ?? ?? FF 15",
+      )
+   };
+   let [account_at] = *account_pattern.find_in(calc_body).as_slice() else {
+      return Err("member list account lookup changed".to_owned());
+   };
+   let (tag_at, id_at) = if windows { (2, 36) } else { (3, 39) };
+   let account_tag = imm32(image, calc + account_at + tag_at).ok_or("account tag offset")?;
+   let account_id = imm32(image, calc + account_at + id_at).ok_or("account id offset")?;
+   if account_tag.checked_add(0x40) != Some(account_id) {
+      return Err("member list account fields changed".to_owned());
+   }
+   Ok((account_tag, account_id))
 }
 
 /// Finds the `PipeWire` output stream's initial shrink flag and the render
@@ -4639,8 +5556,8 @@ pub fn composer_gift(image: &Image<'_>) -> Found<usize> {
    let before = image
       .read(start, none.saturating_sub(start))
       .ok_or("composer gift guard block unreadable")?;
-   let site = find_gift_guard_branch(before, start, none)
-      .ok_or("composer gift guard branch not found")?;
+   let site =
+      find_gift_guard_branch(before, start, none).ok_or("composer gift guard branch not found")?;
    if site % 8 == 7 {
       return Err(format!(
          "composer gift guard at {site:#x} straddles an 8-byte word"
@@ -4786,10 +5703,12 @@ fn locate_tooltip_with_position(
       .flatten()
       .filter_map(|site| Some(image.function_bounds(site)?.0))
       .filter(|&attach| {
-         calls_in(image, attach, 0xC0).into_iter().any(|(_, callee)| {
-            let target = follow_jump(image, callee);
-            target == style_target || same_code(image, target, style_target)
-         })
+         calls_in(image, attach, 0xC0)
+            .into_iter()
+            .any(|(_, callee)| {
+               let target = follow_jump(image, callee);
+               target == style_target || same_code(image, target, style_target)
+            })
       })
       .collect();
    let mut level1 = HashSet::new();
@@ -5241,6 +6160,7 @@ pub struct DesktopScan {
    pub access_evaluator: Found<usize>,
    pub windows_restart_script: Option<Found<usize>>,
    pub pipewire_buffer: Option<Found<PipeWireBuffer>>,
+   pub member_list_resync: Found<MemberListResync>,
    pub staff: Found<StaffField>,
    pub settings_label: Found<SettingsLabel>,
    pub settings_visibility: Found<usize>,
@@ -5337,6 +6257,7 @@ impl DesktopScan {
                typing_start(image),
                access_evaluator(image),
                access_gate(image),
+               member_list_resync(image),
             )
          });
 
@@ -5367,57 +6288,48 @@ impl DesktopScan {
          });
 
          let tray_app = tray_app_name(image);
-         let (
-            windows_restart,
-            pipewire,
-            sni,
-            tooltip,
-            header,
-            wayland,
-            va_scaler,
-            primary_display,
-         ) = if abi == Abi::SysV {
-            let sni = tray_app
-               .as_ref()
-               .map_err(|_| "needs tray app name".to_owned())
-               .and_then(|app| sni_title(image, *app));
-            (
-               None,
-               Some(pipewire_buffer(image)),
-               Some(sni),
-               None,
-               None,
-               Some(wayland_frame(image)),
-               Some(va_scaler_lookup(image)),
-               Some(linux_primary_display(image)),
-            )
-         } else {
-            let header = tray_app
-               .as_ref()
-               .map_err(|_| "needs tray app name".to_owned())
-               .and_then(|app| tray_header(image, app.menu_fn));
-            (
-               Some(windows_restart_script(image)),
-               None,
-               None,
-               Some(tray_tooltip(image)),
-               Some(header),
-               None,
-               None,
-               None,
-            )
-         };
+         let (windows_restart, pipewire, sni, tooltip, header, wayland, va_scaler, primary_display) =
+            if abi == Abi::SysV {
+               let sni = tray_app
+                  .as_ref()
+                  .map_err(|_| "needs tray app name".to_owned())
+                  .and_then(|app| sni_title(image, *app));
+               (
+                  None,
+                  Some(pipewire_buffer(image)),
+                  Some(sni),
+                  None,
+                  None,
+                  Some(wayland_frame(image)),
+                  Some(va_scaler_lookup(image)),
+                  Some(linux_primary_display(image)),
+               )
+            } else {
+               let header = tray_app
+                  .as_ref()
+                  .map_err(|_| "needs tray app name".to_owned())
+                  .and_then(|app| tray_header(image, app.menu_fn));
+               (
+                  Some(windows_restart_script(image)),
+                  None,
+                  None,
+                  Some(tray_tooltip(image)),
+                  Some(header),
+                  None,
+                  None,
+                  None,
+               )
+            };
 
-         let (gpui_res, gpui_layouts_res, modal_res, composer_res) = h_gpui.join().unwrap_or_else(
-            |_| {
+         let (gpui_res, gpui_layouts_res, modal_res, composer_res) =
+            h_gpui.join().unwrap_or_else(|_| {
                (
                   Err("gpui scan panicked".to_owned()),
                   Err("gpui layouts scan panicked".to_owned()),
                   Err("modal scan panicked".to_owned()),
                   Err("composer scan panicked".to_owned()),
                )
-            },
-         );
+            });
          let (text_fields_res, composer_gift_res) = h_fields.join().unwrap_or_else(|_| {
             (
                Err("text fields scan panicked".to_owned()),
@@ -5438,12 +6350,13 @@ impl DesktopScan {
                Err("media fetch scan panicked".to_owned()),
             )
          });
-         let (typing_start_res, access_evaluator_res, access_gate_res) =
+         let (typing_start_res, access_evaluator_res, access_gate_res, member_list_resync_res) =
             h_typing.join().unwrap_or_else(|_| {
                (
                   Err("typing start scan panicked".to_owned()),
                   Err("access evaluator scan panicked".to_owned()),
                   Err("access gate scan panicked".to_owned()),
+                  Err("member list resync scan panicked".to_owned()),
                )
             });
          let (context_menu_res, message_json_res, staff_res, emoji_check_res) =
@@ -5482,6 +6395,7 @@ impl DesktopScan {
             access_evaluator: access_evaluator_res,
             windows_restart_script: windows_restart,
             pipewire_buffer: pipewire,
+            member_list_resync: member_list_resync_res,
             staff: staff_res,
             settings_label: settings_label_res,
             settings_visibility: settings_visibility_res,
@@ -5523,6 +6437,7 @@ impl DesktopScan {
          access_evaluator: self.access_evaluator.ok(),
          windows_restart_script: self.windows_restart_script.and_then(Result::ok),
          pipewire_buffer: self.pipewire_buffer.and_then(Result::ok),
+         member_list_resync: self.member_list_resync.ok(),
          staff: self.staff.ok(),
          settings_label: self.settings_label.ok(),
          settings_visibility: self.settings_visibility.ok(),
@@ -5772,7 +6687,10 @@ mod tests {
          0x41, 0x0F, 0x10, 0x06, // movups xmm0, [r14]
          0xC3,
       ];
-      assert!(tooltip_options_takes_shared_string(Abi::Win64, saved_and_tested));
+      assert!(tooltip_options_takes_shared_string(
+         Abi::Win64,
+         saved_and_tested
+      ));
 
       // Clobbering R14 before movups must reject it.
       let clobbered: &[u8] = &[
@@ -5789,6 +6707,347 @@ mod tests {
          0x41, 0x0F, 0x10, 0x00, // movups xmm0, [r8]
          0xC3,
       ];
-      assert!(!tooltip_options_takes_shared_string(Abi::Win64, volatile_after_call));
+      assert!(!tooltip_options_takes_shared_string(
+         Abi::Win64,
+         volatile_after_call
+      ));
+   }
+
+   mod member_fixture {
+      include!("desktop/member_list_fixture.rs");
+   }
+
+   #[test]
+   fn retry_caps_preserve_the_cooldown_and_reject_ambiguous_sites() {
+      use member_fixture::{DELAY, THROTTLE};
+      let mut near = THROTTLE.to_vec();
+      near.splice(
+         ..7,
+         [
+            0x41, 0x83, 0xF8, 2, 0x0F, 0x87, 0x1A, 0, 0, 0, 0x45, 0x85, 0xC0,
+         ],
+      );
+      let mut alt_acc = THROTTLE.to_vec();
+      alt_acc[4] += 1;
+      alt_acc[8] += 1;
+      alt_acc[10] = 0xDB; // xor ebx, ebx
+      alt_acc[18] = 0xDE; // cmovae rbx, rsi
+      alt_acc.splice(19..25, [0x48, 0x81, 0xFB, 0x30, 0x75, 0, 0]);
+      let mut push_pop = DELAY.to_vec();
+      push_pop.splice(5..10, [0x6A, 1, 0x58]);
+      push_pop[4] -= 2;
+      let mut late_tag = DELAY.to_vec();
+      late_tag.splice(5..14, [0x85, 0xC9, 0x74, 0x15, 0xB8, 1, 0, 0, 0]);
+
+      for (cap, code, len, invalid) in [
+         (
+            RetryCap::Throttle,
+            THROTTLE,
+            2,
+            &[(4, 0x1B), (6, 0xC9), (21, 0), (26, 0x92)][..],
+         ),
+         (RetryCap::Throttle, &near, 6, &[]),
+         (RetryCap::Throttle, &alt_acc, 2, &[]),
+         (
+            RetryCap::Delay,
+            DELAY,
+            2,
+            &[(6, 2), (17, 0), (23, 0xC9), (27, 0xC1)][..],
+         ),
+         (RetryCap::Delay, &push_pop, 2, &[]),
+         (RetryCap::Delay, &late_tag, 2, &[]),
+      ] {
+         let decode = |bytes: &[u8]| decode_retry_cap(bytes, 0x1000, cap);
+         let addr = if len == 6 { 0x1004 } else { 0x1003 };
+         assert_eq!(decode(code), Some(CodePatch { addr, len }));
+         for &(at, byte) in invalid {
+            let mut bad = code.to_vec();
+            bad[at] = byte;
+            assert_eq!(decode(&bad), None, "byte {at}");
+         }
+         assert_eq!(decode(&[code, code].concat()), None);
+         assert_eq!(decode(&code[..4]), None);
+      }
+      let mut self_sub = THROTTLE.to_vec();
+      self_sub[13] = 0x41; // sub rax, [rcx+8]
+      self_sub[18] = 0xC0; // cmovae rax, rax
+      assert_eq!(
+         decode_retry_cap(&self_sub, 0x1000, RetryCap::Throttle),
+         None
+      );
+   }
+
+   #[test]
+   fn anchor_clear_requires_the_same_live_byte() {
+      use member_fixture::{ANCHORED_CHECK, CLEAR};
+      let wide: &[u8] = &[
+         0x0F, 0xB6, 0xA8, 0xC0, 0, 0, 0, 0xC6, 0x80, 0xC0, 0, 0, 0, 0, 0xC3,
+      ];
+      let byte_mov: &[u8] = &[0x8A, 0x5F, 0x48, 0xC6, 0x47, 0x48, 0, 0xC3];
+      for (bytes, offset, width, field) in [
+         (CLEAR, 4usize, 4u8, 0x48usize),
+         (wide, 7, 7, 0xC0),
+         (byte_mov, 3, 4, 0x48),
+      ] {
+         assert_eq!(
+            decode_clear_anchored(bytes, 0x1234),
+            Some((
+               CodePatch {
+                  addr: 0x1234 + offset,
+                  len: width
+               },
+               field
+            ))
+         );
+      }
+      for edits in [
+         &[(6, 0x49)][..],
+         &[(5, 0x41)],
+         &[(7, 1)],
+         &[(2, 0x5D), (5, 0x45)],
+         &[(2, 0x7F)],
+      ] {
+         let mut bad = CLEAR.to_vec();
+         for &(at, byte) in edits {
+            bad[at] = byte;
+         }
+         assert_eq!(decode_clear_anchored(&bad, 0), None, "{edits:?}");
+      }
+      assert_eq!(decode_clear_anchored(&CLEAR.repeat(2), 0), None);
+
+      // Anchored re-check requires the exact decoded offset and matching abort targets.
+      assert_eq!(
+         decode_anchored_check(ANCHORED_CHECK, 0x2000, 0x48),
+         Some(CodePatch {
+            addr: 0x200F,
+            len: 6
+         })
+      );
+      assert_eq!(decode_anchored_check(ANCHORED_CHECK, 0x2000, 0x49), None);
+      assert_eq!(decode_anchored_check(ANCHORED_CHECK, 0x2000, 0), None);
+      // Win64 style reload between `test rax, rax` and `je abort`.
+      let win_recheck: &[u8] = &[
+         0x48, 0x85, 0xC0, 0x48, 0x8B, 0x4D, 0x10, 0x74, 0x12, // test; mov rcx,[rbp+10]; je
+         0x48, 0x39, 0x50, 0x10, 0x75, 0x0C, // cmp [rax+10], rdx; jne
+         0x80, 0x78, 0x48, 0, 0x0F, 0x85, 2, 0, 0, 0, // cmp byte [rax+48], 0; jne
+         0xB0, 1, 0xC3,
+      ];
+      assert_eq!(
+         decode_anchored_check(win_recheck, 0x3000, 0x48),
+         Some(CodePatch {
+            addr: 0x3013,
+            len: 6
+         })
+      );
+      for &(at, byte) in &[
+         (4, 0x10),  // je to different target
+         (10, 0x0A), // rev jne to different target
+         (14, 1),    // cmp != 0
+         (8, 0x48),  // rev offset collides with anchored offset
+      ] {
+         let mut bad = ANCHORED_CHECK.to_vec();
+         bad[at] = byte;
+         assert_eq!(decode_anchored_check(&bad, 0x2000, 0x48), None, "byte {at}");
+      }
+      assert_eq!(
+         decode_anchored_check(&ANCHORED_CHECK.repeat(2), 0x2000, 0x48),
+         None
+      );
+
+      for (code, valid) in [
+         (&[0x90, 0x89, 0xC5, 0x3C, 2][..], true),
+         (&[0x40, 0x88, 0xC5, 0x40, 0x80, 0xFD, 2], true),
+         (&[0x0F, 0xB6, 0xE8, 0x40, 0x80, 0xFD, 2], true),
+         (&[0x88, 0xC4, 0x80, 0xFC, 2], false),
+         (&[0x31, 0xC0, 0x3C, 2], false),
+         (&[0x80, 0xFC, 2], false),
+      ] {
+         assert_eq!(tests_clear_result(&decoded(code, 0)), valid);
+      }
+   }
+
+   #[test]
+   fn range_check_requires_the_complete_host_abi() {
+      use member_fixture::WIN_CHECK;
+      let sysv: &[u8] = &[
+         0x53, 0x48, 0x89, 0xD0, 0x48, 0x8B, 0x57, 0x50, // end and total length
+         0x48, 0x83, 0xFA, 1, 0x48, 0x83, 0xD2, 0xFF, 0x48, 0x39, 0xC2, 0x48, 0x0F, 0x43, 0xD0,
+         0x48, 0x89, 0xD3, 0x48, 0x29, 0xF3, 0x73, 4, 0x31, 0xC0, 0xEB, 0x13, 0x48, 0x83, 0xC7,
+         0x28, 0xFF, 0x15, 0, 0x10, 0, 0, // runs and GOT call
+         0x48, 0x01, 0xC0, 0x48, 0x39, 0xD8, 0x0F, 0x96, 0xC0, 0x5B, 0xC3,
+      ];
+      let mut swapped = sysv.to_vec();
+      swapped[18] = 0xD0; // cmp rax, rdx
+      swapped[21] = 0x42; // cmovb rdx, rax
+      swapped[50] = 0xC3; // cmp rbx, rax
+      swapped[52] = 0x93; // setae al
+      for (abi, wrong, body, total, runs) in [
+         (Abi::SysV, Abi::Win64, sysv, 0x50, 0x28),
+         (Abi::SysV, Abi::Win64, swapped.as_slice(), 0x50, 0x28),
+         (Abi::Win64, Abi::SysV, WIN_CHECK, 0x48, 0x30),
+      ] {
+         let decode =
+            |abi, code: &[u8]| decode_incomplete_check(abi, code, 0x1000, |_, _, _| Some(0x2000));
+         assert_eq!(
+            decode(abi, body),
+            Some(IncompleteRangeCheck {
+               func: 0x1000,
+               total_len_offset: total,
+               runs_offset: runs,
+               count_populated: 0x2000
+            })
+         );
+         assert_eq!(decode(wrong, body), None);
+         for end in 0..body.len() {
+            assert_eq!(decode(abi, &body[..end]), None, "cut at {end}");
+         }
+         assert_eq!(decode_incomplete_check(abi, body, 0, |_, _, _| None), None);
+         assert_eq!(
+            decode_incomplete_check(abi, body, usize::MAX - 2, |_, _, _| Some(0x2000)),
+            None
+         );
+      }
+      let mut inner_got = sysv.to_vec();
+      inner_got[41..45].copy_from_slice(&(-35i32).to_le_bytes());
+      assert_eq!(
+         decode_incomplete_check(Abi::SysV, &inner_got, 0x1000, |_, _, _| Some(0x2000)),
+         None
+      );
+      for (at, val) in [
+         (38, 0x50),
+         (38, 0x4F),
+         (52, 0x92),
+         (46, 0x29),
+         (30, 0xE2),
+         (6, 0x56),
+      ] {
+         let mut bad = sysv.to_vec();
+         bad[at] = val;
+         assert!(
+            decode_incomplete_check(Abi::SysV, &bad, 0, |_, _, _| Some(1)).is_none(),
+            "byte {at}"
+         );
+      }
+   }
+
+   fn build_member_list_image(
+      base: usize,
+      code_addr: usize,
+      funcs: &[(usize, &[u8])],
+   ) -> Image<'static> {
+      use phoenix_hook::image::Segment;
+      let mut code = vec![0xCCu8; 0x200];
+      let mut data = vec![0u8; 0x100];
+      for (i, &(offset, body)) in funcs.iter().enumerate() {
+         code[offset..offset + body.len()].copy_from_slice(body);
+         let row = i * 12;
+         let rva = u32::try_from((code_addr - base) + offset).unwrap();
+         data[row..row + 4].copy_from_slice(&rva.to_le_bytes());
+         data[row + 4..row + 8]
+            .copy_from_slice(&(rva + u32::try_from(body.len()).unwrap()).to_le_bytes());
+      }
+      Image {
+         path: String::new(),
+         build_id: None,
+         segments: vec![
+            Segment {
+               addr: code_addr,
+               bytes: code.into(),
+               executable: true,
+               writable: false,
+            },
+            Segment {
+               addr: base + 0x2000,
+               bytes: data.into(),
+               executable: false,
+               writable: false,
+            },
+         ],
+         eh_frame_hdr: None,
+         arm_exidx: None,
+         pdata: Some((base, base + 0x2000, funcs.len() * 12)),
+         pointer_width: 8,
+      }
+   }
+
+   #[test]
+   fn member_list_matches_rejects_unaligned_and_overlapping_bounds() {
+      use member_fixture::{ANCHORED_CHECK, CLEAR, DELAY, THROTTLE, WIN_CHECK};
+      let base = 0x1000_0000usize;
+      let funcs = [
+         (0x20usize, THROTTLE),
+         (0x50, DELAY),
+         (0x80, CLEAR),
+         (0xA0, WIN_CHECK),
+         (0xE0, &[0xC3][..]),
+         (0x100, ANCHORED_CHECK),
+      ];
+      let valid = build_member_list_image(base, base + 0x1000, &funcs);
+      let sites = MemberListResync {
+         throttle_cap: CodePatch {
+            addr: base + 0x1023,
+            len: 2,
+         },
+         delay_cap: CodePatch {
+            addr: base + 0x1053,
+            len: 2,
+         },
+         clear_anchored: CodePatch {
+            addr: base + 0x1084,
+            len: 4,
+         },
+         anchored_check: CodePatch {
+            addr: base + 0x110F,
+            len: 6,
+         },
+         incomplete_check: IncompleteRangeCheck {
+            func: base + 0x10A0,
+            total_len_offset: 0x48,
+            runs_offset: 0x30,
+            count_populated: base + 0x10E0,
+         },
+      };
+      assert!(sites.matches(&valid));
+
+      // Segment starting mid-word leaves the containing 8-byte word unmapped.
+      let unaligned = build_member_list_image(
+         base,
+         base + 0x1004,
+         &[
+            (0x00, THROTTLE),
+            (0x50, DELAY),
+            (0x80, CLEAR),
+            (0xA0, WIN_CHECK),
+            (0xE0, &[0xC3][..]),
+            (0x100, ANCHORED_CHECK),
+         ],
+      );
+      let mut edge_sites = sites;
+      edge_sites.throttle_cap.addr = base + 0x1007;
+      edge_sites.delay_cap.addr = base + 0x1057;
+      edge_sites.clear_anchored.addr = base + 0x1088;
+      edge_sites.anchored_check.addr = base + 0x1113;
+      edge_sites.incomplete_check.func = base + 0x10A4;
+      edge_sites.incomplete_check.count_populated = base + 0x10E4;
+      assert!(!edge_sites.matches(&unaligned));
+
+      let mut overflow_sites = sites;
+      overflow_sites.throttle_cap.addr = usize::MAX;
+      assert!(!overflow_sites.matches(&valid));
+
+      let mut dup_sites = sites;
+      dup_sites.delay_cap = sites.throttle_cap;
+      assert!(!dup_sites.matches(&valid));
+
+      assert!(!patch_words_mapped(&valid, base + 0x1020, 0));
+      assert!(!patch_words_mapped(&valid, usize::MAX - 1, 4));
+      assert!(!patch_words_mapped(&valid, base + 0x11FC, 8));
+      assert!(patch_words_mapped(&valid, base + 0x11F8, 8));
+
+      let high_call = decoded(&[0xE8, 0, 0, 0, 0], usize::MAX - 4);
+      assert_eq!(
+         member_call(&valid, &[0xE8, 0, 0, 0, 0], usize::MAX - 4, &high_call[0]),
+         None
+      );
    }
 }

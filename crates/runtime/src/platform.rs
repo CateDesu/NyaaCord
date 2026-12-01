@@ -70,6 +70,16 @@ pub trait Platform: Sync {
    /// Runs first in every gateway handler call, with the store it received.
    fn gateway(&self, store: *mut c_void);
 
+   /// Runs after Phoenix accepts an event, with access to the same store reducer context.
+   fn gateway_applied(
+      &self,
+      _store: *mut c_void,
+      _name: &str,
+      _data: &str,
+      _dispatch: &mut dyn FnMut(phoenix_sigs::registry::EventId, &str) -> bool,
+   ) {
+   }
+
    /// A plugin hook changed the text of a message from `original` to `shown`.
    fn rewritten(&self, _original: String, _shown: String) {}
 

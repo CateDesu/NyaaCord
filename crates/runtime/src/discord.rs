@@ -166,11 +166,18 @@ struct Session {
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
+static AUTHORIZATION_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Monotonic counter bumped whenever the captured Discord API session changes.
 #[must_use]
 pub fn session_generation() -> u64 {
    SESSION_GEN.load(Ordering::Acquire)
+}
+
+/// Changes when the API origin or the captured authorization changes.
+#[must_use]
+pub fn authorization_generation() -> u64 {
+   AUTHORIZATION_GEN.load(Ordering::Acquire)
 }
 
 /// A request whose response `onResponse` hooks wait for.
@@ -261,19 +268,19 @@ pub fn record_session_refs<'a>(
    let Some(base) = api_base(url) else {
       return;
    };
-   let mut has_auth = false;
+   let mut authorization = None;
    let mut filtered_count = 0usize;
-   for (name, _) in headers.clone() {
+   for (name, value) in headers.clone() {
       if !is_per_request_header(name) {
          filtered_count += 1;
          if name.eq_ignore_ascii_case("authorization") {
-            has_auth = true;
+            authorization = Some(value);
          }
       }
    }
-   if !has_auth {
+   let Some(authorization) = authorization else {
       return;
-   }
+   };
    let mut session = SESSION.lock().unwrap_or_else(PoisonError::into_inner);
    if let Some(existing) = session.as_ref()
       && existing.base == base
@@ -284,6 +291,12 @@ pub fn record_session_refs<'a>(
    if session.is_none() {
       log::info!("discord: API session found at {base}");
    }
+   let authorization_changed = session.as_ref().is_none_or(|existing| {
+      existing.base != base
+         || !existing.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("authorization") && value == authorization
+         })
+   });
    let owned = headers
       .into_iter()
       .filter(|(name, _)| !is_per_request_header(name))
@@ -294,6 +307,9 @@ pub fn record_session_refs<'a>(
       headers: owned,
    });
    SESSION_GEN.fetch_add(1, Ordering::AcqRel);
+   if authorization_changed {
+      AUTHORIZATION_GEN.fetch_add(1, Ordering::AcqRel);
+   }
    drop(session);
 }
 
@@ -489,6 +505,22 @@ pub fn session_request(
    path: &str,
    headers: Vec<(String, String)>,
 ) -> Result<(String, Vec<(String, String)>), DiscordError> {
+   session_request_with(path, headers, None)
+}
+
+/// Takes a request snapshot for the expected authorization under the session lock.
+pub fn session_request_at(
+   path: &str,
+   generation: u64,
+) -> Result<(String, Vec<(String, String)>), DiscordError> {
+   session_request_with(path, Vec::new(), Some(generation))
+}
+
+fn session_request_with(
+   path: &str,
+   headers: Vec<(String, String)>,
+   generation: Option<u64>,
+) -> Result<(String, Vec<(String, String)>), DiscordError> {
    if !path.starts_with('/') {
       return Err(DiscordError::Path {
          path: path.to_owned(),
@@ -497,11 +529,13 @@ pub fn session_request(
    let Session {
       base,
       headers: mut merged,
-   } = SESSION
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clone()
-      .ok_or(DiscordError::NoSession)?;
+   } = {
+      let session = SESSION.lock().unwrap_or_else(PoisonError::into_inner);
+      if generation.is_some_and(|expected| expected != authorization_generation()) {
+         return Err(DiscordError::NoSession);
+      }
+      session.clone().ok_or(DiscordError::NoSession)?
+   };
    merged.retain(|(name, _)| {
       !headers
          .iter()
@@ -668,6 +702,7 @@ mod tests {
          ("content-length", "12"),
       ];
       record_session_refs(url, initial);
+      let original_authorization = authorization_generation();
       let (base, header_len, first_ptr) = SESSION
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
@@ -698,10 +733,14 @@ mod tests {
          .headers
          .as_ptr();
       assert_eq!(first_ptr, second_ptr);
+      record_session_refs(url, [("authorization", "tok-1"), ("user-agent", "ua-2")]);
+      assert_eq!(authorization_generation(), original_authorization);
+      assert!(session_request_at("/users/@me", original_authorization).is_ok());
 
       // Changed token must update SESSION.
       let updated = [("authorization", "tok-2"), ("user-agent", "ua-1")];
       record_session_refs(url, updated);
+      assert!(session_request_at("/users/@me", original_authorization).is_err());
       let (_, merged) = session_request("/users/@me", Vec::new()).expect("session request");
       assert!(
          merged

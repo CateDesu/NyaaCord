@@ -29,7 +29,7 @@ use phoenix_runtime::{
    discord::{
       Authorization, DiscordError, RequestAction, ResponseBody, api_base, api_path,
       matching_request_hooks, record_session_refs, run_response_hooks_shared, session_request,
-      take_response, track_response, watch_response,
+      session_request_at, take_response, track_response, watch_response,
    },
    fetch::{self, Request, Response},
 };
@@ -2020,10 +2020,25 @@ pub fn send(
    body: Vec<u8>,
 ) -> Result<Response, DiscordError> {
    let (url, merged) = session_request(path, headers)?;
+   send_request(method, path, url, merged, body)
+}
+
+pub fn get_at(path: &str, generation: u64) -> Result<Response, DiscordError> {
+   let (url, headers) = session_request_at(path, generation)?;
+   send_request("GET", path, url, headers, Vec::new())
+}
+
+fn send_request(
+   method: &str,
+   path: &str,
+   url: String,
+   headers: Vec<(String, String)>,
+   body: Vec<u8>,
+) -> Result<Response, DiscordError> {
    let request = Request {
       url,
       method: method.to_owned(),
-      headers: merged,
+      headers,
       body: (!body.is_empty()).then_some(body),
    };
    fetch::send(&request).map_err(|err| DiscordError::Network {

@@ -12,6 +12,7 @@ mod emoji;
 mod fetch;
 mod gpui;
 mod js;
+mod member_list;
 mod message;
 mod modal;
 mod os;
@@ -94,7 +95,11 @@ impl Drop for StartupCleanup {
 /// reading the gateway registry and HTTP vtables once started, so hooks swapped
 /// later from [`start`]'s thread never run. [`start`] picks up what this
 /// hooked.
-pub fn prepare() -> Result<(), Error> {
+///
+/// # Safety
+///
+/// Call from the loader before other threads can execute or read the host code being patched.
+pub unsafe fn prepare() -> Result<(), Error> {
    phoenix_runtime::set_platform(&Desktop);
    let image = phoenix_runtime::target()?;
    let cache_path = sigs_cache::default_cache_path();
@@ -111,6 +116,7 @@ pub fn prepare() -> Result<(), Error> {
          cached
       },
    );
+   let member_list = pre_sigs.member_list_resync;
    let pre_gpui = pre_sigs.gpui;
    let pre_composer = pre_sigs.composer;
    let pre_gift = pre_sigs.composer_gift;
@@ -135,11 +141,15 @@ pub fn prepare() -> Result<(), Error> {
    badges::install(&image);
    emoji::install(&image);
    typing::install(&image);
+   // SAFETY: target returned the live host image and the caller guarantees startup exclusivity.
+   unsafe { member_list::install(&image, member_list) };
    <os::Os as os::DesktopOs>::install(&image);
    let registry = phoenix_runtime::hook(&image);
    if registry.is_ok() {
       discord::install(&image);
       accessories::install_optimistic_delete(&image);
+      // SAFETY: the host has not started and the hook resolves the native calling convention.
+      unsafe { member_list::metadata::install(&image) };
    }
    window_title::install(&image);
    tray::install(&image);
@@ -296,6 +306,17 @@ impl Platform for Desktop {
       // SAFETY: every registry handler takes the store state first, and this
       // runs inside one.
       unsafe { staff::apply(store) };
+   }
+
+   fn gateway_applied(
+      &self,
+      store: *mut c_void,
+      name: &str,
+      data: &str,
+      dispatch: &mut dyn FnMut(phoenix_sigs::registry::EventId, &str) -> bool,
+   ) {
+      // SAFETY: the gateway supplies the live store under its reducer guard.
+      unsafe { member_list::metadata::gateway_applied(store.cast(), name, data, dispatch) };
    }
 
    fn started(&self, _first_run: bool, _plugins: &[String]) {
