@@ -3,28 +3,64 @@
 use std::{
    env,
    ffi::OsStr,
-   fs::{self, File, OpenOptions, Permissions},
-   io::{self, Read, Seek, SeekFrom, Write},
+   fs::{
+      self,
+      File,
+      OpenOptions,
+      Permissions,
+   },
+   io::{
+      self,
+      Read,
+      Seek,
+      SeekFrom,
+      Write,
+   },
    os::unix::{
       ffi::OsStrExt,
-      fs::{OpenOptionsExt, PermissionsExt},
+      fs::{
+         MetadataExt,
+         OpenOptionsExt,
+         PermissionsExt,
+      },
+      io::AsRawFd,
       process::CommandExt,
    },
-   path::{Component, Path, PathBuf},
-   process::{Command, Stdio},
-   sync::atomic::{AtomicU64, Ordering},
+   path::{
+      Component,
+      Path,
+      PathBuf,
+   },
+   process::{
+      Command,
+      Stdio,
+   },
+   sync::atomic::{
+      AtomicU64,
+      Ordering,
+   },
    thread,
-   time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+   time::{
+      Duration,
+      Instant,
+      SystemTime,
+      UNIX_EPOCH,
+   },
 };
 
 use crate::{
-   ApplyOutcome, Error,
-   github::{Config, ReleaseInfo},
-   http, sha256,
+   ApplyOutcome,
+   Error,
+   github::{
+      Config,
+      ReleaseInfo,
+   },
+   http,
+   sha256,
 };
 
 pub const MAX_APPIMAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const OFFSET_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CAPTURE_BYTES: u64 = 4096;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -317,8 +353,24 @@ fn kill_child_group(child: &mut std::process::Child) {
    let _ = child.wait();
 }
 
-fn join_pipe(handle: Option<thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
-   handle.and_then(|h| h.join().ok()).unwrap_or_default()
+fn drain_pipe(
+   pipe: Option<&mut (impl AsRawFd + Read)>,
+   bytes: &mut Vec<u8>,
+   limit: u64,
+) -> io::Result<bool> {
+   let pipe = pipe.ok_or_else(|| io::Error::other("missing output pipe"))?;
+   let mut available = 0_i32;
+   // A helper can inherit the pipe and keep it open after the runtime exits.
+   // SAFETY: the descriptor is live and FIONREAD writes a single integer.
+   if unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &raw mut available) } < 0 {
+      return Err(io::Error::last_os_error());
+   }
+   let count = u64::try_from(available).unwrap_or_default();
+   let mut pending = pipe.take(count);
+   let remaining = limit.saturating_sub(bytes.len() as u64);
+   (&mut pending).take(remaining).read_to_end(bytes)?;
+   io::copy(&mut pending, &mut io::sink())?;
+   Ok(count != 0)
 }
 
 fn parse_offset_output(
@@ -361,19 +413,35 @@ fn parse_offset_output(
 }
 
 fn query_appimage_offset(path: &Path) -> Result<u64, Error> {
+   let (status, stdout, stderr) = run_appimage_probe(path, "--appimage-offset", false)?;
+   parse_offset_output(path, status, stdout, &stderr)
+}
+
+fn run_appimage_probe(
+   path: &Path,
+   arg: &str,
+   extract_and_run: bool,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), Error> {
    let exec_path = absolutize(path)?;
    let mut cmd = Command::new(&exec_path);
-   cmd.arg("--appimage-offset")
+   cmd.arg(arg)
       .env_remove("LD_PRELOAD")
       .env_remove("APPIMAGE")
       .env_remove("APPDIR")
       .env_remove("OWD")
       .env_remove("ARGV0")
       .env_remove("NYAACORD_APPDIR")
-      .env_remove("APPIMAGE_EXTRACT_AND_RUN")
+      .env_remove("NYAACORD_VERSION")
+      .env_remove("NYAACORD_ICON")
+      .env("NYAACORD_AUTO_UPDATE", "0")
       .stdin(Stdio::null())
       .stdout(Stdio::piped())
       .stderr(Stdio::piped());
+   if arg == "--appimage-offset" {
+      cmd.env_remove("APPIMAGE_EXTRACT_AND_RUN");
+   } else if extract_and_run {
+      cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+   }
 
    // SAFETY: `setpgid` is async signal safe per POSIX.
    unsafe {
@@ -390,68 +458,96 @@ fn query_appimage_offset(path: &Path) -> Result<u64, Error> {
       loop {
          match cmd.spawn() {
             Ok(child) => break child,
-            Err(source)
-               if source.raw_os_error() == Some(libc::ETXTBSY) && attempt < 5 =>
-            {
+            Err(source) if source.raw_os_error() == Some(libc::ETXTBSY) && attempt < 5 => {
                attempt += 1;
                thread::sleep(Duration::from_millis(20));
             },
             Err(source) => {
                return Err(Error::InvalidAppImage {
                   path: path.to_path_buf(),
-                  reason: format!("failed to run --appimage-offset: {source}"),
+                  reason: format!("failed to run {arg}: {source}"),
                });
             },
          }
       }
    };
 
-   let stdout_handle = child.stdout.take().map(|mut pipe| {
-      thread::spawn(move || {
-         let mut buf = Vec::new();
-         let _ = (&mut pipe).take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
-         buf
-      })
-   });
-   let stderr_handle = child.stderr.take().map(|mut pipe| {
-      thread::spawn(move || {
-         let mut buf = Vec::new();
-         let _ = (&mut pipe).take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
-         buf
-      })
-   });
-
    let start = Instant::now();
-   let status = loop {
-      match child.try_wait() {
-         Ok(Some(status)) => break status,
-         Ok(None) => {
-            if start.elapsed() >= OFFSET_TIMEOUT {
-               kill_child_group(&mut child);
-               let _ = join_pipe(stdout_handle);
-               let _ = join_pipe(stderr_handle);
+   let mut stdout = Vec::new();
+   let mut stderr = Vec::new();
+   loop {
+      let result = child.try_wait().and_then(|status| {
+         let out = drain_pipe(child.stdout.as_mut(), &mut stdout, MAX_CAPTURE_BYTES + 1)?;
+         let err = drain_pipe(child.stderr.as_mut(), &mut stderr, MAX_CAPTURE_BYTES)?;
+         Ok((status, out || err))
+      });
+      match result {
+         Ok((status, active)) => {
+            if stdout.len() as u64 > MAX_CAPTURE_BYTES {
+               if status.is_none() {
+                  kill_child_group(&mut child);
+               }
                return Err(Error::InvalidAppImage {
-                  path: path.to_path_buf(),
-                  reason: "--appimage-offset timed out".to_owned(),
+                  path:   path.to_owned(),
+                  reason: format!("{arg} output exceeds {MAX_CAPTURE_BYTES} bytes"),
                });
             }
-            thread::sleep(Duration::from_millis(20));
+            if let Some(status) = status {
+               return Ok((status, stdout, stderr));
+            }
+            if start.elapsed() >= PROBE_TIMEOUT {
+               kill_child_group(&mut child);
+               return Err(Error::InvalidAppImage {
+                  path: path.to_path_buf(),
+                  reason: format!("{arg} timed out"),
+               });
+            }
+            if !active {
+               thread::sleep(Duration::from_millis(10));
+            }
          },
          Err(source) => {
             kill_child_group(&mut child);
-            let _ = join_pipe(stdout_handle);
-            let _ = join_pipe(stderr_handle);
             return Err(Error::InvalidAppImage {
                path: path.to_path_buf(),
-               reason: format!("failed waiting for --appimage-offset: {source}"),
+               reason: format!("failed to read {arg} result: {source}"),
             });
          },
       }
-   };
+   }
+}
 
-   let stdout = join_pipe(stdout_handle);
-   let stderr = join_pipe(stderr_handle);
-   parse_offset_output(path, status, stdout, &stderr)
+fn verify_appimage_header(path: &Path) -> Result<(), Error> {
+   let mut header = [0_u8; 11];
+   {
+      let mut file = File::open(path).map_err(|source| {
+         Error::Io {
+            path: path.to_path_buf(),
+            source,
+         }
+      })?;
+      file.read_exact(&mut header).map_err(|_| {
+         Error::InvalidAppImage {
+            path:   path.to_path_buf(),
+            reason: "file is smaller than AppImage header".to_owned(),
+         }
+      })?;
+   }
+
+   if &header[0..4] != b"\x7fELF" {
+      return Err(Error::InvalidAppImage {
+         path:   path.to_path_buf(),
+         reason: "missing ELF magic".to_owned(),
+      });
+   }
+   if &header[8..11] != b"AI\x02" {
+      return Err(Error::InvalidAppImage {
+         path:   path.to_path_buf(),
+         reason: "missing AppImage type 2 magic".to_owned(),
+      });
+   }
+
+   Ok(())
 }
 
 /// Verifies an `AppImage` file header, optional size and SHA 256, runtime offset,
@@ -488,32 +584,7 @@ pub fn verify_appimage(
       });
    }
 
-   let mut header = [0_u8; 11];
-   {
-      let mut file = File::open(path).map_err(|source| Error::Io {
-         path: path.to_path_buf(),
-         source,
-      })?;
-      file
-         .read_exact(&mut header)
-         .map_err(|_| Error::InvalidAppImage {
-            path: path.to_path_buf(),
-            reason: "file is smaller than AppImage header".to_owned(),
-         })?;
-   }
-
-   if &header[0..4] != b"\x7fELF" {
-      return Err(Error::InvalidAppImage {
-         path: path.to_path_buf(),
-         reason: "missing ELF magic".to_owned(),
-      });
-   }
-   if &header[8..11] != b"AI\x02" {
-      return Err(Error::InvalidAppImage {
-         path: path.to_path_buf(),
-         reason: "missing AppImage type 2 magic".to_owned(),
-      });
-   }
+   verify_appimage_header(path)?;
 
    if let Some(expected_raw) = expected_sha256 {
       let expected = sha256::normalize_hex(expected_raw).ok_or_else(|| Error::InvalidChecksum {
@@ -592,6 +663,158 @@ fn probe_writable(parent: &Path, name: &str, target: &Path) -> Result<(), Error>
    })
 }
 
+fn lock_directory(parent: &Path) -> Result<File, Error> {
+   File::open(parent)
+      .and_then(|dir| {
+         dir.lock()?;
+         Ok(dir)
+      })
+      .map_err(|source| Error::Io {
+         path: parent.to_owned(),
+         source,
+      })
+}
+
+fn installed_file(target: &Path) -> Result<Option<fs::Metadata>, Error> {
+   match fs::metadata(target) {
+      Ok(meta) => Ok(Some(meta)),
+      Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+      Err(source) => Err(Error::Io {
+         path: target.to_owned(),
+         source,
+      }),
+   }
+}
+
+fn launch_identity(meta: &fs::Metadata) -> String {
+   format!("{}:{}:{}", meta.dev(), meta.ino(), meta.mtime())
+}
+
+pub enum CheckedAppImageUpdate {
+   AlreadyInstalled(String),
+   Installed(InstalledAppImage),
+}
+
+/// Keeps publication serialized while the caller updates the version stamp and
+/// prepares a relaunch.
+pub struct InstalledAppImage {
+   pub outcome: ApplyOutcome,
+   _directory:  File,
+}
+
+fn parse_installed_version_probe(
+   status: std::process::ExitStatus,
+   stdout: &[u8],
+) -> Option<String> {
+   status
+      .success()
+      .then(|| std::str::from_utf8(stdout).ok())
+      .flatten()
+      .and_then(crate::pe::parse_version_output)
+}
+
+fn query_installed_version(path: &Path) -> Result<String, Error> {
+   verify_appimage_header(path)?;
+   let (status, stdout, _) = run_appimage_probe(path, "--version", false)?;
+   if let Some(version) = parse_installed_version_probe(status, &stdout) {
+      return Ok(version);
+   }
+   // Systems without libfuse2 can still execute extracted AppImages.
+   if env::var_os("APPIMAGE_EXTRACT_AND_RUN").as_deref() != Some(OsStr::new("1"))
+      && let Ok((status, stdout, _)) = run_appimage_probe(path, "--version", true)
+      && let Some(version) = parse_installed_version_probe(status, &stdout)
+   {
+      return Ok(version);
+   }
+   Err(Error::InvalidAppImage {
+      path:   path.to_owned(),
+      reason: "could not read the installed NyaaCord version".to_owned(),
+   })
+}
+
+fn is_same_path(left: &Path, right: &Path) -> bool {
+   left == right
+      || fs::canonicalize(left)
+         .ok()
+         .zip(fs::canonicalize(right).ok())
+         .is_some_and(|(a, b)| a == b)
+}
+
+pub fn sync_managed_version_with(
+   target: &Path,
+   version: &str,
+   managed_env: Option<&Path>,
+   launcher_env: Option<&Path>,
+) -> io::Result<()> {
+   let Some(dir) = target.parent() else {
+      return Ok(());
+   };
+   let matches_managed = managed_env.is_some_and(|managed| is_same_path(target, managed));
+   let is_default_name = target.file_name() == Some(OsStr::new("NyaaCord-x86_64.AppImage"));
+   let launcher_matches = launcher_env
+      .and_then(Path::parent)
+      .is_some_and(|launcher_dir| is_same_path(launcher_dir, dir));
+   let managed = matches_managed
+      || (is_default_name
+         && (launcher_matches || (dir.join("sunbird").exists() && dir.join("version").exists())));
+   if !managed {
+      return Ok(());
+   }
+   let dest = dir.join("version");
+   let tmp = unique_temp_path(dir, "version", "tmp");
+   let write_res = fs::write(&tmp, format!("{version}\n")).and_then(|()| fs::rename(&tmp, &dest));
+   if write_res.is_err() {
+      let _ = fs::remove_file(&tmp);
+   }
+   write_res
+}
+
+/// Updates the managed `version` stamp next to `target` when `target` is the
+/// managed `NyaaCord` `AppImage`.
+pub fn sync_managed_version(target: &Path, version: &str) -> io::Result<()> {
+   let managed = env::var_os("NYAACORD_MANAGED_APPIMAGE")
+      .filter(|value| !value.is_empty())
+      .map(PathBuf::from);
+   let launcher = env::var_os("NYAACORD_LAUNCHER")
+      .filter(|value| !value.is_empty())
+      .map(PathBuf::from);
+   sync_managed_version_with(target, version, managed.as_deref(), launcher.as_deref())
+}
+
+/// Applies a release only if the installed `AppImage` still needs it.
+pub fn apply_update_if_newer(
+   release: &ReleaseInfo,
+   target: &Path,
+   config: &Config,
+   on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<CheckedAppImageUpdate, Error> {
+   if crate::version::parse(&release.version).is_none() {
+      return Err(Error::Json(format!(
+         "invalid release version {:?}",
+         release.version
+      )));
+   }
+   let target = resolve_target_path(target)?;
+   // Take the identity before the version probe so a replacement during either
+   // the probe or the download fails the comparison under the publication lock.
+   let original = installed_file(&target)?;
+   if original.is_some() {
+      let version = query_installed_version(&target)?;
+      if !crate::version::is_newer(&release.version, &version) {
+         return Ok(CheckedAppImageUpdate::AlreadyInstalled(version));
+      }
+   }
+   let (installed, replaced) =
+      apply_update_from(release, target, original.as_ref(), config, on_progress)?;
+   if replaced {
+      Ok(CheckedAppImageUpdate::Installed(installed))
+   } else {
+      Ok(CheckedAppImageUpdate::AlreadyInstalled(
+         installed.outcome.version,
+      ))
+   }
+}
+
 /// Downloads, verifies, backs up, and atomically replaces `target`.
 pub fn apply_update(
    release: &ReleaseInfo,
@@ -600,6 +823,18 @@ pub fn apply_update(
    on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<ApplyOutcome, Error> {
    let target = resolve_target_path(target)?;
+   let original = installed_file(&target)?;
+   let (installed, _) = apply_update_from(release, target, original.as_ref(), config, on_progress)?;
+   Ok(installed.outcome)
+}
+
+fn apply_update_from(
+   release: &ReleaseInfo,
+   target: PathBuf,
+   original: Option<&fs::Metadata>,
+   config: &Config,
+   on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<(InstalledAppImage, bool), Error> {
    let expected_sha =
       sha256::normalize_hex(&release.sha256).ok_or_else(|| Error::InvalidChecksum {
          value: release.sha256.clone(),
@@ -615,6 +850,8 @@ pub fn apply_update(
    }
    ensure_not_mount_path(&target)?;
    probe_writable(&parent, &name, &target)?;
+
+   let identity = |meta: &fs::Metadata| (meta.dev(), meta.ino(), meta.len(), meta.modified().ok());
 
    let (mut file, mut new_guard) = create_unique_temp_file(&parent, &name, "new", 0o755)?;
    let download = {
@@ -652,50 +889,151 @@ pub fn apply_update(
    let expected_size = (release.size > 0).then_some(release.size);
    verify_appimage(new_guard.path(), expected_size, None)?;
 
-   let previous = if fs::symlink_metadata(&target).is_ok() {
-      let prev_path = previous_path(&target);
-      let mut prev_guard = hardlink_or_copy_to_temp(&target, &parent, &name, "prev")?;
-      fs::rename(prev_guard.path(), &prev_path).map_err(|source| Error::Io {
-         path: prev_path.clone(),
-         source,
-      })?;
-      prev_guard.disarm();
-      Some(prev_path)
+   let directory = lock_directory(&parent)?;
+   let installed = installed_file(&target)?;
+   if let Some(meta) = &installed
+      && meta.len() == download.bytes
+      && sha256::sha256_file(&target)? == expected_sha
+   {
+      if meta.permissions().mode() & 0o100 == 0 {
+         fs::set_permissions(&target, Permissions::from_mode(0o755)).map_err(|source| {
+            Error::Io {
+               path: target.clone(),
+               source,
+            }
+         })?;
+      }
+      let prev = previous_path(&target);
+      let outcome = ApplyOutcome {
+         target,
+         previous: prev.is_file().then_some(prev),
+         version: release.version.clone(),
+      };
+      return Ok((
+         InstalledAppImage {
+            outcome,
+            _directory: directory,
+         },
+         false,
+      ));
+   }
+   if installed.as_ref().map(identity) != original.map(identity) {
+      return Err(Error::Io {
+         path: target,
+         source: io::Error::other("installed AppImage changed during download; retry the update"),
+      });
+   }
+
+   let previous = replace_appimage_with_backup(new_guard.path(), &target, installed.is_some())?;
+   new_guard.disarm();
+   sync_dir(&parent);
+
+   let outcome = ApplyOutcome {
+      target,
+      previous,
+      version: release.version.clone(),
+   };
+   Ok((
+      InstalledAppImage {
+         outcome,
+         _directory: directory,
+      },
+      true,
+   ))
+}
+
+fn replace_appimage_with_backup(
+   staged: &Path,
+   target: &Path,
+   had_installed: bool,
+) -> Result<Option<PathBuf>, Error> {
+   let (parent, name) = target_parent_and_name(target)?;
+   let backup = if had_installed {
+      let prev_path = previous_path(target);
+      match fs::symlink_metadata(&prev_path) {
+         Ok(meta) if meta.is_file() => {},
+         Ok(_) => {
+            return Err(Error::InvalidAppImage {
+               path: prev_path,
+               reason: "backup is not a regular file".to_owned(),
+            });
+         },
+         Err(err) if err.kind() == io::ErrorKind::NotFound => {},
+         Err(source) => {
+            return Err(Error::Io {
+               path: prev_path,
+               source,
+            });
+         },
+      }
+      Some((
+         prev_path,
+         hardlink_or_copy_to_temp(target, &parent, &name, "prev")?,
+      ))
    } else {
       None
    };
 
-   fs::rename(new_guard.path(), &target).map_err(|source| Error::Io {
-      path: target.clone(),
+   // Replace target before overwriting the backup so a failed swap keeps the
+   // previous working backup intact.
+   fs::rename(staged, target).map_err(|source| Error::Io {
+      path: target.to_path_buf(),
       source,
    })?;
-   new_guard.disarm();
-   sync_dir(&parent);
 
-   Ok(ApplyOutcome {
-      target,
-      previous,
-      version: release.version.clone(),
-   })
+   let Some((prev_path, prev_guard)) = backup else {
+      return Ok(None);
+   };
+   if let Err(source) = fs::rename(prev_guard.path(), &prev_path) {
+      let _ = fs::rename(prev_guard.path(), target);
+      return Err(Error::Io {
+         path: prev_path,
+         source,
+      });
+   }
+   // Keep prev_guard armed so drop removes it if same-inode rename left it.
+   Ok(Some(prev_path))
 }
 
 /// Restores `target` from its `.previous` backup after verifying the backup.
 pub fn rollback(target: &Path) -> Result<PathBuf, Error> {
    let target = resolve_target_path(target)?;
+   let (parent, name) = target_parent_and_name(&target)?;
+   let _lock = lock_directory(&parent)?;
+   // The managed launcher may have waited behind a direct AppImage update after a failed start.
+   if let Some(expected) = env::var_os("NYAACORD_ROLLBACK_IF_CURRENT")
+      && installed_file(&target)?.is_none_or(|meta| expected != OsStr::new(&launch_identity(&meta)))
+   {
+      return Err(Error::Io {
+         path: target,
+         source: io::Error::other("installed AppImage changed since launch"),
+      });
+   }
    let prev = previous_path(&target);
-   if !prev.exists() {
-      return Err(Error::NoPrevious { path: prev });
+   match fs::symlink_metadata(&prev) {
+      Ok(meta) if meta.is_file() => {},
+      Ok(_) => {
+         return Err(Error::InvalidAppImage {
+            path: prev,
+            reason: "backup is not a regular file".to_owned(),
+         });
+      },
+      Err(err) if err.kind() == io::ErrorKind::NotFound => {
+         return Err(Error::NoPrevious { path: prev });
+      },
+      Err(source) => return Err(Error::Io { path: prev, source }),
    }
 
    verify_appimage(&prev, None, None)?;
 
-   let (parent, name) = target_parent_and_name(&target)?;
-   let mut rb_guard = hardlink_or_copy_to_temp(&prev, &parent, &name, "rb")?;
+   let rb_guard = hardlink_or_copy_to_temp(&prev, &parent, &name, "rb")?;
    fs::rename(rb_guard.path(), &target).map_err(|source| Error::Io {
-      path: target,
+      path: target.clone(),
       source,
    })?;
-   rb_guard.disarm();
+   if let Ok(restored_version) = query_installed_version(&target) {
+      let _ = sync_managed_version(&target, &restored_version);
+   }
    sync_dir(&parent);
 
    Ok(prev)
@@ -856,7 +1194,13 @@ fn create_watchdog_script(content: &str) -> Result<PathBuf, Error> {
    ))
 }
 
-fn build_watchdog_script(target_q: &str, prev_q: &str, updater_q: &str, wait_pid: u32) -> String {
+fn build_watchdog_script(
+   target_q: &str,
+   prev_q: &str,
+   updater_q: &str,
+   wait_pid: u32,
+   start_id: &str,
+) -> String {
    // `/proc/<pid>/stat` is checked alongside `kill -0` because a background child
    // that exited stays a zombie until `wait`, and `kill -0` succeeds on zombies.
    format!(
@@ -866,11 +1210,9 @@ TARGET={target_q}
 PREV={prev_q}
 UPDATER={updater_q}
 WAIT_PID={wait_pid}
+START_ID='{start_id}'
 
-cleanup() {{
-   rm -f "$SCRIPT"
-}}
-trap cleanup EXIT INT TERM HUP
+trap 'rm -f "$SCRIPT"' EXIT INT TERM HUP
 
 unset LD_PRELOAD APPIMAGE APPDIR OWD ARGV0 NYAACORD_APPDIR NYAACORD_VERSION NYAACORD_ICON NYAACORD_NO_RELAUNCH
 
@@ -915,6 +1257,28 @@ if [ "$WAIT_PID" -gt 1 ]; then
    done
 fi
 
+DIR=$(dirname "$TARGET")
+
+restore_previous() (
+   exec 8<"$DIR" || exit 1
+   if command -v flock >/dev/null 2>&1; then
+      flock 8 || exit 1
+   else
+      python3 -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX)' || exit 1
+   fi
+   [ "$(stat -Lc '%d:%i:%Y' "$TARGET")" = "$START_ID" ] || exit 1
+   [ ! "$TARGET" -ef "$PREV" ] || exit 1
+   verify_prev "$PREV" 8<&- || exit 1
+   TMP=$(mktemp -d "$DIR/.nyaacord-rollback.XXXXXX") || exit 1
+   trap 'rm -rf "$TMP"' EXIT
+   ln "$PREV" "$TMP/image" 2>/dev/null || cp "$PREV" "$TMP/image" || exit 1
+   chmod 0755 "$TMP/image" && mv -fT "$TMP/image" "$TARGET" || exit 1
+   if [ -f "$DIR/version" ] && {{ {{ [ -n "${{NYAACORD_MANAGED_APPIMAGE:-}}" ] && [ "$TARGET" -ef "$NYAACORD_MANAGED_APPIMAGE" ]; }} || {{ [ "$(basename "$TARGET")" = "NyaaCord-x86_64.AppImage" ] && [ -e "$DIR/sunbird" ]; }}; }}; then
+      OLD_VER=$(NYAACORD_AUTO_UPDATE=0 "$TARGET" --version 8<&- 2>/dev/null | sed -n 's/^Nyaa[Cc]ord //p' | head -n 1 | tr -d '\r' | sed 's/^[vV]//' || true)
+      [ -n "$OLD_VER" ] && printf '%s\n' "$OLD_VER" > "$TMP/version" && mv -f "$TMP/version" "$DIR/version" || true
+   fi
+)
+
 sleep 0.2
 NYAACORD_AUTO_UPDATE=0 "$TARGET" </dev/null >/dev/null 2>&1 &
 NEW_PID=$!
@@ -926,30 +1290,15 @@ while [ "$j" -lt 8 ]; do
       wait "$NEW_PID"
       STATUS=$?
       if [ "$STATUS" -ne 0 ] && [ -n "$PREV" ] && [ -f "$PREV" ]; then
-         if verify_prev "$PREV"; then
-            DIR=$(dirname "$TARGET")
-            NAME=$(basename "$TARGET")
-            STAMP=$(date +%s 2>/dev/null || echo 0)
-            TMP="$DIR/.${{NAME}}.rb.$$.$STAMP"
-            rm -f "$TMP"
-            if (ln "$PREV" "$TMP" 2>/dev/null || cp -f "$PREV" "$TMP") && chmod 0755 "$TMP" && mv -f "$TMP" "$TARGET"; then
-               if [ -f "$DIR/version" ]; then
-                  OLD_VER=$(NYAACORD_AUTO_UPDATE=0 "$TARGET" --version 2>/dev/null | sed -n 's/^Nyaa[Cc]ord //p' | head -n 1 | tr -d '\r' | sed 's/^[vV]//' || true)
-                  if [ -n "$OLD_VER" ]; then
-                     printf '%s\n' "$OLD_VER" > "$DIR/version" || true
-                  fi
+         if restore_previous; then
+            if command -v notify-send >/dev/null 2>&1; then
+               if [ -f "$DIR/nyaacord.png" ]; then
+                  notify-send --app-name=NyaaCord --hint=string:desktop-entry:com.discord.libdiscord -i "$DIR/nyaacord.png" -- "NyaaCord update rolled back" "The updated AppImage exited early and the previous version was restored." >/dev/null 2>&1 || true
+               else
+                  notify-send --app-name=NyaaCord --hint=string:desktop-entry:com.discord.libdiscord -- "NyaaCord update rolled back" "The updated AppImage exited early and the previous version was restored." >/dev/null 2>&1 || true
                fi
-               if command -v notify-send >/dev/null 2>&1; then
-                  if [ -f "$DIR/nyaacord.png" ]; then
-                     notify-send --app-name=NyaaCord --hint=string:desktop-entry:com.discord.libdiscord -i "$DIR/nyaacord.png" -- "NyaaCord update rolled back" "The updated AppImage exited early and the previous version was restored." >/dev/null 2>&1 || true
-                  else
-                     notify-send --app-name=NyaaCord --hint=string:desktop-entry:com.discord.libdiscord -- "NyaaCord update rolled back" "The updated AppImage exited early and the previous version was restored." >/dev/null 2>&1 || true
-                  fi
-               fi
-               NYAACORD_AUTO_UPDATE=0 "$TARGET" </dev/null >/dev/null 2>&1 &
-            else
-               rm -f "$TMP"
             fi
+            NYAACORD_AUTO_UPDATE=0 "$TARGET" </dev/null >/dev/null 2>&1 &
          fi
       fi
       exit 0
@@ -969,9 +1318,7 @@ pub fn spawn_relaunch_watchdog(
    previous: Option<&Path>,
    wait_pid: u32,
 ) -> Result<(), Error> {
-   ensure_not_mount_path(target)?;
-   let target_abs = absolutize(target)?;
-   ensure_not_mount_path(&target_abs)?;
+   let target_abs = resolve_target_path(target)?;
    let target_q = sh_quote(&target_abs)?;
    let prev_q = match previous {
       Some(p) => sh_quote(&absolutize(p)?)?,
@@ -982,7 +1329,17 @@ pub fn spawn_relaunch_watchdog(
       None => "''".to_owned(),
    };
 
-   let script = build_watchdog_script(&target_q, &prev_q, &updater_q, wait_pid);
+   let metadata = fs::metadata(&target_abs).map_err(|source| Error::Io {
+      path: target_abs.clone(),
+      source,
+   })?;
+   let script = build_watchdog_script(
+      &target_q,
+      &prev_q,
+      &updater_q,
+      wait_pid,
+      &launch_identity(&metadata),
+   );
    let script_path = create_watchdog_script(&script)?;
 
    let mut cmd = Command::new("/bin/sh");
@@ -1013,6 +1370,35 @@ pub fn spawn_relaunch_watchdog(
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn offset_probe_drains_verbose_runtime_diagnostics() {
+      let path = unique_temp_path(&std::env::temp_dir(), "nyaacord-offset-test", "sh");
+      let guard = TempFileGuard::new(path);
+      std::fs::write(
+         guard.path(),
+         "#!/bin/sh\nhead -c 262144 /dev/zero >&2\nprintf '123\\n'\n",
+      )
+      .unwrap();
+      std::fs::set_permissions(guard.path(), Permissions::from_mode(0o700)).unwrap();
+      assert_eq!(query_appimage_offset(guard.path()).unwrap(), 123);
+
+      std::fs::write(guard.path(), "#!/bin/sh\nhead -c 262144 /dev/zero\n").unwrap();
+      let err = query_appimage_offset(guard.path()).unwrap_err();
+      assert!(err.to_string().contains("output exceeds"));
+   }
+
+   #[test]
+   fn offset_probe_finishes_while_a_helper_still_owns_stdout() {
+      let dir = std::env::temp_dir();
+      let path = unique_temp_path(&dir, "nyaacord-offset-test", "sh");
+      let guard = TempFileGuard::new(path);
+      std::fs::write(guard.path(), "#!/bin/sh\nsleep 3 &\nprintf '123\\n'\n").unwrap();
+      std::fs::set_permissions(guard.path(), Permissions::from_mode(0o700)).unwrap();
+      let started = Instant::now();
+      assert_eq!(query_appimage_offset(guard.path()).unwrap(), 123);
+      assert!(started.elapsed() < Duration::from_secs(2));
+   }
 
    #[test]
    fn previous_path_appends_suffix() {
@@ -1068,8 +1454,45 @@ mod tests {
          "'/tmp/NyaaCord.AppImage.previous'",
          "'/tmp/nyaacord-updater'",
          42,
+         "1:2:3",
       );
       assert!(script.contains("--hint=string:desktop-entry:com.discord.libdiscord"));
       assert!(!script.contains("--hint=string:desktop-entry:sunbird"));
+      assert!(script.contains("mv -f \"$TMP/version\" \"$DIR/version\""));
+      assert!(script.contains("[ -e \"$DIR/sunbird\" ]"));
+   }
+
+   #[test]
+   fn replace_appimage_preserves_backup_on_failed_swap_and_rejects_non_regular_backup() {
+      let dir = env::temp_dir().join(format!("nyaacord-appimage-swap-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&dir);
+      fs::create_dir_all(&dir).expect("create temp dir");
+
+      let target = dir.join("NyaaCord-x86_64.AppImage");
+      let prev = previous_path(&target);
+      let staged = dir.join(".NyaaCord.new");
+      fs::write(&target, b"v2-current").expect("write target");
+      fs::write(&prev, b"v1-backup").expect("write prev");
+
+      // Missing staged file fails the target rename and leaves backup intact.
+      assert!(replace_appimage_with_backup(&staged, &target, true).is_err());
+      assert_eq!(fs::read(&target).expect("target intact"), b"v2-current");
+      assert_eq!(fs::read(&prev).expect("backup intact"), b"v1-backup");
+
+      // A symlink backup is rejected before touching target.
+      fs::write(&staged, b"v3-staged").expect("write staged");
+      fs::remove_file(&prev).expect("remove prev");
+      std::os::unix::fs::symlink(&target, &prev).expect("create symlink prev");
+      assert!(matches!(
+         replace_appimage_with_backup(&staged, &target, true),
+         Err(Error::InvalidAppImage { .. })
+      ));
+      assert!(matches!(
+         rollback(&target),
+         Err(Error::InvalidAppImage { .. })
+      ));
+      assert_eq!(fs::read(&target).expect("target untouched"), b"v2-current");
+
+      let _ = fs::remove_dir_all(&dir);
    }
 }

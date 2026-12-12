@@ -3,17 +3,42 @@
 
 use std::{
    env,
-   io::{self, Write},
+   io::{
+      self,
+      Write,
+   },
    path::PathBuf,
-   time::{Duration, Instant},
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
-use misstep::{OptionExt, ResultExt, bail, ensure};
-#[cfg(unix)]
-use phoenix_updater::spawn_relaunch_watchdog;
+use misstep::{
+   OptionExt,
+   ResultExt,
+   bail,
+   ensure,
+};
 use phoenix_updater::{
-   CheckResult, Config, ReleaseInfo, apply_update, check_latest, fetch_latest, rollback,
-   verify_package, version,
+   CheckResult,
+   Config,
+   ReleaseInfo,
+   apply_update,
+   check_latest,
+   fetch_latest,
+   rollback,
+   verify_package,
+   version,
+};
+#[cfg(unix)]
+use phoenix_updater::{
+   appimage::{
+      CheckedAppImageUpdate,
+      apply_update_if_newer,
+      sync_managed_version,
+   },
+   spawn_relaunch_watchdog,
 };
 use serde::Serialize;
 
@@ -261,17 +286,43 @@ fn cmd_update(args: &mut impl Iterator<Item = std::ffi::OsString>) -> misstep::R
       }
    };
 
-   if !quiet {
-      eprintln!(
-         "Downloading {} ({})...",
-         release.asset_name, release.version
-      );
-   }
-
+   let mut announced = false;
    let mut progress = ProgressBar::new(quiet, release.size);
-   let outcome = apply_update(&release, &target, &config, &mut |done, total| {
+   let mut on_progress = |done: u64, total: Option<u64>| {
+      if !quiet && !announced {
+         announced = true;
+         eprintln!(
+            "Downloading {} ({})...",
+            release.asset_name, release.version
+         );
+      }
       progress.update(done, total);
-   })?;
+   };
+
+   #[cfg(unix)]
+   let outcome = if force {
+      let outcome = apply_update(&release, &target, &config, &mut on_progress)?;
+      let _ = sync_managed_version(&outcome.target, &outcome.version);
+      outcome
+   } else {
+      match apply_update_if_newer(&release, &target, &config, &mut on_progress)? {
+         CheckedAppImageUpdate::AlreadyInstalled(installed) => {
+            if !quiet {
+               println!(
+                  "Up to date (current: {installed}, latest: {})",
+                  release.version
+               );
+            }
+            return Ok(());
+         },
+         CheckedAppImageUpdate::Installed(installed) => {
+            let _ = sync_managed_version(&installed.outcome.target, &installed.outcome.version);
+            installed.outcome
+         },
+      }
+   };
+   #[cfg(not(unix))]
+   let outcome = apply_update(&release, &target, &config, &mut on_progress)?;
    if !quiet {
       if progress.printed {
          eprintln!();

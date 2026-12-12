@@ -7,7 +7,7 @@ use rquickjs::{Ctx, Exception, Function, Object, Value, function::Opt};
 use crate::{
    discord, fetch,
    js::{
-      background::{Settlement, in_background, in_background_interactive, in_background_local},
+      background::{Settlement, in_background_for, in_background_interactive, in_background_local},
       intercept::add_discord_hooks,
       state,
    },
@@ -119,6 +119,7 @@ impl Init {
 /// waits on the network, and returns a promise that settles when it answers.
 pub fn start_fetch<'js>(
    ctx: &Ctx<'js>,
+   plugin: &str,
    url: String,
    init: Option<Object<'js>>,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
@@ -133,7 +134,9 @@ pub fn start_fetch<'js>(
       headers,
       body,
    };
-   in_background(ctx, move || Settlement::Fetch(fetch::send(&request)))
+   in_background_for(ctx, plugin, move || {
+      Settlement::Fetch(fetch::send(&request))
+   })
 }
 
 /// `phoenix.discord`, Discord's API on the app's own client and session.
@@ -143,10 +146,11 @@ pub fn start_fetch<'js>(
 pub fn discord_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
    fn send<'js>(
       ctx: &Ctx<'js>,
+      plugin: &str,
       path: String,
       init: Init,
    ) -> rquickjs::Result<rquickjs::Promise<'js>> {
-      in_background(ctx, move || {
+      in_background_for(ctx, plugin, move || {
          Settlement::Discord(discord::send(
             &init.method,
             &path,
@@ -158,9 +162,10 @@ pub fn discord_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Obj
 
    let object = Object::new(ctx.clone())?;
    add_discord_hooks(ctx, plugin, &object)?;
+   let owner = plugin.to_owned();
    object.set(
       "authorize",
-      Function::new(ctx.clone(), |ctx: Ctx<'js>, options: Object<'js>| {
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
          let client_id = options.get::<_, Option<String>>("clientId")?;
          let redirect_uri = options.get::<_, Option<String>>("redirectUri")?;
          let (Some(client_id), Some(redirect_uri)) = (client_id, redirect_uri) else {
@@ -179,28 +184,33 @@ pub fn discord_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Obj
                .get::<_, Option<String>>("responseType")?
                .unwrap_or_else(|| "code".to_owned()),
          };
-         in_background_interactive(&ctx, move || Settlement::Text(discord::authorize(&request)))
+         in_background_interactive(&ctx, &owner, move || {
+            Settlement::Text(discord::authorize(&request))
+         })
       })?,
    )?;
+   let owner = plugin.to_owned();
    object.set(
       "me",
-      Function::new(ctx.clone(), |ctx: Ctx<'js>| {
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
          let files = state().files_dir();
-         in_background_local(&ctx, move || {
+         in_background_local(&ctx, &owner, move || {
             Settlement::Json(store::database(&files).and_then(|db| store::meta(&db, "me")))
          })
       })?,
    )?;
+   let owner = plugin.to_owned();
    object.set(
       "request",
       Function::new(
          ctx.clone(),
-         |ctx: Ctx<'js>, path: String, init: Opt<Object<'js>>| {
-            send(&ctx, path, Init::read(&ctx, init.0)?)
+         move |ctx: Ctx<'js>, path: String, init: Opt<Object<'js>>| {
+            send(&ctx, &owner, path, Init::read(&ctx, init.0)?)
          },
       )?,
    )?;
    for verb in ["GET", "DELETE"] {
+      let owner = plugin.to_owned();
       object.set(
          verb.to_ascii_lowercase(),
          Function::new(
@@ -208,12 +218,13 @@ pub fn discord_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Obj
             move |ctx: Ctx<'js>, path: String, init: Opt<Object<'js>>| {
                let mut init = Init::read(&ctx, init.0)?;
                verb.clone_into(&mut init.method);
-               send(&ctx, path, init)
+               send(&ctx, &owner, path, init)
             },
          )?,
       )?;
    }
    for verb in ["POST", "PUT", "PATCH"] {
+      let owner = plugin.to_owned();
       object.set(
          verb.to_ascii_lowercase(),
          Function::new(
@@ -224,7 +235,7 @@ pub fn discord_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Obj
                if let Some(body) = body.0 {
                   init.set_body(&ctx, body)?;
                }
-               send(&ctx, path, init)
+               send(&ctx, &owner, path, init)
             },
          )?,
       )?;

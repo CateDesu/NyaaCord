@@ -21,8 +21,5 @@ iced-x86 = { features = [ "block_encoder", "encoder" ], workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
-[target.'cfg(all(target_os = "android", any(target_arch = "aarch64", target_arch = "arm")))'.dependencies]
-sunhook-sys = { workspace = true }
-
 [lints]
 workspace = true

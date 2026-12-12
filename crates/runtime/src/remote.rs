@@ -1,5 +1,4 @@
-//! Localhost-only HTTP debug shell on `127.0.0.1:4242`, for `adb forward
-//! tcp:4242 tcp:4242` on a phone. The platform adds its own endpoints through
+//! Localhost-only HTTP debug shell on `127.0.0.1:4242`. The runtime adds endpoints through
 //! [`crate::Platform::route`].
 //!
 //! Only requests from its own origin, or from outside a browser, get through,
@@ -1094,7 +1093,9 @@ fn plugin_route(method: &str, rest: &str, body: &[u8]) -> Reply {
          let Ok(req) = serde_json::from_slice::<SetRequest>(body) else {
             return err("400 Bad Request", "expected JSON {key, value}");
          };
-         crate::set_setting(name, &req.key, req.value);
+         if !crate::set_setting(name, &req.key, req.value) {
+            return err("400 Bad Request", "unknown setting or invalid value");
+         }
          crate::refresh_settings();
          ok_json(&Done::Saved(&req.key))
       },
@@ -1106,7 +1107,9 @@ fn plugin_route(method: &str, rest: &str, body: &[u8]) -> Reply {
          let Ok(req) = serde_json::from_slice::<PressRequest>(body) else {
             return err("400 Bad Request", "expected JSON {key}");
          };
-         crate::press(name, &req.key);
+         if !crate::engine().is_some_and(|engine| engine.press(name, &req.key)) {
+            return err("400 Bad Request", "unknown button setting");
+         }
          crate::refresh_settings();
          ok_json(&Done::Pressed(&req.key))
       },

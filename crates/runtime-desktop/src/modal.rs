@@ -8,6 +8,7 @@
 //! overlays.
 
 use std::{
+   collections::HashMap,
    ffi::c_void,
    mem::MaybeUninit,
    ops::{Deref, DerefMut},
@@ -95,7 +96,7 @@ pub struct Choice {
 }
 
 impl Choice {
-   const fn new() -> Self {
+   pub(crate) const fn new() -> Self {
       Self {
          picked: Mutex::new(None),
          done: Condvar::new(),
@@ -120,6 +121,13 @@ impl Choice {
          .wait_timeout_while(picked, timeout, |picked| picked.is_none())
          .unwrap_or_else(PoisonError::into_inner);
       *picked
+   }
+
+   pub(crate) fn answer(self: &Arc<Self>, timeout: Duration) -> i32 {
+      self.wait(timeout).unwrap_or_else(|| {
+         dismiss_choice(self);
+         -1
+      })
    }
 }
 
@@ -155,7 +163,7 @@ impl FieldStatus {
 }
 
 /// What a plugin's text, number or secret setting holds.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FieldKind {
    Text,
    Number,
@@ -163,7 +171,22 @@ pub enum FieldKind {
    Secret,
 }
 
-/// A plugin setting edited in the one-line field.
+impl FieldKind {
+   fn value(self, raw: String) -> Result<phoenix_runtime::Chosen, &'static str> {
+      match self {
+         Self::Text | Self::Secret => Ok(phoenix_runtime::Chosen::Text(raw)),
+         Self::Number => raw
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite())
+            .map(phoenix_runtime::Chosen::Number)
+            .ok_or("Enter a number"),
+      }
+   }
+}
+
+/// A plugin setting edited in a native field.
 #[derive(Clone)]
 pub struct SettingField {
    pub plugin: String,
@@ -173,7 +196,7 @@ pub struct SettingField {
    pub kind: FieldKind,
 }
 
-/// The one-line field modal: a plugin URL to install, or a setting.
+/// A plugin URL to install, or a setting to edit.
 #[derive(Clone)]
 struct InstallUrlModal {
    id: u64,
@@ -223,15 +246,26 @@ struct PreparedPageModal {
 
 enum ActiveModal {
    Page {
-      id: u64,
+      id:   u64,
       spec: Arc<PreparedPageModal>,
    },
    Choice {
-      spec: Arc<PreparedPageModal>,
+      id:     u64,
+      spec:   Arc<PreparedPageModal>,
       choice: Arc<Choice>,
    },
    CodeEditor(CodeEditorModal),
    InstallUrl(InstallUrlModal),
+}
+
+impl ActiveModal {
+   const fn id(&self) -> u64 {
+      match self {
+         Self::Page { id, .. } | Self::Choice { id, .. } => *id,
+         Self::CodeEditor(editor) => editor.id,
+         Self::InstallUrl(editor) => editor.id,
+      }
+   }
 }
 
 /// The active modal copied out of the state lock for one render pass. A choose
@@ -407,47 +441,67 @@ static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 static NEXT_PAGE_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_MODAL: LazyLock<Mutex<Option<ActiveModal>>> = LazyLock::new(|| Mutex::new(None));
 
-struct ActiveGuard(MutexGuard<'static, Option<ActiveModal>>);
+struct ActiveGuard {
+   guard:  MutexGuard<'static, Option<ActiveModal>>,
+   before: Option<u64>,
+}
 
 impl Deref for ActiveGuard {
    type Target = Option<ActiveModal>;
 
    fn deref(&self) -> &Self::Target {
-      &self.0
+      &self.guard
    }
 }
 
 impl DerefMut for ActiveGuard {
    fn deref_mut(&mut self) -> &mut Self::Target {
-      &mut self.0
+      &mut self.guard
    }
 }
 
 impl Drop for ActiveGuard {
-   /// `MODAL_OPEN` changes under the same lock, so a close racing an open
-   /// cannot leave a held modal undrawn.
+   /// `MODAL_OPEN` and `IN_SETTINGS` update under the same lock so a close or
+   /// replacement never leaves a new modal hidden under stale Settings state.
    fn drop(&mut self) {
-      MODAL_OPEN.store(self.0.is_some(), Ordering::Release);
+      let after = self.guard.as_ref().map(ActiveModal::id);
+      MODAL_OPEN.store(after.is_some(), Ordering::Release);
+      if after != self.before {
+         IN_SETTINGS.store(false, Ordering::Release);
+      }
    }
 }
 
 fn active_modal() -> ActiveGuard {
-   ActiveGuard(ACTIVE_MODAL.lock().unwrap_or_else(PoisonError::into_inner))
+   let guard = ACTIVE_MODAL.lock().unwrap_or_else(PoisonError::into_inner);
+   let before = guard.as_ref().map(ActiveModal::id);
+   ActiveGuard { guard, before }
 }
 
-/// Main-thread-owned GPUI `Entity<FieldState>` handles, lazily created on first
-/// render when `window` and `app` are live.
-struct FieldEntities {
-   url: Option<RawEntity>,
-   code: Option<RawEntity>,
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum EditorField {
+   Code,
+   Url,
+   Setting(FieldKind),
 }
 
-static FIELD_ENTITIES: LazyLock<Mutex<FieldEntities>> = LazyLock::new(|| {
-   Mutex::new(FieldEntities {
-      url: None,
-      code: None,
-   })
-});
+impl EditorField {
+   const fn multiline(self) -> bool {
+      matches!(self, Self::Code | Self::Setting(FieldKind::Text))
+   }
+
+   const fn placeholder(self) -> &'static str {
+      match self {
+         Self::Code => "// Plugin JavaScript source...",
+         Self::Url => "https://example.com/plugin.js",
+         Self::Setting(FieldKind::Secret) => "Leave empty to clear",
+         Self::Setting(_) => "",
+      }
+   }
+}
+
+static FIELD_ENTITIES: LazyLock<Mutex<HashMap<EditorField, RawEntity>>> =
+   LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Clone)]
 enum ModalAction {
@@ -458,13 +512,17 @@ enum ModalAction {
    SubmitInstallUrl,
 }
 
-static MODAL_ACTIONS: LazyLock<Mutex<Vec<ModalAction>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+type ModalActions = gpui::FrameActions<ModalAction>;
 
-fn lookup_modal_action(id: u64) -> Option<ModalAction> {
-   let list = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-   usize::try_from(id)
-      .ok()
-      .and_then(|idx| list.get(idx).cloned())
+static MODAL_ACTIONS: Mutex<(u64, ModalActions)> = Mutex::new((0, ModalActions::new()));
+
+fn lookup_modal_action(id: u64) -> Option<(u64, ModalAction)> {
+   let actions = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+   let current = active_modal().as_ref()?.id();
+   if actions.0 != current {
+      return None;
+   }
+   Some((current, actions.1.get(id)?.clone()))
 }
 
 // ---------------------------------------------------------------------------
@@ -492,11 +550,11 @@ static MODAL_BTN_VTBL: RcFnVtbl = RcFnVtbl {
 };
 
 // `Box<dyn Fn(&MouseDownEvent, DispatchPhase, &Hitbox, &mut Window, &mut App)>`
-// vtables for zero-sized listeners, so the box holds no allocation.
+// listeners. The scrim captures the id of the modal it can close.
 static SCRIM_PRESS_VTBL: RcFnVtbl = RcFnVtbl {
    drop_in_place: noop_drop as *const c_void,
-   size: 0,
-   align: 1,
+   size: size_of::<u64>(),
+   align: align_of::<u64>(),
    call_once: scrim_press as *const c_void,
    call_mut: scrim_press as *const c_void,
    call: scrim_press as *const c_void,
@@ -526,7 +584,7 @@ const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
 /// Linux `extern "C"` would assume the caller widened `phase`, which Rust
 /// callers do not.
 unsafe fn scrim_press(
-   _data: *const u8,
+   data: *const u8,
    _event: *const c_void,
    phase: u8,
    hitbox: *const c_void,
@@ -550,7 +608,8 @@ unsafe fn scrim_press(
       // SAFETY: `propagate_event` is a `bool` in `App`, located by `sigs`.
       unsafe { app.add(sym.propagate_event).write(0) };
       if !PRESS_IN_CARD.swap(false, Ordering::Relaxed) {
-         close_active();
+         // SAFETY: the scrim holds the id captured when it was drawn.
+         close_modal(unsafe { data.cast::<u64>().read_unaligned() });
       }
    });
 }
@@ -574,9 +633,9 @@ unsafe fn card_press(
    });
 }
 
-/// Pushes a zero-sized listener into `div`'s `Interactivity` mouse-down list,
+/// Pushes a listener into `div`'s `Interactivity` mouse-down list,
 /// which also makes GPUI give `div` a hitbox.
-fn on_mouse_down(div: &mut RawDiv, vtbl: &'static RcFnVtbl) -> bool {
+fn on_mouse_down(div: &mut RawDiv, vtbl: &'static RcFnVtbl, modal_id: Option<u64>) -> bool {
    let Some(sym) = DISMISS_SYM.get() else {
       return false;
    };
@@ -591,9 +650,17 @@ fn on_mouse_down(div: &mut RawDiv, vtbl: &'static RcFnVtbl) -> bool {
       if interactivity.is_null() {
          return false;
       }
+      let data = if let Some(id) = modal_id {
+         let Some(data) = gpui::box_listener_id(id) else {
+            return false;
+         };
+         data
+      } else {
+         ptr::dangling_mut::<u8>()
+      };
       (sym.push)(
          interactivity.add(sym.mouse_down_listeners).cast::<c_void>(),
-         ptr::dangling_mut::<u8>(),
+         data,
          vtbl,
       );
    }
@@ -665,11 +732,15 @@ unsafe extern "C" fn set_value_trampoline(
 /// `Modal::on_close` invokes `Fn::call(&self, window, cx)` — 3 arguments, no
 /// click event argument.
 unsafe extern "C" fn modal_close_callback(
-   _self_ptr: *const u64,
+   self_ptr: *const u64,
    _window: *mut c_void,
    _cx: *mut c_void,
 ) {
-   let _ = std::panic::catch_unwind(close_active);
+   if !self_ptr.is_null() {
+      // SAFETY: the on_close closure holds the modal id supplied by
+      // build_overlay.
+      let _ = std::panic::catch_unwind(|| close_modal(unsafe { *self_ptr }));
+   }
 }
 
 /// Mana `Button::on_click` invokes `Fn::call(&self, event, window, app)` — 4
@@ -686,11 +757,11 @@ unsafe extern "C" fn modal_button_callback(
    let _ = std::panic::catch_unwind(|| {
       // SAFETY: `self_ptr` points to `RcInner.action_id`.
       let id = unsafe { *self_ptr };
-      let Some(action) = lookup_modal_action(id) else {
+      let Some((owner, action)) = lookup_modal_action(id) else {
          return;
       };
       match action {
-         ModalAction::Close => close_active(),
+         ModalAction::Close => close_modal(owner),
          ModalAction::PageButton(cb) => {
             if let Err(err) = std::thread::Builder::new()
                .name("nyaacord-modal-btn".to_owned())
@@ -700,7 +771,7 @@ unsafe extern "C" fn modal_button_callback(
             }
          },
          ModalAction::CopyCode => {
-            if let Some(code) = read_code_field(app) {
+            if let Some(code) = editor_text(app, EditorField::Code) {
                match phoenix_ui_desktop::copy(&code) {
                   Ok(()) => phoenix_ui_desktop::toast("Copied plugin source"),
                   Err(err) => phoenix_ui_desktop::toast(&format!("Copy failed: {err}")),
@@ -708,7 +779,7 @@ unsafe extern "C" fn modal_button_callback(
             }
          },
          ModalAction::SaveCode { modal_id, plugin } => {
-            let Some(code) = read_code_field(app) else {
+            let Some(code) = editor_text(app, EditorField::Code) else {
                set_editor_status(
                   modal_id,
                   FieldStatus::Failed("Could not read text field".to_owned()),
@@ -722,21 +793,18 @@ unsafe extern "C" fn modal_button_callback(
                   phoenix_ui_desktop::toast(&format!("Saved & reloaded {plugin}"));
                },
                Err(err) => {
-                  set_editor_status(
-                     modal_id,
-                     FieldStatus::Failed(format!("Save failed: {err}")),
-                  );
+                  set_editor_status(modal_id, FieldStatus::Failed(format!("Save failed: {err}")));
                },
             }
          },
-         ModalAction::SubmitInstallUrl => submit_install_url(app),
+         ModalAction::SubmitInstallUrl => submit_install_url(app, owner),
       }
    });
 }
 
-fn submit_install_url(app: *mut c_void) {
+fn submit_install_url(app: *mut c_void, owner: u64) {
    let (modal_id, setting) = match active_modal().as_ref() {
-      Some(ActiveModal::InstallUrl(inst)) => {
+      Some(ActiveModal::InstallUrl(inst)) if inst.id == owner => {
          if matches!(inst.status, FieldStatus::Working(_)) {
             return;
          }
@@ -748,7 +816,7 @@ fn submit_install_url(app: *mut c_void) {
       save_setting(app, modal_id, &field);
       return;
    }
-   let Some(raw) = read_url_field(app) else {
+   let Some(raw) = editor_text(app, EditorField::Url) else {
       set_install_url_status(
          modal_id,
          FieldStatus::Failed("Could not read URL field".to_owned()),
@@ -903,19 +971,19 @@ fn set_active(modal: Option<ActiveModal>) {
    force_redraw();
 }
 
-/// Opens a native choose or sheet dialog and returns what it will answer.
+/// Opens a native choose or sheet dialog.
 /// A `showSheet` body is a [`ModalSection::Code`]; a `choose` message is
 /// [`ModalSection::Text`]. Without resolved GPUI modal symbols the dialog
-/// cannot be drawn, so it answers -1 immediately.
-pub fn open_choice(
+/// cannot be drawn, so it answers -1 immediately and returns `false`.
+pub fn show_choice(
+   choice: &Arc<Choice>,
    title: String,
    body: Option<ModalSection>,
    options: Vec<ChoiceOption>,
-) -> Arc<Choice> {
-   let choice = Arc::new(Choice::new());
+) -> bool {
    if ORIG_OVERLAY_RENDER.get().is_none() {
       choice.pick(-1);
-      return choice;
+      return false;
    }
 
    let mut sections = Vec::with_capacity(2);
@@ -927,7 +995,7 @@ pub fn open_choice(
          .into_iter()
          .enumerate()
          .map(|(index, option)| {
-            let picked = Arc::clone(&choice);
+            let picked = Arc::clone(choice);
             ModalButton {
                label: option.label,
                danger: option.danger,
@@ -943,10 +1011,11 @@ pub fn open_choice(
       });
    }
    set_active(Some(ActiveModal::Choice {
+      id: NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed),
       spec: prepare_page(PageModalSpec { title, sections }),
-      choice: Arc::clone(&choice),
+      choice: Arc::clone(choice),
    }));
-   choice
+   true
 }
 
 /// Opens a choose dialog and waits up to `timeout` for the picked index, -1
@@ -957,11 +1026,9 @@ pub fn ask(
    options: Vec<ChoiceOption>,
    timeout: Duration,
 ) -> i32 {
-   let choice = open_choice(title, body, options);
-   choice.wait(timeout).unwrap_or_else(|| {
-      dismiss_choice(&choice);
-      -1
-   })
+   let choice = Arc::new(Choice::new());
+   let _ = show_choice(&choice, title, body, options);
+   choice.answer(timeout)
 }
 
 /// Closes `choice`'s dialog if it is still the one on screen.
@@ -972,16 +1039,14 @@ pub fn dismiss_choice(choice: &Arc<Choice>) {
 /// Answers `choice` with `index` and closes its dialog, leaving any dialog
 /// that already replaced it open.
 fn finish_choice(choice: &Arc<Choice>, index: i32) {
-   let current = {
-      let mut guard = active_modal();
-      let current = matches!(guard.as_ref(), Some(ActiveModal::Choice { choice: active, .. }) if Arc::ptr_eq(active, choice));
-      if current {
-         *guard = None;
-      }
-      current
-   };
-   choice.pick(index);
+   let mut guard = active_modal();
+   let current = matches!(guard.as_ref(), Some(ActiveModal::Choice { choice: active, .. }) if Arc::ptr_eq(active, choice));
+   if current || index == -1 {
+      choice.pick(index);
+   }
    if current {
+      *guard = None;
+      drop(guard);
       force_redraw();
    }
 }
@@ -994,6 +1059,10 @@ pub fn close_page(id: u64) {
       drop(guard);
       force_redraw();
    }
+}
+
+pub fn page_is_open(id: u64) -> bool {
+   matches!(active_modal().as_ref(), Some(ActiveModal::Page { id: current, .. }) if *current == id)
 }
 
 /// Opens a native GPUI multiline code editor modal for `plugin`.
@@ -1018,7 +1087,7 @@ pub fn open_install_url() {
    })));
 }
 
-/// Opens the one-line field on a plugin's text, number or secret setting.
+/// Opens the editor for a plugin's text, number or secret setting.
 pub fn open_setting_editor(field: SettingField) {
    let id = NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed);
    set_active(Some(ActiveModal::InstallUrl(InstallUrlModal {
@@ -1032,32 +1101,39 @@ pub fn open_setting_editor(field: SettingField) {
 /// Stores the field's text as `field`'s value and closes the modal, or says
 /// why it can't.
 fn save_setting(app: *mut c_void, modal_id: u64, field: &SettingField) {
-   let Some(raw) = read_url_field(app) else {
+   let Some(raw) = editor_text(app, EditorField::Setting(field.kind)) else {
       set_install_status(
          modal_id,
          FieldStatus::Failed("Could not read the text field".to_owned()),
       );
       return;
    };
-   let text = raw.trim();
-   let value = if field.kind == FieldKind::Number {
-      match text.parse::<f64>() {
-         Ok(number) if number.is_finite() => phoenix_runtime::Chosen::Number(number),
-         _ => {
-            set_install_status(modal_id, FieldStatus::Failed("Enter a number".to_owned()));
-            return;
-         },
-      }
-   } else {
-      phoenix_runtime::Chosen::Text(text.to_owned())
+   let value = match field.kind.value(raw) {
+      Ok(value) => value,
+      Err(message) => {
+         set_install_status(modal_id, FieldStatus::Failed(message.to_owned()));
+         return;
+      },
    };
-   phoenix_runtime::set_setting(&field.plugin, &field.key, value);
+   if !phoenix_runtime::set_setting(&field.plugin, &field.key, value) {
+      set_install_status(
+         modal_id,
+         FieldStatus::Failed("This setting has changed. Reopen it to edit.".to_owned()),
+      );
+      return;
+   }
    gpui::invalidate_plugins_cache();
    close_install_modal(modal_id);
 }
 
-fn close_active() {
-   set_active(None);
+fn close_modal(id: u64) {
+   let closed = active_modal().take_if(|modal| modal.id() == id);
+   if let Some(closed) = closed {
+      if let ActiveModal::Choice { choice, .. } = closed {
+         choice.pick(-1);
+      }
+      force_redraw();
+   }
 }
 
 fn close_install_modal(modal_id: u64) {
@@ -1293,8 +1369,7 @@ fn install_settings_layer(image: &Image<'static>, pro: desktop::Prologue) {
 unsafe fn ensure_field_entity(
    app: *mut c_void,
    window: *mut c_void,
-   multiline: bool,
-   placeholder: &'static str,
+   kind: EditorField,
 ) -> Option<RawEntity> {
    let tf = FIELD_SYM.get()?;
    if app.is_null() || window.is_null() {
@@ -1303,19 +1378,14 @@ unsafe fn ensure_field_entity(
    let mut guard = FIELD_ENTITIES
       .lock()
       .unwrap_or_else(PoisonError::into_inner);
-   let slot = if multiline {
-      &mut guard.code
-   } else {
-      &mut guard.url
-   };
-   if let Some(ent) = *slot {
+   if let Some(&ent) = guard.get(&kind) {
       return Some(ent);
    }
    // SAFETY: invoked on the GPUI main thread inside `WindowRoot::render` with
    // valid `app` and `window` pointers.
    let ent = unsafe {
       let mut out = MaybeUninit::<RawEntity>::uninit();
-      if multiline {
+      if kind.multiline() {
          (tf.cx_new_multiline)(out.as_mut_ptr(), app, window);
       } else {
          (tf.cx_new_single)(out.as_mut_ptr(), app, window);
@@ -1334,12 +1404,13 @@ unsafe fn ensure_field_entity(
                .cast::<u8>()
                .add(slot)
                .cast::<SharedString>()
-               .write_unaligned(SharedString::from_static(placeholder));
+               .write_unaligned(SharedString::from_static(kind.placeholder()));
          }
       }
       ent
    };
-   *slot = Some(ent);
+   guard.insert(kind, ent);
+   drop(guard);
    Some(ent)
 }
 
@@ -1431,22 +1502,47 @@ unsafe fn decode_shared_string(ss: &SharedString) -> String {
    String::new()
 }
 
-fn read_code_field(app: *mut c_void) -> Option<String> {
-   let ent = FIELD_ENTITIES
+fn editor_text(app: *mut c_void, kind: EditorField) -> Option<String> {
+   let ent = *FIELD_ENTITIES
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .code?;
-   // SAFETY: called from GPUI button callback with live `app`.
+      .get(&kind)?;
+   // SAFETY: called from a GPUI button callback with the live app.
    unsafe { read_field_text(app, &ent) }
 }
 
-fn read_url_field(app: *mut c_void) -> Option<String> {
-   let ent = FIELD_ENTITIES
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .url?;
-   // SAFETY: called from GPUI button callback with live `app`.
-   unsafe { read_field_text(app, &ent) }
+fn editor_widget(
+   app: *mut c_void,
+   window: *mut c_void,
+   kind: EditorField,
+   initial: Option<&str>,
+) -> Option<RawAnyElement> {
+   let tf = FIELD_SYM.get()?;
+   // SAFETY: the modal renderer supplies the live app and window. Each host widget
+   // receives its matching FieldState and is moved into an AnyElement.
+   unsafe {
+      let ent = ensure_field_entity(app, window, kind)?;
+      if let Some(initial) = initial {
+         set_field_text(app, &ent, initial);
+      }
+      let mut any = MaybeUninit::<RawAnyElement>::uninit();
+      if kind.multiline() {
+         let mut area = RawTextArea::zeroed();
+         (tf.text_area_new)(&raw mut area, &raw const ent);
+         if kind == EditorField::Code
+            && let Some(rows) = tf.layout.text_area_rows
+         {
+            area.put(rows, [1u8, EDITOR_ROWS]);
+            area.put(rows + 2, [1u8, EDITOR_ROWS]);
+         }
+         (tf.text_area_into_any)(any.as_mut_ptr(), &raw mut area);
+      } else {
+         let mut input = RawTextInput::zeroed();
+         (tf.text_input_new)(&raw mut input, &raw const ent);
+         (tf.text_input_into_any)(any.as_mut_ptr(), &raw mut input);
+      }
+      Some(any.assume_init())
+   }
 }
 
 // ---------------------------------------------------------------------------
@@ -1591,21 +1687,15 @@ fn div_with_static_id(msym: &ModalSymbols, mut div: RawDiv, id_s: &'static str) 
    out
 }
 
-fn push_action(actions: &mut Vec<ModalAction>, action: ModalAction) -> u64 {
-   let id = actions.len() as u64;
-   actions.push(action);
-   id
-}
-
 fn make_modal_button(
-   actions: &mut Vec<ModalAction>,
+   actions: &mut ModalActions,
    id: &str,
    label: &str,
    variant: BtnVariant,
    size: BtnSize,
    action: ModalAction,
 ) -> Option<RawButton> {
-   let action_id = push_action(actions, action);
+   let action_id = actions.push(action);
    gpui::build_raw_button(
       id,
       label,
@@ -1617,7 +1707,7 @@ fn make_modal_button(
 }
 
 fn push_modal_button(
-   actions: &mut Vec<ModalAction>,
+   actions: &mut ModalActions,
    parent: RawDiv,
    id: &str,
    label: &str,
@@ -1746,7 +1836,7 @@ fn build_code_box(
 
 fn build_page_body(
    msym: &ModalSymbols,
-   actions: &mut Vec<ModalAction>,
+   actions: &mut ModalActions,
    spec: &PreparedPageModal,
 ) -> Option<RawDiv> {
    let plain_hsla = argb_to_hsla(COL_PLAIN);
@@ -1830,9 +1920,10 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
 
    // Snapshot active modal & take any one-shot `pending_init` text to push into
    // the native GPUI `FieldState`.
-   let modal_snapshot = {
+   let (modal_id, modal_snapshot) = {
       let mut guard = active_modal();
       let active = guard.as_mut()?;
+      let id = active.id();
       let snapshot = match active {
          ActiveModal::Page { spec, .. } | ActiveModal::Choice { spec, .. } => {
             Snapshot::Page(Arc::clone(spec))
@@ -1851,10 +1942,10 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          }),
       };
       drop(guard);
-      snapshot
+      (id, snapshot)
    };
 
-   let mut actions = Vec::with_capacity(8);
+   let mut actions = ModalActions::with_capacity(8);
 
    let (title, subtitle, size_code, body_opt, footer_buttons): (
       String,
@@ -1887,28 +1978,9 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             {
                *b = gpui::push_div(std::mem::replace(b, RawDiv::zeroed()), st);
             }
-            if let Some(tf) = FIELD_SYM.get()
-               && let Some(ent) = unsafe {
-                  ensure_field_entity(app, window, true, "// Plugin JavaScript source...")
-               }
+            if let Some(mut ta_any) =
+               editor_widget(app, window, EditorField::Code, ed.pending_init.as_deref())
             {
-               if let Some(init) = &ed.pending_init {
-                  unsafe { set_field_text(app, &ent, init) };
-               }
-               // SAFETY: constructs hosted `TextArea` from `&Entity<FieldState>`
-               // in a buffer that fits it and converts to `AnyElement`.
-               let mut ta_any = unsafe {
-                  let mut ta = RawTextArea::zeroed();
-                  (tf.text_area_new)(&raw mut ta, &raw const ent);
-                  // Unset, Mana shows a few lines; fix it at a page of code.
-                  if let Some(rows) = tf.layout.text_area_rows {
-                     ta.put(rows, [1u8, EDITOR_ROWS]);
-                     ta.put(rows + 2, [1u8, EDITOR_ROWS]);
-                  }
-                  let mut any = MaybeUninit::<RawAnyElement>::uninit();
-                  (tf.text_area_into_any)(any.as_mut_ptr(), &raw mut ta);
-                  any.assume_init()
-               };
                if let Some(mut wrap) = gpui::v_stack(4.0) {
                   gpui::style_div(&mut wrap, |s| {
                      s.length(s.at.size[0], W_FULL);
@@ -1973,32 +2045,12 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          let mut body = gpui::v_stack(10.0);
          if let Some(ref mut b) = body {
             gpui::style_div(b, |s| s.length(s.at.size[0], W_FULL));
-            if let Some(tf) = FIELD_SYM.get()
-               && let Some(ent) = unsafe {
-                  ensure_field_entity(
-                     app,
-                     window,
-                     false,
-                     match &inst.setting {
-                        None => "https://example.com/plugin.js",
-                        Some(field) if field.kind == FieldKind::Secret => "Leave empty to clear",
-                        Some(_) => "",
-                     },
-                  )
-               }
+            let kind = inst
+               .setting
+               .as_ref()
+               .map_or(EditorField::Url, |field| EditorField::Setting(field.kind));
+            if let Some(mut ti_any) = editor_widget(app, window, kind, inst.pending_init.as_deref())
             {
-               if let Some(init) = &inst.pending_init {
-                  unsafe { set_field_text(app, &ent, init) };
-               }
-               // SAFETY: constructs hosted `TextInput` from `&Entity<FieldState>`
-               // in a buffer that fits it and converts to `AnyElement`.
-               let mut ti_any = unsafe {
-                  let mut ti = RawTextInput::zeroed();
-                  (tf.text_input_new)(&raw mut ti, &raw const ent);
-                  let mut any = MaybeUninit::<RawAnyElement>::uninit();
-                  (tf.text_input_into_any)(any.as_mut_ptr(), &raw mut ti);
-                  any.assume_init()
-               };
                if let Some(mut wrap) = gpui::v_stack(4.0) {
                   gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
                   if gpui::push_any(&mut wrap, &mut ti_any) {
@@ -2006,7 +2058,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                   }
                }
             } else if let Some(msg) = plain_text_div(
-               "Native TextInput could not be resolved on this Discord build.",
+               "Native text field could not be resolved on this Discord build.",
                COL_ERROR,
                13.5,
             ) {
@@ -2061,7 +2113,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    };
 
    let mut body_div = body_opt?;
-   let close_rc = gpui::alloc_rc_u64(0)?;
+   let close_rc = gpui::alloc_rc_u64(modal_id)?;
 
    // Build `mana_html::hosted::modal::Modal`.
    let at = &msym.layout;
@@ -2112,12 +2164,12 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    if !gpui::push_any(&mut card, &mut modal_any) {
       return None;
    }
-   on_mouse_down(&mut scrim, &SCRIM_PRESS_VTBL);
-   on_mouse_down(&mut card, &CARD_PRESS_VTBL);
+   on_mouse_down(&mut scrim, &SCRIM_PRESS_VTBL, Some(modal_id));
+   on_mouse_down(&mut card, &CARD_PRESS_VTBL, None);
 
    let old_actions = {
       let mut list = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-      std::mem::replace(&mut *list, actions)
+      std::mem::replace(&mut *list, (modal_id, actions))
    };
    drop(old_actions);
 
@@ -2125,7 +2177,29 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
 }
 
 #[cfg(test)]
+pub static MODAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
+   #[test]
+   fn text_settings_keep_multiline_rules_and_whitespace() {
+      use super::{EditorField, FieldKind};
+      use phoenix_runtime::Chosen;
+
+      let rules = "a=>b\nc=>  ".to_owned();
+      assert!(EditorField::Setting(FieldKind::Text).multiline());
+      assert!(!EditorField::Setting(FieldKind::Number).multiline());
+      assert_eq!(
+         FieldKind::Text.value(rules.clone()),
+         Ok(Chosen::Text(rules))
+      );
+      assert_eq!(
+         FieldKind::Number.value(" 1.5 ".to_owned()),
+         Ok(Chosen::Number(1.5))
+      );
+      assert!(FieldKind::Number.value("NaN".to_owned()).is_err());
+   }
+
    #[test]
    fn coalesce_folds_whitespace_and_same_colors() {
       let tokens = [
@@ -2148,7 +2222,35 @@ mod tests {
       );
    }
 
-   static MODAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+   #[test]
+   fn replaced_buttons_and_close_callbacks_cannot_act_on_the_next_modal() {
+      use super::*;
+      let _serial = MODAL_TEST_LOCK
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner);
+      let open = || {
+         open_page(PageModalSpec {
+            title:    "Fixture".into(),
+            sections: vec![],
+         })
+      };
+      let first = open();
+      let mut actions = ModalActions::new();
+      let old_button = actions.push(ModalAction::Close);
+      *MODAL_ACTIONS.lock().unwrap() = (first, actions);
+      assert!(lookup_modal_action(old_button).is_some());
+      let next = open();
+      assert!(lookup_modal_action(old_button).is_none());
+      let mut actions = ModalActions::new();
+      let new_button = actions.push(ModalAction::Close);
+      *MODAL_ACTIONS.lock().unwrap() = (next, actions);
+      assert!(lookup_modal_action(old_button).is_none());
+      assert!(lookup_modal_action(new_button).is_some());
+      close_modal(first);
+      assert!(page_is_open(next));
+      close_modal(next);
+      assert!(lookup_modal_action(new_button).is_none());
+   }
 
    #[test]
    fn replacing_choice_resolves_it_and_updates_modal_open() {
@@ -2164,6 +2266,7 @@ mod tests {
          .unwrap_or_else(std::sync::PoisonError::into_inner);
       let choice = Arc::new(Choice::new());
       set_active(Some(ActiveModal::Choice {
+         id: NEXT_PAGE_ID.fetch_add(1, Ordering::Relaxed),
          spec: prepare_page(PageModalSpec {
             title: "Pick".to_owned(),
             sections: Vec::new(),
@@ -2171,6 +2274,13 @@ mod tests {
          choice: Arc::clone(&choice),
       }));
       assert!(MODAL_OPEN.load(Ordering::Acquire));
+
+      // A queued click can arrive after replacement has taken the choice but
+      // before cancellation.
+      let replaced = active_modal().take().unwrap();
+      finish_choice(&choice, 1);
+      assert_eq!(choice.wait(Duration::ZERO), None);
+      set_active(Some(replaced));
 
       let id = open_page(PageModalSpec {
          title: "Replacement".to_owned(),
@@ -2326,5 +2436,42 @@ mod tests {
       assert!(MODAL_OPEN.load(Ordering::Acquire));
       close_page(page_id);
       assert!(!MODAL_OPEN.load(Ordering::Acquire));
+   }
+
+   #[test]
+   fn replacing_or_closing_modal_clears_settings_ownership() {
+      use std::sync::atomic::Ordering;
+
+      use super::*;
+
+      let _serial = MODAL_TEST_LOCK
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      set_active(None);
+
+      open_install_url();
+      let install_id = match active_modal().as_ref() {
+         Some(ActiveModal::InstallUrl(inst)) => inst.id,
+         _ => panic!("expected install modal"),
+      };
+      IN_SETTINGS.store(true, Ordering::Release);
+
+      // In-place status edits for the same modal preserve Settings ownership.
+      set_install_status(install_id, FieldStatus::Working("Installing...".to_owned()));
+      assert!(IN_SETTINGS.load(Ordering::Acquire));
+
+      // Replacing the modal clears Settings ownership so Workspace can draw it
+      // if Settings closed.
+      let page_id = open_page(PageModalSpec {
+         title:    "Replacement".to_owned(),
+         sections: Vec::new(),
+      });
+      assert!(!IN_SETTINGS.load(Ordering::Acquire));
+
+      // Closing the active modal also clears Settings ownership immediately.
+      IN_SETTINGS.store(true, Ordering::Release);
+      close_page(page_id);
+      assert!(!MODAL_OPEN.load(Ordering::Acquire));
+      assert!(!IN_SETTINGS.load(Ordering::Acquire));
    }
 }

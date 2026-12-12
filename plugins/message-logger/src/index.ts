@@ -1,6 +1,7 @@
 // @description Keeps deleted messages and edit history
-// @version 0.3.1
+// @version 0.3.2
 // @author amaanq
+// @permissions gateway discord-write
 
 const { gateway, unchanged } = phoenix;
 
@@ -31,6 +32,7 @@ const settings = phoenix.settings.define({
     default: true,
     onChange(value) {
       keepEdits = value;
+      history.update?.();
     },
   },
   keepAttachments: {
@@ -49,6 +51,7 @@ const settings = phoenix.settings.define({
     default: true,
     onChange(value) {
       ignoreBots = value;
+      refreshFilters();
     },
   },
   ignoreUsers: {
@@ -58,6 +61,7 @@ const settings = phoenix.settings.define({
     default: "",
     onChange(value) {
       ignoredUsers = parseIds(value);
+      refreshFilters();
     },
   },
   ignoreChannels: {
@@ -67,6 +71,7 @@ const settings = phoenix.settings.define({
     default: "",
     onChange(value) {
       ignoredChannels = parseIds(value);
+      refreshFilters();
     },
   },
   ignoreGuilds: {
@@ -76,6 +81,7 @@ const settings = phoenix.settings.define({
     default: "",
     onChange(value) {
       ignoredGuilds = parseIds(value);
+      refreshFilters();
     },
   },
 });
@@ -147,8 +153,10 @@ interface Change {
 }
 
 interface Seen {
+  origin: Origin;
   content: string;
   attachments: Phoenix.Attachment[];
+  retained?: Set<string>;
   changes: Change[];
   deletedAt?: number;
   repainted?: boolean;
@@ -158,19 +166,49 @@ interface Seen {
   message?: MessageSnapshot;
 }
 
-const isDesktop = typeof (phoenix as { bridge?: unknown }).bridge === "undefined";
-
 const EPHEMERAL = 64;
 const RED = 0xfff23f43;
 const limit = 8192;
 const seen = new Map<string, Seen>();
+interface Origin {
+  flags?: number;
+  bot?: boolean;
+  user?: string;
+  channel?: string;
+  guild?: string;
+}
+const skipped = new Map<string, Origin>();
 
-const ignored = (message: Phoenix.GatewayMessage) =>
-  (message.flags & EPHEMERAL) !== 0 ||
-  (ignoreBots && message.author?.bot === true) ||
-  (ignoredUsers.size > 0 && message.author?.id !== undefined && ignoredUsers.has(message.author.id)) ||
-  (ignoredChannels.size > 0 && ignoredChannels.has(message.channel_id)) ||
-  (ignoredGuilds.size > 0 && message.guild_id !== undefined && ignoredGuilds.has(message.guild_id));
+const ignored = (origin: Origin) =>
+  ((origin.flags ?? 0) & EPHEMERAL) !== 0 ||
+  (ignoreBots && origin.bot === true) ||
+  (origin.user !== undefined && ignoredUsers.has(origin.user)) ||
+  (origin.channel !== undefined && ignoredChannels.has(origin.channel)) ||
+  (origin.guild !== undefined && ignoredGuilds.has(origin.guild));
+
+function observe(message: MessageSnapshot & { id: string }): Origin | undefined {
+  const entry = seen.get(message.id);
+  const previous = entry?.origin ?? skipped.get(message.id);
+  const origin = {
+    flags: message.flags ?? previous?.flags,
+    bot: message.author?.bot ?? previous?.bot,
+    user: message.author?.id ?? previous?.user,
+    channel: message.channel_id ?? previous?.channel,
+    guild: message.guild_id ?? previous?.guild,
+  };
+  if (ignored(origin)) {
+    if (seen.delete(message.id)) {
+      history.update?.(message.id);
+      deleted.update?.(message.id);
+    }
+    skipped.set(message.id, origin);
+    if (skipped.size > limit) skipped.delete(skipped.keys().next().value!);
+    return;
+  }
+  skipped.delete(message.id);
+  if (entry) entry.origin = origin;
+  return origin;
+}
 
 const pickSnapshot = (
   source: Record<string, unknown>,
@@ -194,18 +232,16 @@ const pickSnapshot = (
   return out as MessageSnapshot;
 };
 
-const remember = (message: Phoenix.GatewayMessage) => {
+const remember = (message: Phoenix.GatewayMessage, origin: Origin) => {
   let entry = seen.get(message.id);
   if (!entry) {
-    entry = { content: message.content, attachments: [], changes: [] };
+    entry = { origin, content: message.content, attachments: [], changes: [] };
     seen.set(message.id, entry);
     if (seen.size > limit) seen.delete(seen.keys().next().value!);
   }
-  entry.content = message.content;
+  if (typeof message.content === "string") entry.content = message.content;
   entry.attachments = message.attachments ?? entry.attachments;
-  if (isDesktop) {
-    entry.message = pickSnapshot(message as unknown as Record<string, unknown>, entry.message);
-  }
+  entry.message = pickSnapshot(message as unknown as Record<string, unknown>, entry.message);
   return entry;
 };
 
@@ -220,7 +256,7 @@ const history = phoenix.ui.addMessageAccessory({
   priority: 1,
   render({ messageId }) {
     const entry = seen.get(messageId);
-    if (!keepEdits || !entry?.changes.length) return null;
+    if (!keepEdits || !entry?.changes.length || ignored(entry.origin)) return null;
     const text = entry.changes
       .map((change) =>
         change.removed
@@ -235,32 +271,39 @@ const history = phoenix.ui.addMessageAccessory({
 
 const deleted = phoenix.ui.addMessageAccessory({
   render({ messageId }) {
-    const at = seen.get(messageId)?.deletedAt;
-    return at === undefined ? null : { text: `Deleted · ${clock(at)}`, color: RED, tint: RED };
+    const entry = seen.get(messageId);
+    if (entry?.deletedAt === undefined || ignored(entry.origin)) return null;
+    return { text: `Deleted · ${clock(entry.deletedAt)}`, color: RED, tint: RED };
   },
 });
 
+function refreshFilters() {
+  history.update?.();
+  deleted.update?.();
+}
+
 // Hydrate seen messages from channel history fetches on desktop so edits and
 // deletes of messages sent before startup are also captured cleanly.
-if (isDesktop) {
-  phoenix.discord.onResponse(
-    { method: "GET", pathPrefix: "/channels/", pathSuffix: "/messages" },
-    (res) => {
-      if (res.status < 200 || res.status >= 300) return;
-      const list = res.json<unknown>();
-      if (!Array.isArray(list)) return;
-      for (const item of list) {
-        const msg = item as Phoenix.GatewayMessage;
-        if (!msg?.id || typeof msg.content !== "string" || ignored(msg)) continue;
-        if (!seen.has(msg.id)) remember(msg);
-      }
-    },
-  );
-}
+phoenix.discord.onResponse(
+  { method: "GET", pathPrefix: "/channels/", pathSuffix: "/messages" },
+  (res) => {
+    if (res.status < 200 || res.status >= 300) return;
+    const list = res.json<unknown>();
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      const msg = item as Phoenix.GatewayMessage;
+      if (!msg?.id) continue;
+      const origin = observe(msg);
+      if (origin && typeof msg.content === "string" && !seen.has(msg.id)) remember(msg, origin);
+    }
+  },
+);
 
 phoenix.hook(gateway.messageCreate, {
   before(message) {
-    if (!message.id || typeof message.content !== "string" || ignored(message)) return unchanged;
+    if (!message.id) return unchanged;
+    const origin = observe(message);
+    if (!origin || typeof message.content !== "string") return unchanged;
     // A create whose nonce names an existing message replaces that message in
     // place, which would erase it without a delete event.
     const nonce = message.nonce === undefined ? undefined : String(message.nonce);
@@ -269,40 +312,40 @@ phoenix.hook(gateway.messageCreate, {
       delete message.nonce;
       mutated = true;
     }
-    remember(message);
+    remember(message, origin);
     if (!mutated) return unchanged;
   },
 });
 
 phoenix.hook(gateway.messageUpdate, {
   before(message) {
-    // Embed-only updates carry no content.
     if (!message.id || !message.channel_id) return unchanged;
-    if (typeof message.content !== "string") {
-      if (isDesktop) {
-        const prev = seen.get(message.id);
-        if (prev?.message) {
-          prev.message = pickSnapshot(message as unknown as Record<string, unknown>, prev.message);
-        }
-      }
-      return unchanged;
-    }
-    if (ignored(message)) return unchanged;
+    const origin = observe(message);
+    if (!origin) return unchanged;
     const old = seen.get(message.id);
+    const hasContent = typeof message.content === "string";
+    if (!hasContent && !old) return unchanged;
     const at = message.edited_timestamp ? Date.parse(message.edited_timestamp) : Date.now();
-    const removed = old?.attachments.filter(
-      (attachment) => !message.attachments?.some((kept) => kept.id === attachment.id),
-    ) ?? [];
     const changes = old?.changes ?? [];
-    if (old && old.content !== message.content) changes.push({ text: old.content, removed: false, at });
-    let mutated = false;
-    if (removed.length && keepAttachments) {
-      message.attachments = [...(message.attachments ?? []), ...removed];
-      changes.push({ text: removed.map((attachment) => attachment.filename).join(", "), removed: true, at });
-      mutated = true;
+    if (old && hasContent && old.content !== message.content) {
+      changes.push({ text: old.content, removed: false, at });
     }
-    remember(message).changes = changes;
-    if (old) history.update?.(message.id);
+    let mutated = false;
+    if (old && Array.isArray(message.attachments)) {
+      const current = new Set(message.attachments.map((attachment) => attachment.id));
+      const missing = keepAttachments ? old.attachments.filter((attachment) => !current.has(attachment.id)) : [];
+      const removed = missing.filter((attachment) => !old.retained?.has(attachment.id));
+      if (removed.length) {
+        changes.push({ text: removed.map((attachment) => attachment.filename).join(", "), removed: true, at });
+      }
+      old.retained = missing.length ? new Set(missing.map((attachment) => attachment.id)) : undefined;
+      if (missing.length) {
+        message.attachments = [...message.attachments, ...missing];
+        mutated = true;
+      }
+    }
+    remember(message, origin).changes = changes;
+    if (old && (hasContent || mutated)) history.update?.(message.id);
     if (!mutated) return unchanged;
   },
 });
@@ -312,16 +355,11 @@ phoenix.hook(gateway.messageUpdate, {
 // server aren't ignored, and trigger a content-free MESSAGE_UPDATE so GPUI
 // repaints the row immediately with its native accessory.
 const markDeleted = (id: string, channelId?: string, guildId?: string) => {
+  const origin = observe({ id, channel_id: channelId, guild_id: guildId });
+  if (!origin) return false;
   let entry = seen.get(id);
   if (!entry) {
-    if (!isDesktop) return false;
-    if (
-      (channelId && ignoredChannels.size > 0 && ignoredChannels.has(channelId)) ||
-      (guildId && ignoredGuilds.size > 0 && ignoredGuilds.has(guildId))
-    ) {
-      return false;
-    }
-    entry = { content: "", attachments: [], changes: [] };
+    entry = { origin, content: "", attachments: [], changes: [] };
     seen.set(id, entry);
     if (seen.size > limit) seen.delete(seen.keys().next().value!);
   }
@@ -330,7 +368,7 @@ const markDeleted = (id: string, channelId?: string, guildId?: string) => {
     deleted.update?.(id);
     if (entry.changes.length) history.update?.(id);
   }
-  if (isDesktop && channelId && !entry.repainted) {
+  if (channelId && !entry.repainted) {
     try {
       phoenix.dispatch(gateway.messageUpdate, {
         id,
@@ -358,27 +396,25 @@ phoenix.hook(gateway.messageDelete, {
 
 // Desktop drops a message this client deletes before any gateway event, so
 // once Discord confirms the delete, the message goes back in and is marked.
-if (isDesktop) {
-  phoenix.discord.onResponse({ method: "DELETE", pathPrefix: "/channels/", pathIncludes: "/messages/" }, (res) => {
-    const [root, channelId, resource, id, rest] = res.path.split(/[?#]/, 1)[0].split("/").slice(1);
-    if (
-      res.status < 200 ||
-      res.status >= 300 ||
-      root !== "channels" ||
-      resource !== "messages" ||
-      !channelId ||
-      !id ||
-      rest !== undefined ||
-      !keepDeleted
-    ) {
-      return;
-    }
-    const entry = seen.get(id);
-    const message = entry?.message;
-    if (!message || entry.kept || message.channel_id !== channelId || !markDeleted(id)) return;
-    phoenix.enqueue(gateway.messageCreate, message);
-  });
-}
+phoenix.discord.onResponse({ method: "DELETE", pathPrefix: "/channels/", pathIncludes: "/messages/" }, (res) => {
+  const [root, channelId, resource, id, rest] = res.path.split(/[?#]/, 1)[0].split("/").slice(1);
+  if (
+    res.status < 200 ||
+    res.status >= 300 ||
+    root !== "channels" ||
+    resource !== "messages" ||
+    !channelId ||
+    !id ||
+    rest !== undefined ||
+    !keepDeleted
+  ) {
+    return;
+  }
+  const entry = seen.get(id);
+  const message = entry?.message;
+  if (!message || entry.kept || message.channel_id !== channelId || !markDeleted(id)) return;
+  phoenix.enqueue(gateway.messageCreate, message);
+});
 
 phoenix.hook(gateway.messageDeleteBulk, {
   before(bulk) {

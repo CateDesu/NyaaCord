@@ -1,6 +1,7 @@
 // @description Rewrites your outgoing messages by find and replace rules
-// @version 0.1.0
+// @version 0.1.1
 // @author amaanq
+// @permissions messages
 
 const KEY = "rules";
 
@@ -34,7 +35,7 @@ function compile(find: string, replace: string): Rule {
 // find, since only the last `=>` splits the line.
 function parse(text: string): Rule[] {
    const rules: Rule[] = [];
-   for (const line of text.split("\n")) {
+   for (const line of text.split(/\r?\n/)) {
       if (!line.trim()) continue;
       const at = line.lastIndexOf("=>");
       if (at === -1) continue;
@@ -43,7 +44,10 @@ function parse(text: string): Rule[] {
    return rules;
 }
 
-let rules = parse(phoenix.storage.get<string>(KEY) ?? "");
+const stored = phoenix.storage.get<string>(KEY);
+const initial = typeof stored === "string" ? stored : "";
+
+let rules: Rule[] = [];
 
 const apply = (text: string) => {
    let out = text;
@@ -53,12 +57,12 @@ const apply = (text: string) => {
    return out;
 };
 
-phoenix.settings.define({
+const settings = phoenix.settings.define({
    rules: {
       type: "text",
       title: "Rules",
       description: "One per line, find=>replace. A find of /pattern/flags is a regex.",
-      default: phoenix.storage.get<string>(KEY) ?? "",
+      default: initial,
       onChange(value) {
          phoenix.storage.set(KEY, value);
          rules = parse(value);
@@ -69,6 +73,12 @@ phoenix.settings.define({
       },
    },
 });
+
+const current = settings.rules;
+if (stored !== current) {
+   phoenix.storage.set(KEY, current);
+}
+rules = parse(current);
 
 phoenix.messages.onSend((text) => {
    if (rules.length === 0) return;

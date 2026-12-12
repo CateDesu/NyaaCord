@@ -1,5 +1,4 @@
-//! Token colors for JavaScript and JSON syntax highlighting across mobile and
-//! desktop views.
+//! Token colors for JavaScript and JSON syntax highlighting in desktop views.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

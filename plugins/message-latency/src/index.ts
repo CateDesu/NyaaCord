@@ -1,6 +1,7 @@
 // @description Flags messages with high send latency
-// @version 0.1.0
+// @version 0.1.1
 // @author amaanq
+// @permissions gateway
 
 const { gateway } = phoenix;
 
@@ -26,11 +27,11 @@ const sentAt = (snowflake: string) => Number((BigInt(snowflake) >> 22n) + DISCOR
 
 phoenix.hook(gateway.messageCreate, {
   before(message) {
-    if (!settings.showBots && message.author?.bot) return;
+    if (typeof message?.content !== "string" || (!settings.showBots && message.author?.bot)) return phoenix.unchanged;
     const nonce = typeof message.nonce === "number" ? String(message.nonce) : message.nonce;
-    if (!nonce || !/^\d{17,20}$/.test(nonce) || !/^\d{17,20}$/.test(message.id)) return;
+    if (!nonce || !/^\d{17,20}$/.test(nonce) || !/^\d{17,20}$/.test(message.id)) return phoenix.unchanged;
     const delay = sentAt(message.id) - sentAt(nonce);
-    if (delay < settings.threshold * 1000 || delay > DAY) return;
+    if (delay < settings.threshold * 1000 || delay > DAY) return phoenix.unchanged;
     message.content += `\n-# took ${(delay / 1000).toFixed(1)}s to send`;
   },
 });

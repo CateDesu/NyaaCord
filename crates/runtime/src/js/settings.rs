@@ -10,43 +10,57 @@ use crate::{
 };
 
 impl Engine {
-   pub fn set_setting(&self, plugin: &str, key: &str, value: Chosen) {
-      self.with(|ctx| {
-         let js_value = match &value {
-            Chosen::Switch(on) => Ok(Value::new_bool(ctx.clone(), *on)),
-            Chosen::Number(number) => Ok(Value::new_float(ctx.clone(), *number)),
-            Chosen::Text(text) => {
-               rquickjs::String::from_str(ctx.clone(), text).map(rquickjs::String::into_value)
-            },
-         };
-         let callback = ctx.userdata::<Registry<'_>>().and_then(|registry| {
+   pub fn set_setting(&self, plugin: &str, key: &str, value: Chosen) -> bool {
+      let saved = self.with(|ctx| {
+         let save = || -> rquickjs::Result<bool> {
+            let js_value = match value {
+               Chosen::Switch(on) => on.into_js(&ctx)?,
+               Chosen::Number(number) => number.into_js(&ctx)?,
+               Chosen::Text(text) => text.into_js(&ctx)?,
+            };
+            let Some(registry) = ctx.userdata::<Registry<'_>>() else {
+               return Ok(false);
+            };
+            let (chosen, callback) = {
+               let defined = registry.defined.borrow();
+               let Some(definition) = defined
+                  .get(plugin)
+                  .and_then(|defs| defs.iter().find(|d| d.key == key))
+               else {
+                  return Ok(false);
+               };
+               let Some(chosen) = parse_setting_value(&ctx, key, &definition.kind, &js_value)?
+               else {
+                  return Ok(false);
+               };
+               (chosen, definition.on_change.clone())
+            };
             registry
                .chosen
                .borrow_mut()
                .entry(plugin.to_owned())
                .or_default()
-               .insert(key.to_owned(), value);
+               .insert(key.to_owned(), chosen);
             redact_secrets(&registry);
-            registry
-               .defined
-               .borrow()
-               .get(plugin)
-               .and_then(|list| list.iter().find(|definition| definition.key == key))
-               .and_then(|definition| definition.on_change.clone())
-         });
-         if let Some(callback) = callback
-            && let Ok(js_value) = js_value
-            && let Err(err) = callback.call::<_, Value<'_>>((js_value,)).catch(&ctx)
-         {
-            log::error!("[{plugin}] {key} onChange: {err}");
-         }
+            registry.choices_dirty.store(true, Ordering::Release);
+            drop(registry);
+            if let Some(callback) = callback
+               && let Err(err) = callback.call::<_, Value<'_>>((js_value,)).catch(&ctx)
+            {
+               log::error!("[{plugin}] {key} onChange: {err}");
+            }
+            Ok(true)
+         };
+         save().catch(&ctx).unwrap_or(false)
       });
-      crate::bump_plugins_generation();
-      self.save_choices();
+      if saved {
+         crate::bump_plugins_generation();
+      }
+      saved
    }
 
-   pub fn press(&self, plugin: &str, key: &str) {
-      self.with(|ctx| {
+   pub fn press(&self, plugin: &str, key: &str) -> bool {
+      let pressed = self.with(|ctx| {
          let handler = ctx.userdata::<Registry<'_>>().and_then(|registry| {
             registry
                .defined
@@ -59,13 +73,16 @@ impl Engine {
                   _ => None,
                })
          });
-         if let Some(handler) = handler
-            && let Err(err) = handler.call::<_, ()>(()).catch(&ctx)
-         {
+         let Some(handler) = handler else { return false };
+         if let Err(err) = handler.call::<_, ()>(()).catch(&ctx) {
             log::error!("[{plugin}] {key}: {err}");
          }
+         true
       });
-      crate::bump_plugins_generation();
+      if pressed {
+         crate::bump_plugins_generation();
+      }
+      pressed
    }
 }
 
@@ -191,9 +208,24 @@ fn setting_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs:
          let default = spec
             .get::<_, Option<String>>("default")?
             .unwrap_or_else(|| first.value.clone());
+         if !options.iter().any(|choice| choice.value == default) {
+            return Err(Exception::throw_range(
+               ctx,
+               &format!("setting {key}: default must be an option"),
+            ));
+         }
          Kind::Select { options, default }
       },
-      "number" => Kind::Number(spec.get::<_, Option<f64>>("default")?.unwrap_or_default()),
+      "number" => {
+         let default = spec.get::<_, Option<f64>>("default")?.unwrap_or_default();
+         if !default.is_finite() {
+            return Err(Exception::throw_range(
+               ctx,
+               &format!("setting {key}: finite default expected"),
+            ));
+         }
+         Kind::Number(default)
+      },
       "button" => Kind::Button(spec.get("onPress")?),
       other => {
          return Err(Exception::throw_type(

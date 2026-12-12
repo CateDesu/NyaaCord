@@ -1,6 +1,5 @@
 *
 
-!.cade
 !.editorconfig
 !.gitattributes
 !.gitignore
@@ -10,8 +9,6 @@
 !Cargo.lock
 !Cargo.toml
 !README.md
-!flake.lock
-!flake.nix
 
 !.github/
 !.github/*.py
@@ -29,27 +26,6 @@
 !crates/*/tests/**/*.rs
 !crates/runtime/phoenix.d.ts
 !crates/ui-desktop/src/dashboard.html
-!crates/ui-mobile/src/props.in
-!crates/ui-mobile/src/templates.json
-!crates/patcher/keys/
-!crates/patcher/keys/README.md
-!crates/patcher/keys/lineage
-!crates/patcher/keys/phoenix.der
-!crates/patcher/keys/phoenix.pk8
-
-!docs/
-!docs/phoenix-*.json
-!docs/phoenix-*.md
-
-!frida/
-!frida/*.js
-!frida/*.mjs
-!frida/*.sh
-!frida/package.json
-!frida/package-lock.json
-
-!nix/
-!nix/*.nix
 
 !plugins/
 !plugins/*/
@@ -60,16 +36,13 @@
 !plugins/tsconfig.json
 
 !scripts/
-!scripts/*.nu
 !scripts/*.ps1
 !scripts/*.py
 !scripts/*.sh
+!scripts/desktop.patch
 
-!web/
-!web/tools/
-!web/tools/*.ts
-!web/plugins/
-!web/plugins/frida-*.js
-!web/plugins/frida-gadget-*.so.gz
-!web/plugins/nyaacord.png
-!web/plugins/nyaacord.gif
+!scripts/bundle-plugins.ts
+
+!assets/
+!assets/nyaacord.png
+!assets/nyaacord.gif

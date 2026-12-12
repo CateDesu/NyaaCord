@@ -1,6 +1,7 @@
 // @description Stops your replies from pinging the person you reply to
 // @version 0.1.0
 // @author amaanq
+// @permissions discord-write
 
 interface AllowedMentions {
    parse?: string[];

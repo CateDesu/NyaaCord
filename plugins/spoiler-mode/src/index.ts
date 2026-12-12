@@ -1,13 +1,15 @@
 // @description Adds a toggle to automatically spoiler everything you send
-// @version 1.2.1
+// @version 1.2.2
 // @author cmdr-chara
+// @permissions messages discord-write
 
 const KEY = "enabled";
 const LIMIT = 2000;
 const ICON = "res://ic_mana_image_spoiler";
 const TINT_ON = 0xff5865f2;
 
-let on = phoenix.storage.get<boolean>(KEY) ?? false;
+const stored = phoenix.storage.get<boolean>(KEY);
+let on = typeof stored === "boolean" ? stored : false;
 
 const syncButton = () => {
   button.update({
@@ -32,6 +34,9 @@ const settings = phoenix.settings.define({
 });
 
 on = settings.enabled;
+if (stored !== on) {
+  phoenix.storage.set(KEY, on);
+}
 
 const wrapText = (text: string): string | undefined => {
   if (!text.trim() || text.includes("||")) return;
@@ -48,6 +53,7 @@ const button = phoenix.ui.addComposerButton({
   tint: on ? TINT_ON : undefined,
   onPress() {
     on = !on;
+    settings.enabled = on;
     phoenix.storage.set(KEY, on);
     syncButton();
     phoenix.ui.toast(on ? "Spoiler mode on" : "Spoiler mode off");

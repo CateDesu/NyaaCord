@@ -68,15 +68,7 @@ static QUEUE: Mutex<Vec<(EventId, String)>> = Mutex::new(Vec::new());
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-   #[allow(
-      clippy::missing_const_for_thread_local,
-      reason = "fires on Android only, where the initializer is already const"
-   )]
    static IN_JS: Cell<bool> = const { Cell::new(false) };
-   #[allow(
-      clippy::missing_const_for_thread_local,
-      reason = "fires on Android only, where the initializer is already const"
-   )]
    static HANDLING: Cell<Option<Handling>> = const { Cell::new(None) };
 }
 

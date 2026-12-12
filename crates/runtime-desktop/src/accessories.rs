@@ -129,7 +129,7 @@ fn precompute_items(mut items: Vec<RenderedAccessory>) -> Arc<[PrecomputedAccess
 }
 
 enum CacheEntry {
-   Pending(u64),
+   Pending,
    Ready(Arc<[PrecomputedAccessory]>),
 }
 
@@ -140,6 +140,7 @@ enum CacheLookup {
 }
 
 struct CacheSlot {
+   render: u64,
    entry: CacheEntry,
    last_used: AtomicU64,
 }
@@ -161,11 +162,23 @@ impl Cache {
       slot.last_used.store(tick, Ordering::Relaxed);
    }
 
-   fn new_slot(&self, entry: CacheEntry) -> CacheSlot {
-      CacheSlot {
-         entry,
-         last_used: AtomicU64::new(self.next_tick()),
+   fn begin_render(&mut self, mid: u64, max_entries: usize) -> u64 {
+      self.epoch = self.epoch.wrapping_add(1);
+      let render = self.epoch;
+      if let Some(slot) = self.entries.get_mut(&mid) {
+         slot.render = render;
+      } else {
+         self.evict_if_full(max_entries);
+         self.entries.insert(
+            mid,
+            CacheSlot {
+               render,
+               entry: CacheEntry::Pending,
+               last_used: AtomicU64::new(self.next_tick()),
+            },
+         );
       }
+      render
    }
 
    /// Evicts the oldest ~25% of entries by insertion/access order when the cache
@@ -199,10 +212,7 @@ impl Cache {
       if self.entries.contains_key(&message_id) {
          return false;
       }
-      self.evict_if_full(max_entries);
-      let epoch = self.epoch;
-      let slot = self.new_slot(CacheEntry::Pending(epoch));
-      self.entries.insert(message_id, slot);
+      self.begin_render(message_id, max_entries);
       true
    }
 
@@ -212,7 +222,7 @@ impl Cache {
       };
       self.touch(slot);
       match &slot.entry {
-         CacheEntry::Pending(_) => CacheLookup::PendingOrEmpty,
+         CacheEntry::Pending => CacheLookup::PendingOrEmpty,
          CacheEntry::Ready(items) if items.is_empty() => CacheLookup::PendingOrEmpty,
          CacheEntry::Ready(items) => CacheLookup::Ready(Arc::clone(items)),
       }
@@ -230,10 +240,9 @@ impl Cache {
       let mut pending = Vec::with_capacity(batch.len());
       for &mid in batch {
          if let Some(slot) = self.entries.get(&mid)
-            && let CacheEntry::Pending(epoch) = slot.entry
-            && epoch == self.epoch
+            && matches!(slot.entry, CacheEntry::Pending)
          {
-            pending.push((mid, epoch));
+            pending.push((mid, slot.render));
          }
       }
       pending
@@ -266,56 +275,62 @@ pub fn clear_cache() {
    cache.entries.clear();
 }
 
+#[cfg(test)]
 pub fn cache_epoch() -> u64 {
+   CACHE.read().unwrap_or_else(PoisonError::into_inner).epoch
+}
+
+pub fn begin_render(mid: u64) -> u64 {
+   CACHE
+      .write()
+      .unwrap_or_else(PoisonError::into_inner)
+      .begin_render(mid, MAX_CACHE_ENTRIES)
+}
+
+pub fn is_current_render(mid: u64, render: u64) -> bool {
    CACHE
       .read()
       .unwrap_or_else(PoisonError::into_inner)
-      .epoch
+      .entries
+      .get(&mid)
+      .is_some_and(|slot| slot.render == render)
+}
+
+pub fn is_pending_render(mid: u64, render: u64) -> bool {
+   CACHE
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .entries
+      .get(&mid)
+      .is_some_and(|slot| slot.render == render && matches!(slot.entry, CacheEntry::Pending))
 }
 
 fn set_rendered_in(
    cache: &mut Cache,
-   message_id: u64,
-   expected_epoch: Option<u64>,
+   mid: u64,
+   render: u64,
    items: Vec<RenderedAccessory>,
-   max_entries: usize,
 ) -> bool {
-   if let Some(epoch) = expected_epoch
-      && cache.epoch != epoch
-   {
+   let tick = cache.next_tick();
+   let Some(slot) = cache
+      .entries
+      .get_mut(&mid)
+      .filter(|slot| slot.render == render)
+   else {
       return false;
-   }
-   let precomputed = precompute_items(items);
-   if !cache.entries.contains_key(&message_id) {
-      cache.evict_if_full(max_entries);
-   }
-   let prev_same = matches!(
-      cache.entries.get(&message_id).map(|slot| &slot.entry),
-      Some(CacheEntry::Ready(old)) if old.as_ref() == precomputed.as_ref()
-   );
-   let slot = cache.new_slot(CacheEntry::Ready(precomputed));
-   cache.entries.insert(message_id, slot);
-   !prev_same
-}
-
-/// Stores freshly evaluated accessories for `message_id` and requests a repaint
-/// of Discord's window so edits/deletes appear immediately.
-pub fn set_rendered(message_id: u64, items: Vec<RenderedAccessory>) {
-   let changed = {
-      let mut cache = CACHE.write().unwrap_or_else(PoisonError::into_inner);
-      set_rendered_in(&mut cache, message_id, None, items, MAX_CACHE_ENTRIES)
    };
-   if changed {
-      invalidate_discord_windows();
-   }
+   let items = precompute_items(items);
+   let changed = !matches!(&slot.entry, CacheEntry::Ready(old) if old == &items);
+   slot.entry = CacheEntry::Ready(items);
+   slot.last_used.store(tick, Ordering::Relaxed);
+   changed
 }
 
-/// Stores asynchronously resolved accessories only if no `clear_cache` has
-/// invalidated `epoch` in the meantime.
-pub fn set_rendered_for_epoch(message_id: u64, epoch: u64, items: Vec<RenderedAccessory>) {
+/// Publishes results while this render still owns the message's cache slot.
+pub fn set_rendered(mid: u64, render: u64, items: Vec<RenderedAccessory>) {
    let changed = {
       let mut cache = CACHE.write().unwrap_or_else(PoisonError::into_inner);
-      set_rendered_in(&mut cache, message_id, Some(epoch), items, MAX_CACHE_ENTRIES)
+      set_rendered_in(&mut cache, mid, render, items)
    };
    if changed {
       invalidate_discord_windows();
@@ -328,18 +343,15 @@ fn finish_pending_in(
    epoch: u64,
    items: Vec<RenderedAccessory>,
 ) -> bool {
-   if cache.epoch != epoch {
-      return false;
-   }
-   let precomputed = precompute_items(items);
-   let non_empty = !precomputed.is_empty();
    let tick = cache.next_tick();
-   let Some(slot) = cache.entries.get_mut(&mid) else {
+   let slot = cache.entries.get_mut(&mid);
+   let Some(slot) =
+      slot.filter(|slot| slot.render == epoch && matches!(slot.entry, CacheEntry::Pending))
+   else {
       return false;
    };
-   if !matches!(slot.entry, CacheEntry::Pending(entry_epoch) if entry_epoch == epoch) {
-      return false;
-   }
+   let precomputed = precompute_items(items);
+   let non_empty = !precomputed.is_empty();
    slot.entry = CacheEntry::Ready(precomputed);
    slot.last_used.store(tick, Ordering::Relaxed);
    non_empty
@@ -366,21 +378,16 @@ pub fn finish_pending(mid: u64, epoch: u64, items: Vec<RenderedAccessory>) -> bo
 }
 
 #[cfg(test)]
-pub fn mark_pending_for_test(mid: u64) -> u64 {
-   CACHE.write().map_or(0, |mut cache| {
-      let epoch = cache.epoch;
-      let slot = cache.new_slot(CacheEntry::Pending(epoch));
-      cache.entries.insert(mid, slot);
-      epoch
-   })
-}
-
-#[cfg(test)]
 pub fn cached_for_test(mid: u64) -> Option<Vec<RenderedAccessory>> {
    let cache = CACHE.read().ok()?;
    match &cache.entries.get(&mid)?.entry {
-      CacheEntry::Pending(_) => None,
-      CacheEntry::Ready(items) => Some(items.iter().map(PrecomputedAccessory::to_rendered).collect()),
+      CacheEntry::Pending => None,
+      CacheEntry::Ready(items) => Some(
+         items
+            .iter()
+            .map(PrecomputedAccessory::to_rendered)
+            .collect(),
+      ),
    }
 }
 
@@ -472,7 +479,7 @@ fn lookup_cached_tint_rgba(message_id: u64) -> Option<u32> {
    let cache = CACHE.read().unwrap_or_else(PoisonError::into_inner);
    match &cache.entries.get(&message_id)?.entry {
       CacheEntry::Ready(items) => items.iter().rev().find_map(|item| item.tint_rgba),
-      CacheEntry::Pending(_) => None,
+      CacheEntry::Pending => None,
    }
 }
 
@@ -786,7 +793,7 @@ mod tests {
          tint: None,
       };
       let mut cache = Cache {
-         epoch: 1,
+         epoch: 0,
          clock: AtomicU64::new(0),
          entries: HashMap::new(),
       };
@@ -813,18 +820,21 @@ mod tests {
       assert!(Arc::ptr_eq(&ready, &ready_again));
 
       // A Ready entry populated by an async promise during drain is never clobbered.
+      let render = cache.begin_render(2, MAX_CACHE_ENTRIES);
       let async_items = vec![item(1, "from-promise"), item(2, "sync-2")];
-      assert!(set_rendered_in(
+      assert!(set_rendered_in(&mut cache, 2, render, async_items.clone()));
+      assert!(!finish_pending_in(
          &mut cache,
          2,
-         Some(1),
-         async_items.clone(),
-         MAX_CACHE_ENTRIES,
+         render,
+         vec![item(2, "sync-1")]
       ));
-      assert!(!finish_pending_in(&mut cache, 2, 1, vec![item(2, "sync-1")]));
       let kept = cache.lookup_ready(2).expect("async entry preserved");
       assert_eq!(
-         kept.iter().map(PrecomputedAccessory::to_rendered).collect::<Vec<_>>(),
+         kept
+            .iter()
+            .map(PrecomputedAccessory::to_rendered)
+            .collect::<Vec<_>>(),
          async_items
       );
 
@@ -832,11 +842,10 @@ mod tests {
       assert!(!finish_pending_in(&mut cache, 3, 1, vec![item(1, "stale")]));
       assert!(!cache.entries.contains_key(&3));
 
-      // After clear_cache bumps the epoch and GPUI re-marks mid pending,
-      // a stale worker or async promise from epoch 1 cannot overwrite epoch 2.
-      cache.epoch = 2;
+      // Evicting and reusing a slot invalidates both worker and promise results.
       cache.entries.clear();
       assert!(cache.mark_pending_in(4, MAX_CACHE_ENTRIES));
+      let fresh_render = cache.entries[&4].render;
       assert!(!finish_pending_in(
          &mut cache,
          4,
@@ -846,15 +855,19 @@ mod tests {
       assert!(!set_rendered_in(
          &mut cache,
          4,
-         Some(1),
+         1,
          vec![item(1, "stale-async")],
-         MAX_CACHE_ENTRIES,
       ));
       assert!(matches!(
          cache.entries.get(&4).map(|slot| &slot.entry),
-         Some(CacheEntry::Pending(2))
+         Some(CacheEntry::Pending)
       ));
-      assert!(finish_pending_in(&mut cache, 4, 2, vec![item(1, "fresh")]));
+      assert!(finish_pending_in(
+         &mut cache,
+         4,
+         fresh_render,
+         vec![item(1, "fresh")]
+      ));
       let fresh = cache.lookup_ready(4).expect("fresh entry");
       assert_eq!(fresh.len(), 1);
       assert_eq!(fresh[0].text, "fresh");
@@ -863,7 +876,7 @@ mod tests {
    #[test]
    fn partial_eviction_drops_oldest_quarter_and_keeps_recently_used_entries() {
       let mut cache = Cache {
-         epoch: 1,
+         epoch: 0,
          clock: AtomicU64::new(0),
          entries: HashMap::new(),
       };
@@ -879,7 +892,8 @@ mod tests {
       };
 
       for id in 1..=8 {
-         assert!(set_rendered_in(&mut cache, id, None, make(id), 8));
+         let render = cache.begin_render(id, 8);
+         assert!(set_rendered_in(&mut cache, id, render, make(id)));
       }
       assert_eq!(cache.entries.len(), 8);
 
@@ -910,34 +924,34 @@ mod tests {
    #[test]
    fn worker_batch_collects_and_commits_current_epoch_pending_entries() {
       let mut cache = Cache {
-         epoch: 3,
+         epoch: 0,
          clock: AtomicU64::new(0),
          entries: HashMap::new(),
       };
       assert!(cache.mark_pending_in(10, MAX_CACHE_ENTRIES));
       assert!(cache.mark_pending_in(20, MAX_CACHE_ENTRIES));
+      let render = cache.begin_render(30, MAX_CACHE_ENTRIES);
       assert!(set_rendered_in(
          &mut cache,
          30,
-         Some(3),
+         render,
          vec![RenderedAccessory {
             priority: 0,
             text: "already-ready".to_owned(),
             color: None,
             tint: None,
          }],
-         MAX_CACHE_ENTRIES,
       ));
 
       let pending = cache.collect_pending(&[10, 20, 30, 40]);
-      assert_eq!(pending, vec![(10, 3), (20, 3)]);
+      assert_eq!(pending, vec![(10, 1), (20, 2)]);
 
       let any_visible = finish_pending_batch_in(
          &mut cache,
          vec![
             (
                10,
-               3,
+               1,
                vec![RenderedAccessory {
                   priority: 0,
                   text: "ok-10".to_owned(),
@@ -945,7 +959,7 @@ mod tests {
                   tint: None,
                }],
             ),
-            (20, 3, Vec::new()),
+            (20, 2, Vec::new()),
             // Stale epoch result in the same batch must be ignored.
             (
                10,

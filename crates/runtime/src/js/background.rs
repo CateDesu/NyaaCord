@@ -10,7 +10,7 @@ use std::{
    thread::{self, JoinHandle},
 };
 
-use rquickjs::{CatchResultExt, Ctx, Exception, Value};
+use rquickjs::{CatchResultExt, Ctx, Exception, Function, Value};
 
 use crate::{
    discord, fetch,
@@ -249,7 +249,9 @@ impl Engine {
    /// awaited it.
    pub fn settle(&self, id: u64, settlement: Settlement) {
       self.with(|ctx| {
-         let Some((resolve, reject)) = ctx
+         let Some(PendingJob {
+            resolve, reject, ..
+         }) = ctx
             .userdata::<Registry<'_>>()
             .and_then(|registry| registry.pending.borrow_mut().remove(&id))
          else {
@@ -332,7 +334,16 @@ fn try_acquire_interactive(
    }
 }
 
-fn register_pending<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<(rquickjs::Promise<'js>, u64)> {
+pub(super) struct PendingJob<'js> {
+   pub(super) plugin: Option<Box<str>>,
+   resolve: Function<'js>,
+   reject: Function<'js>,
+}
+
+fn register_pending<'js>(
+   ctx: &Ctx<'js>,
+   plugin: Option<&str>,
+) -> rquickjs::Result<(rquickjs::Promise<'js>, u64)> {
    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
    let (promise, resolve, reject) = ctx.promise()?;
@@ -341,7 +352,14 @@ fn register_pending<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<(rquickjs::Promise<
       .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?
       .pending
       .borrow_mut()
-      .insert(id, (resolve, reject));
+      .insert(
+         id,
+         PendingJob {
+            plugin: plugin.map(Into::into),
+            resolve,
+            reject,
+         },
+      );
    Ok((promise, id))
 }
 
@@ -356,7 +374,7 @@ fn rejected_promise<'js>(
 }
 
 fn reject_pending(ctx: &Ctx<'_>, id: u64, message: &str) -> rquickjs::Result<()> {
-   let Some((_, reject)) = ctx
+   let Some(PendingJob { reject, .. }) = ctx
       .userdata::<Registry<'_>>()
       .and_then(|registry| registry.pending.borrow_mut().remove(&id))
    else {
@@ -382,10 +400,11 @@ fn settle_job(id: u64, work: impl FnOnce() -> Settlement + Send + 'static) {
 
 fn schedule_in_pool<'js>(
    ctx: &Ctx<'js>,
+   plugin: Option<&str>,
    pool: &WorkerPool,
    work: impl FnOnce() -> Settlement + Send + 'static,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
-   let (promise, id) = register_pending(ctx)?;
+   let (promise, id) = register_pending(ctx, plugin)?;
    if !pool.submit(move || settle_job(id, work)) {
       reject_pending(ctx, id, "failed to start background worker")?;
    }
@@ -398,20 +417,31 @@ pub fn in_background<'js>(
    ctx: &Ctx<'js>,
    work: impl FnOnce() -> Settlement + Send + 'static,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
-   schedule_in_pool(ctx, network_pool(), work)
+   schedule_in_pool(ctx, None, network_pool(), work)
+}
+
+/// Drops the job's JS continuation if its plugin unloads before it finishes.
+pub fn in_background_for<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   work: impl FnOnce() -> Settlement + Send + 'static,
+) -> rquickjs::Result<rquickjs::Promise<'js>> {
+   schedule_in_pool(ctx, Some(plugin), network_pool(), work)
 }
 
 /// Runs fast local store queries on a dedicated small pool so slow network
 /// fetches cannot block them.
 pub fn in_background_local<'js>(
    ctx: &Ctx<'js>,
+   plugin: &str,
    work: impl FnOnce() -> Settlement + Send + 'static,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
-   schedule_in_pool(ctx, local_pool(), work)
+   schedule_in_pool(ctx, Some(plugin), local_pool(), work)
 }
 
 fn schedule_interactive<'js>(
    ctx: &Ctx<'js>,
+   plugin: &str,
    counter: &'static AtomicUsize,
    limit: usize,
    spawner: Spawner,
@@ -420,7 +450,7 @@ fn schedule_interactive<'js>(
    let Some(permit) = try_acquire_interactive(counter, limit) else {
       return rejected_promise(ctx, "too many interactive dialogs in flight");
    };
-   let (promise, id) = register_pending(ctx)?;
+   let (promise, id) = register_pending(ctx, Some(plugin))?;
    if let Err(err) = spawner(
       "phoenix-dialog".to_owned(),
       Box::new(move || {
@@ -443,10 +473,12 @@ fn schedule_interactive<'js>(
 /// modals never occupy the shared background pools or spawn unbounded threads.
 pub fn in_background_interactive<'js>(
    ctx: &Ctx<'js>,
+   plugin: &str,
    work: impl FnOnce() -> Settlement + Send + 'static,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
    schedule_interactive(
       ctx,
+      plugin,
       &ACTIVE_INTERACTIVE,
       MAX_INTERACTIVE_WORKERS,
       default_spawn,
@@ -605,7 +637,7 @@ mod tests {
       let rejected_int = Arc::clone(&rejected);
 
       engine.with(|ctx| {
-         let p1 = schedule_in_pool(&ctx, &failing_pool, || Settlement::Int(Ok(1)))
+         let p1 = schedule_in_pool(&ctx, Some("test"), &failing_pool, || Settlement::Int(Ok(1)))
             .expect("pool promise");
          let capture1 = rquickjs::Function::new(ctx.clone(), move |err: Value<'_>| {
             let msg = err
@@ -623,7 +655,7 @@ mod tests {
             .call::<_, ()>((rquickjs::function::This(p1.clone()), Value::new_undefined(ctx.clone()), capture1))
             .expect("attach 1");
 
-         let p2 = schedule_interactive(&ctx, &FAIL_COUNTER, 2, failing_spawn, || {
+         let p2 = schedule_interactive(&ctx, "test", &FAIL_COUNTER, 2, failing_spawn, || {
             Settlement::Int(Ok(2))
          })
          .expect("interactive promise");
@@ -678,24 +710,32 @@ mod tests {
       engine.with(|ctx| {
          for _ in 0..2 {
             let g = Arc::clone(&gate);
-            let _ = schedule_interactive(&ctx, &TEST_INTERACTIVE, 2, default_spawn, move || {
-               let (lock, cv) = &*g;
-               let mut open = lock.lock().unwrap_or_else(PoisonError::into_inner);
-               while !*open {
-                  open = cv.wait(open).unwrap_or_else(PoisonError::into_inner);
-               }
-               drop(open);
-               Settlement::Int(Ok(0))
-            })
+            let _ = schedule_interactive(
+               &ctx,
+               "test",
+               &TEST_INTERACTIVE,
+               2,
+               default_spawn,
+               move || {
+                  let (lock, cv) = &*g;
+                  let mut open = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                  while !*open {
+                     open = cv.wait(open).unwrap_or_else(PoisonError::into_inner);
+                  }
+                  drop(open);
+                  Settlement::Int(Ok(0))
+               },
+            )
             .expect("within cap");
          }
          assert_eq!(TEST_INTERACTIVE.load(Ordering::Acquire), 2);
 
          // Third concurrent dialog exceeds cap=2 and rejects cleanly without spawning.
-         let overflow = schedule_interactive(&ctx, &TEST_INTERACTIVE, 2, default_spawn, || {
-            Settlement::Int(Ok(99))
-         })
-         .expect("overflow promise");
+         let overflow =
+            schedule_interactive(&ctx, "test", &TEST_INTERACTIVE, 2, default_spawn, || {
+               Settlement::Int(Ok(99))
+            })
+            .expect("overflow promise");
          assert_eq!(TEST_INTERACTIVE.load(Ordering::Acquire), 2);
          let on_err = rquickjs::Function::new(ctx.clone(), move |_err: Value<'_>| {
             rejected_cb.fetch_add(1, Ordering::Relaxed);
@@ -733,7 +773,7 @@ mod tests {
       let rejected = Arc::new(AtomicUsize::new(0));
       let rejected_cb = Arc::clone(&rejected);
       let id = engine.with(|ctx| {
-         let (promise, id) = register_pending(&ctx).expect("register");
+         let (promise, id) = register_pending(&ctx, Some("test")).expect("register");
          let on_err = rquickjs::Function::new(ctx.clone(), move |_err: Value<'_>| {
             rejected_cb.fetch_add(1, Ordering::Relaxed);
          })

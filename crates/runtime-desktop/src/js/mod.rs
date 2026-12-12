@@ -4,15 +4,21 @@
 pub mod native;
 pub mod ui;
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 use rquickjs::{Ctx, Function, JsLifetime};
 
 use crate::{
    accessories, composer, context_menu, emoji,
    js::ui::{DesktopAccessory, DesktopAction, DesktopComposerButton},
-   typing,
+   modal, typing,
 };
+
+struct PluginPage<'js> {
+   id: u64,
+   plugin: String,
+   buttons: HashMap<u64, Function<'js>>,
+}
 
 /// What plugins registered with the desktop UI, kept in the runtime's userdata
 /// next to the core's registry.
@@ -24,8 +30,8 @@ pub struct Desktop<'js> {
    pub actions: RefCell<Vec<DesktopAction<'js>>>,
    /// `phoenix.ui.addComposerButton` buttons.
    pub composer_buttons: RefCell<Vec<DesktopComposerButton<'js>>>,
-   /// Active `phoenix.ui.openPage` button callbacks, keyed by button ID.
-   pub page_buttons: RefCell<HashMap<u64, (u64, String, Function<'js>)>>,
+   page: RefCell<Option<PluginPage<'js>>>,
+   choice: RefCell<Option<(String, Arc<modal::Choice>)>>,
    /// `phoenix.messages.onEmojiPick` handlers by id and plugin. Desktop has
    /// no picker presses to give them, only the unlock they turn on.
    pub emoji_pickers: RefCell<Vec<(u64, String)>>,
@@ -75,10 +81,20 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    }
    drop(buttons);
 
-   registry
-      .page_buttons
+   let page = registry
+      .page
       .borrow_mut()
-      .retain(|_, (_, plugin, _)| plugin != name);
+      .take_if(|page| page.plugin == name);
+   if let Some(page) = page {
+      modal::close_page(page.id);
+   }
+   let choice = registry
+      .choice
+      .borrow_mut()
+      .take_if(|(owner, _)| owner == name);
+   if let Some((_, choice)) = choice {
+      modal::dismiss_choice(&choice);
+   }
 
    let mut pickers = registry.emoji_pickers.borrow_mut();
    pickers.retain(|(_, plugin)| plugin != name);

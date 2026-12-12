@@ -273,7 +273,7 @@ unsafe extern "C" fn menu_action_callback(
    });
 }
 
-/// Maps well-known mobile/plugin icon names to Desktop Phoenix's verified
+/// Maps well-known plugin icon names to Desktop Phoenix's verified
 /// Mana icon enum values (observed in `MessageContextMenu`).
 fn map_icon(icon: Option<&str>) -> Option<u16> {
    let icon = icon?;

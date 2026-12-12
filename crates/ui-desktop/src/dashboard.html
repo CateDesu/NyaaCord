@@ -75,7 +75,6 @@
   .badge.desktop { background: rgba(35,165,90,0.18); color: #86efac; border: 1px solid rgba(35,165,90,0.4); }
   .badge.partial { background: rgba(245,158,11,0.16); color: #fcd34d; border: 1px solid rgba(245,158,11,0.35); }
   .badge.unverified { background: rgba(147,197,253,0.14); color: #93c5fd; border: 1px solid rgba(147,197,253,0.32); }
-  .badge.mobile { background: rgba(168,85,247,0.2); color: #d8b4fe; border: 1px solid rgba(192,132,252,0.48); }
   nav button {
     all: unset;
     cursor: pointer;
@@ -404,15 +403,13 @@ let updatePollRefreshPlugins = false;
 const DESKTOP_FULL = new Set([
   'silent-typing', 'message-latency', 'message-logger', 'no-gift-button',
   'no-profile-themes', 'no-reply-mention', 'spoiler-mode', 'text-replace',
-  'view-raw', 'global-badges', 'dearrow', 'translate', 'clear-urls', 'fix-embeds'
+  'view-raw', 'global-badges', 'dearrow', 'translate', 'clear-urls', 'fix-embeds', 'favorite-media'
 ]);
 const DESKTOP_PARTIAL = new Set(['fakenitro']);
-const MOBILE_ONLY = new Set(['hide-composer-buttons', 'reviewdb', 'taptap', 'example']);
 
 function compatBadge(name) {
   if (DESKTOP_FULL.has(name)) return '<span class="badge desktop">Desktop Ready</span>';
   if (DESKTOP_PARTIAL.has(name)) return '<span class="badge partial">Partial Desktop</span>';
-  if (MOBILE_ONLY.has(name)) return '<span class="badge mobile">Mobile Only</span>';
   return '<span class="badge unverified">Unverified</span>';
 }
 
@@ -646,29 +643,46 @@ async function loadPlugins() {
 
           if (s.type === 'switch') {
             ctrl.innerHTML = `<label class="switch"><input type="checkbox" ${s.value ? 'checked' : ''} /><span class="slider"></span></label>`;
-            ctrl.querySelector('input').onchange = async (e) => {
-              const ok = await save(e.target.checked);
-              if (!ok) e.target.checked = !e.target.checked;
+            const toggle = ctrl.querySelector('input');
+            toggle.onchange = async () => {
+              toggle.disabled = true;
+              if (!await save(toggle.checked)) toggle.checked = !toggle.checked;
+              toggle.disabled = false;
             };
           } else if (s.type === 'text' || s.type === 'secret') {
-            const inp = document.createElement('input');
-            inp.type = s.type === 'secret' ? 'password' : 'text';
-            inp.value = s.type === 'secret' ? '' : (s.value || '');
-            inp.placeholder = s.type === 'secret' ? (s.has_value ? '•••••••• (set)' : 'Enter secret') : '';
+            const secret = s.type === 'secret';
+            const inp = document.createElement(secret ? 'input' : 'textarea');
+            if (secret) {
+              inp.type = 'password';
+              inp.placeholder = s.has_value ? '•••••••• (set)' : 'Enter secret';
+            } else {
+              inp.rows = 2;
+              inp.value = s.value || '';
+            }
             const btn = document.createElement('button');
             btn.className = 'btn';
             btn.textContent = 'Save';
-            btn.onclick = async () => {
-              if (s.type === 'secret' && !inp.value) {
-                notify('Enter a value before saving a secret', true);
-                return;
-              }
-              if (await save(inp.value) && s.type === 'secret') {
-                inp.value = '';
-                inp.placeholder = '•••••••• (set)';
-              }
-            };
+            btn.onclick = () => save(inp.value);
             ctrl.append(inp, btn);
+            if (secret) {
+              const clear = document.createElement('button');
+              clear.className = 'btn';
+              clear.textContent = 'Clear';
+              clear.disabled = !s.has_value;
+              const saveSecret = async (value) => {
+                inp.disabled = btn.disabled = clear.disabled = true;
+                if (await save(value)) {
+                  s.has_value = value.length > 0;
+                  inp.value = '';
+                  inp.placeholder = s.has_value ? '•••••••• (set)' : 'Enter secret';
+                }
+                inp.disabled = btn.disabled = false;
+                clear.disabled = !s.has_value;
+              };
+              btn.onclick = () => inp.value ? saveSecret(inp.value) : notify('Enter a value before saving a secret', true);
+              clear.onclick = () => saveSecret('');
+              ctrl.append(clear);
+            }
           } else if (s.type === 'number') {
             const inp = document.createElement('input');
             inp.type = 'number';
@@ -696,7 +710,12 @@ async function loadPlugins() {
               if (opt.value === s.value) o.selected = true;
               sel.append(o);
             }
-            sel.onchange = () => save(sel.value);
+            sel.onchange = async () => {
+              sel.disabled = true;
+              if (await save(sel.value)) s.value = sel.value;
+              else sel.value = s.value;
+              sel.disabled = false;
+            };
             ctrl.append(sel);
           } else if (s.type === 'button') {
             const btn = document.createElement('button');
@@ -758,7 +777,7 @@ async function loadCatalog() {
     }
     root.innerHTML = '';
     const sorted = [...data.plugins].sort((a, b) => {
-      const rank = (n) => DESKTOP_FULL.has(n) ? 0 : (DESKTOP_PARTIAL.has(n) ? 1 : (MOBILE_ONLY.has(n) ? 3 : 2));
+      const rank = (n) => DESKTOP_FULL.has(n) ? 0 : (DESKTOP_PARTIAL.has(n) ? 1 : 2);
       return rank(a.name) - rank(b.name) || a.name.localeCompare(b.name);
     });
     for (const item of sorted) {

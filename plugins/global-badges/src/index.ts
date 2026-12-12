@@ -2,6 +2,7 @@
 // @version 0.5.8
 // @author iFlex0x, wolfieeeeeeee
 // @warning Fetches badges from Equibadges (badges.equicord.org)
+// @permissions discord http
 
 const API = "https://badges.equicord.org/users";
 const TTL = 6 * 60 * 60 * 1000;

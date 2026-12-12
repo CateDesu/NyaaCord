@@ -521,10 +521,42 @@ fn atomic_upgrade_through_redirect_creates_previous_and_rolls_back() {
       .collect();
    assert_eq!(entries.len(), 2, "unexpected temp files left: {entries:?}");
 
+   let replacement = dir.path().join("replacement");
+   fs::write(
+      &replacement,
+      build_fake_appimage(b"another installed release", 0),
+   )
+   .expect("stage replacement");
+   let concurrent = apply_update(&release, &target, &cfg, &mut |_, _| {
+      if replacement.exists() {
+         fs::rename(&replacement, &target).expect("replace target during download");
+      }
+   });
+   assert!(concurrent.is_err());
+   assert_eq!(
+      fs::read(&target).unwrap(),
+      build_fake_appimage(b"another installed release", 0)
+   );
+   assert_eq!(fs::read(&prev).unwrap(), v1);
+
+   fs::write(&target, &v2).expect("restore v2 fixture");
+   fs::set_permissions(&target, Permissions::from_mode(0o644)).unwrap();
+   let retry = apply_update(&release, &target, &cfg, &mut |_, _| {}).expect("repeat update");
+   assert_ne!(
+      fs::metadata(&target).unwrap().permissions().mode() & 0o100,
+      0
+   );
+   assert_eq!(retry.previous.as_ref(), Some(&prev));
+   assert_eq!(fs::read(&prev).expect("backup after retry"), v1);
+
    let restored_from = rollback(&target).expect("rollback to v1");
    assert_eq!(restored_from, prev);
    assert_eq!(fs::read(&target).expect("read rolled back target"), v1);
    assert!(prev.exists(), "backup file should remain intact");
+   rollback(&target).expect("repeat rollback");
+   apply_update(&release, &target, &cfg, &mut |_, _| {}).expect("update after rollback");
+   assert_eq!(fs::read(&prev).expect("backup after reapplying"), v1);
+   assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 
 #[test]
@@ -826,6 +858,8 @@ fn relaunch_watchdog_rolls_back_crashing_target() {
    let prev = previous_path(&target);
    let v1_good = build_fake_appimage(b"watchdog-good-v1", 0);
    let v2_crash = build_fake_appimage(b"watchdog-crash-v2", 1);
+   let unrelated_version = dir.path().join("version");
+   fs::write(&unrelated_version, "keep").expect("write unrelated file");
 
    fs::write(&prev, &v1_good).expect("write good prev");
    fs::set_permissions(&prev, Permissions::from_mode(0o755)).expect("chmod prev");
@@ -854,6 +888,42 @@ fn relaunch_watchdog_rolls_back_crashing_target() {
       rolled_back,
       "watchdog did not restore previous AppImage after crash"
    );
+   assert_eq!(
+      fs::read_to_string(unrelated_version).expect("read version"),
+      "keep"
+   );
+}
+
+#[test]
+fn watchdog_preserves_an_update_installed_while_the_client_is_starting() {
+   let dir = TempDir::new("watchdog-concurrent");
+   let target = dir.path().join("package");
+   let prev = previous_path(&target);
+   let scripts = dir.path().join("scripts");
+   fs::create_dir(&scripts).expect("create watchdog temp dir");
+   fs::write(&target, "#!/bin/sh\nmv \"$0.next\" \"$0\"\nexit 1\n").unwrap();
+   fs::set_permissions(&target, Permissions::from_mode(0o755)).unwrap();
+   let newer = build_fake_appimage(b"other update", 0);
+   fs::write(dir.path().join("package.next"), &newer).unwrap();
+   fs::write(&prev, build_fake_appimage(b"previous release", 0)).unwrap();
+
+   let status = Command::new(env!("CARGO_BIN_EXE_nyaacord-updater"))
+      .env("TMPDIR", &scripts)
+      .args(["relaunch", "--wait-pid", "1", "--target"])
+      .arg(&target)
+      .arg("--previous")
+      .arg(&prev)
+      .status()
+      .expect("start watchdog");
+   assert!(status.success());
+   for _ in 0..100 {
+      if fs::read_dir(&scripts).unwrap().next().is_none() {
+         break;
+      }
+      thread::sleep(Duration::from_millis(50));
+   }
+   assert!(fs::read_dir(scripts).unwrap().next().is_none());
+   assert_eq!(fs::read(target).unwrap(), newer);
 }
 
 #[test]
@@ -861,10 +931,11 @@ fn cli_check_update_verify_and_rollback_end_to_end() {
    let bin = env!("CARGO_BIN_EXE_nyaacord-updater");
    let dir = TempDir::new("cli");
    let target = dir.path().join("NyaaCord-x86_64.AppImage");
-   let v1 = build_fake_appimage(b"cli-v1", 0);
-   let v2 = build_fake_appimage(b"cli-v2", 0);
+   let v1 = build_versioned_appimage(b"cli-v1", "0.1.0");
+   let v2 = build_versioned_appimage(b"cli-v2", "0.2.0");
    let v2_sha = sha256_bytes(&v2);
    fs::write(&target, &v1).expect("write v1");
+   fs::set_permissions(&target, Permissions::from_mode(0o755)).expect("chmod v1");
 
    let mut asset_routes = HashMap::new();
    asset_routes.insert(
@@ -877,31 +948,20 @@ fn cli_check_update_verify_and_rollback_end_to_end() {
       "tag_name": "v0.2.0",
       "draft": false,
       "html_url": "https://github.com/CateDesu/NyaaCord/releases/tag/v0.2.0",
-      "assets": [
-         {
-            "name": "NyaaCord-x86_64.AppImage",
-            "browser_download_url": asset_server.url("/v2.AppImage"),
-            "size": v2.len(),
-            "digest": format!("sha256:{v2_sha}")
-         }
-      ]
+      "assets": [{
+         "name": "NyaaCord-x86_64.AppImage",
+         "browser_download_url": asset_server.url("/v2.AppImage"),
+         "size": v2.len(),
+         "digest": format!("sha256:{v2_sha}")
+      }]
    });
-   let mut api_routes = HashMap::new();
-   api_routes.insert(
+   let api_server = MockServer::start(HashMap::from([(
       "/latest".to_owned(),
       MockResponse::ok("application/json", release_json.to_string().into_bytes()),
-   );
-   let api_server = MockServer::start(api_routes);
+   )]));
 
    let check_out = Command::new(bin)
-      .args([
-         "check",
-         "--current",
-         "0.1.0",
-         "--api",
-         &api_server.url("/latest"),
-         "--json",
-      ])
+      .args(["check", "--current", "0.1.0", "--api", &api_server.url("/latest"), "--json"])
       .output()
       .expect("run check");
    assert!(check_out.status.success(), "{check_out:?}");
@@ -940,6 +1000,15 @@ fn cli_check_update_verify_and_rollback_end_to_end() {
       .expect("run verify");
    assert!(verify_out.status.success(), "{verify_out:?}");
 
+   let stale_rollback = Command::new(bin)
+      .env("NYAACORD_ROLLBACK_IF_CURRENT", "0:0:0")
+      .args(["rollback", "--target"])
+      .arg(&target)
+      .output()
+      .expect("run stale rollback");
+   assert!(!stale_rollback.status.success());
+   assert_eq!(fs::read(&target).unwrap(), v2);
+
    let rollback_out = Command::new(bin)
       .args(["rollback", "--target", target.to_str().expect("utf8 path")])
       .output()
@@ -954,4 +1023,266 @@ fn cli_check_update_verify_and_rollback_end_to_end() {
       .output()
       .expect("run relative verify");
    assert!(rel_verify.status.success(), "{rel_verify:?}");
+}
+
+#[test]
+fn cli_update_refuses_stale_downgrade_unless_forced() {
+   let bin = env!("CARGO_BIN_EXE_nyaacord-updater");
+   let dir = TempDir::new("cli-stale");
+   let target = dir.path().join("NyaaCord-x86_64.AppImage");
+   let backup = previous_path(&target);
+   let version = dir.path().join("version");
+   let v1 = build_versioned_appimage(b"stale-v1", "0.1.0");
+   let v2 = build_versioned_appimage(b"stale-v2", "0.2.0");
+   let v3 = build_versioned_appimage(b"newer-v3", "0.3.0");
+   let v2_sha = sha256_bytes(&v2);
+   fs::write(dir.path().join("sunbird"), "#!/bin/sh\n").expect("write sunbird");
+   fs::write(&version, "0.3.0\n").expect("write version");
+   fs::write(&target, &v3).expect("write v3");
+   fs::set_permissions(&target, Permissions::from_mode(0o755)).expect("chmod v3");
+   fs::write(&backup, &v1).expect("write backup v1");
+   fs::set_permissions(&backup, Permissions::from_mode(0o755)).expect("chmod backup");
+
+   let asset_server = MockServer::start(HashMap::from([(
+      "/v2.AppImage".to_owned(),
+      MockResponse::ok("application/octet-stream", v2.clone()),
+   )]));
+   let release_json = serde_json::json!({
+      "tag_name": "v0.2.0",
+      "draft": false,
+      "html_url": "https://github.com/CateDesu/NyaaCord/releases/tag/v0.2.0",
+      "assets": [{
+         "name": "NyaaCord-x86_64.AppImage",
+         "browser_download_url": asset_server.url("/v2.AppImage"),
+         "size": v2.len(),
+         "digest": format!("sha256:{v2_sha}")
+      }]
+   });
+   let api_server = MockServer::start(HashMap::from([(
+      "/latest".to_owned(),
+      MockResponse::ok("application/json", release_json.to_string().into_bytes()),
+   )]));
+
+   // Running an older 0.1.0 launcher against a target already at 0.3.0 must not
+   // downgrade to 0.2.0.
+   let skip_out = Command::new(bin)
+      .args([
+         "update",
+         "--current",
+         "0.1.0",
+         "--target",
+         target.to_str().expect("utf8 path"),
+         "--api",
+         &api_server.url("/latest"),
+      ])
+      .output()
+      .expect("run guarded update");
+   assert!(skip_out.status.success(), "{skip_out:?}");
+   assert_eq!(asset_server.hits("/v2.AppImage"), 0);
+   assert_eq!(fs::read(&target).expect("v3 preserved"), v3);
+   assert_eq!(fs::read(&backup).expect("backup preserved"), v1);
+   assert_eq!(fs::read_to_string(&version).unwrap(), "0.3.0\n");
+   assert!(
+      String::from_utf8_lossy(&skip_out.stdout).contains("0.3.0"),
+      "expected installed version in output: {skip_out:?}"
+   );
+
+   // Explicit --force replaces the target and syncs the managed version stamp,
+   // and rollback restores both.
+   let force_out = Command::new(bin)
+      .args([
+         "update",
+         "--current",
+         "0.1.0",
+         "--target",
+         target.to_str().expect("utf8 path"),
+         "--api",
+         &api_server.url("/latest"),
+         "--force",
+         "--quiet",
+      ])
+      .output()
+      .expect("run forced update");
+   assert!(force_out.status.success(), "{force_out:?}");
+   assert_eq!(asset_server.hits("/v2.AppImage"), 1);
+   assert_eq!(fs::read(&target).expect("v2 installed"), v2);
+   assert_eq!(fs::read(&backup).expect("v3 backed up"), v3);
+   assert_eq!(fs::read_to_string(&version).unwrap(), "0.2.0\n");
+
+   let rb_out = Command::new(bin)
+      .args(["rollback", "--target", target.to_str().expect("utf8 path")])
+      .output()
+      .expect("run rollback");
+   assert!(rb_out.status.success(), "{rb_out:?}");
+   assert_eq!(fs::read(&target).expect("v3 restored"), v3);
+   assert_eq!(fs::read_to_string(&version).unwrap(), "0.3.0\n");
+}
+
+/// Builds a fake `AppImage` that prints `256\n` on `--appimage-offset` and
+/// the requested five-character release on `--version`.
+fn build_versioned_appimage(payload: &[u8], version: &str) -> Vec<u8> {
+   let mut buf = build_fake_appimage(payload, 0);
+   // At 0x78 (0x400078): check argc >= 2 && argv[1][2] == 'v'.
+   // Offset 0xB8 (0x4000B8) holds "256\n", 0xC0 (0x4000C0) holds "NyaaCord 0.1.0\n".
+   #[rustfmt::skip]
+   let code: [u8; 64] = [
+      0x48, 0x8D, 0x35, 0x39, 0x00, 0x00, 0x00, // 0x78: lea rsi, [rip + 0x39] -> 0xB8 ("256\n")
+      0xBA, 0x04, 0x00, 0x00, 0x00,             // 0x7F: mov edx, 4
+      0x48, 0x83, 0x3C, 0x24, 0x02,             // 0x84: cmp qword ptr [rsp], 2
+      0x72, 0x18,                               // 0x89: jb 0xA3
+      0x48, 0x8B, 0x44, 0x24, 0x10,             // 0x8B: mov rax, [rsp + 16]
+      0x80, 0x78, 0x02, b'v',                   // 0x90: cmp byte ptr [rax + 2], 'v'
+      0x75, 0x0D,                               // 0x94: jne 0xA3
+      0x48, 0x8D, 0x35, 0x23, 0x00, 0x00, 0x00, // 0x96: lea rsi, [rip + 0x23] -> 0xC0 ("NyaaCord 0.1.0\n")
+      0xBA, 0x0F, 0x00, 0x00, 0x00,             // 0x9D: mov edx, 15
+      0x90,                                     // 0xA2: nop
+      0xB8, 0x01, 0x00, 0x00, 0x00,             // 0xA3: mov eax, 1 (write)
+      0xBF, 0x01, 0x00, 0x00, 0x00,             // 0xA8: mov edi, 1
+      0x0F, 0x05,                               // 0xAD: syscall
+      0xB8, 0x3C, 0x00, 0x00, 0x00,             // 0xAF: mov eax, 60 (exit)
+      0x31, 0xFF,                               // 0xB4: xor edi, edi
+      0x0F, 0x05,                               // 0xB6: syscall
+   ];
+   buf[0x78..0x78 + code.len()].copy_from_slice(&code);
+   buf[0xB8..0xBC].copy_from_slice(b"256\n");
+   buf[0xC0..0xCF].copy_from_slice(b"NyaaCord 0.1.0\n");
+   buf[0xC9..0xCE].copy_from_slice(version.as_bytes());
+   buf
+}
+
+#[test]
+fn guarded_update_uses_the_installed_image_version_and_preserves_concurrent_replacements() {
+   use phoenix_updater::appimage::{
+      CheckedAppImageUpdate,
+      apply_update_if_newer,
+   };
+
+   let dir = TempDir::new("guarded-update");
+   let target = dir.path().join("renamed.AppImage");
+   let backup = previous_path(&target);
+   let old = build_versioned_appimage(b"older", "0.1.0");
+   let candidate = build_versioned_appimage(b"release", "0.2.0");
+   let newer = build_versioned_appimage(b"newer", "0.3.0");
+   let server = MockServer::start(HashMap::from([(
+      "/release".to_owned(),
+      MockResponse::ok("application/octet-stream", candidate.clone()),
+   )]));
+   let cfg = test_config(server.url("/unused"));
+   let release = ReleaseInfo {
+      version:      "0.2.0".to_owned(),
+      tag_name:     "v0.2.0".to_owned(),
+      asset_name:   "NyaaCord-x86_64.AppImage".to_owned(),
+      download_url: server.url("/release"),
+      size:         candidate.len() as u64,
+      sha256:       sha256_bytes(&candidate),
+      release_url:  server.url("/tag"),
+   };
+   let install = |path: &Path, bytes: &[u8]| {
+      fs::write(path, bytes).unwrap();
+      fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
+   };
+   install(&backup, &old);
+   for (image, expected) in [(&newer, "0.3.0"), (&candidate, "0.2.0")] {
+      install(&target, image);
+      let update = apply_update_if_newer(&release, &target, &cfg, &mut |_, _| panic!("download"));
+      assert!(matches!(update, Ok(CheckedAppImageUpdate::AlreadyInstalled(v)) if v == expected));
+      assert_eq!(fs::read(&target).unwrap(), *image);
+      assert_eq!(fs::read(&backup).unwrap(), old);
+   }
+   install(&target, &build_fake_appimage(b"unreported-version", 0));
+   assert!(apply_update_if_newer(&release, &target, &cfg, &mut |_, _| panic!("download")).is_err());
+   let invalid = ReleaseInfo {
+      version: "untagged".to_owned(),
+      ..release.clone()
+   };
+   assert!(apply_update_if_newer(&invalid, &target, &cfg, &mut |_, _| panic!("download")).is_err());
+   assert_eq!(server.hits("/release"), 0);
+
+   install(&target, &old);
+   let replacement = dir.path().join("concurrent.AppImage");
+   install(&replacement, &newer);
+   let result = apply_update_if_newer(&release, &target, &cfg, &mut |_, _| {
+      if replacement.exists() {
+         fs::rename(&replacement, &target).unwrap();
+      }
+   });
+   assert!(result.is_err());
+   assert_eq!(fs::read(&target).unwrap(), newer);
+   assert_eq!(fs::read(&backup).unwrap(), old);
+
+   install(&target, &old);
+   let update = apply_update_if_newer(&release, &target, &cfg, &mut |_, _| {}).unwrap();
+   let CheckedAppImageUpdate::Installed(installed) = update else {
+      panic!("expected update")
+   };
+   assert_eq!(installed.outcome.previous.as_ref(), Some(&backup));
+   assert_eq!(fs::read(&target).unwrap(), candidate);
+   let parent = fs::File::open(dir.path()).unwrap();
+   assert!(parent.try_lock().is_err());
+   drop(installed);
+   parent.try_lock().unwrap();
+   parent.unlock().unwrap();
+
+   fs::remove_file(&target).unwrap();
+   let update = apply_update_if_newer(&release, &target, &cfg, &mut |_, _| {}).unwrap();
+   assert!(
+      matches!(update, CheckedAppImageUpdate::Installed(installed) if installed.outcome.previous.is_none())
+   );
+   assert_eq!(fs::read(&target).unwrap(), candidate);
+}
+
+#[test]
+fn relaunch_watchdog_syncs_managed_version_for_direct_and_env_managed_installs() {
+   let bin = env!("CARGO_BIN_EXE_nyaacord-updater");
+   let v1_good = build_versioned_appimage(b"managed-v1", "0.1.0");
+   let v2_crash = build_fake_appimage(b"managed-v2-crash", 1);
+
+   for (label, filename, create_sunbird, set_env) in [
+      ("direct-managed", "NyaaCord-x86_64.AppImage", true, false),
+      ("env-managed", "CustomManaged.AppImage", false, true),
+   ] {
+      let dir = TempDir::new(label);
+      let target = dir.path().join(filename);
+      let prev = previous_path(&target);
+      let version = dir.path().join("version");
+      let scripts = dir.path().join("scripts");
+      fs::create_dir(&scripts).expect("create scripts dir");
+      if create_sunbird {
+         fs::write(dir.path().join("sunbird"), "#!/bin/sh\n").expect("write sunbird");
+      }
+      fs::write(&version, "0.2.0\n").expect("write version");
+      fs::write(&prev, &v1_good).expect("write prev");
+      fs::set_permissions(&prev, Permissions::from_mode(0o755)).expect("chmod prev");
+      fs::write(&target, &v2_crash).expect("write target");
+      fs::set_permissions(&target, Permissions::from_mode(0o755)).expect("chmod target");
+
+      let mut cmd = Command::new(bin);
+      cmd.env("TMPDIR", &scripts)
+         .env_remove("NYAACORD_MANAGED_APPIMAGE")
+         .args(["relaunch", "--wait-pid", "1", "--target"])
+         .arg(&target)
+         .arg("--previous")
+         .arg(&prev);
+      if set_env {
+         cmd.env("NYAACORD_MANAGED_APPIMAGE", &target);
+      }
+      let status = cmd.status().expect("spawn relaunch");
+      assert!(status.success(), "{label}: relaunch failed");
+
+      let mut synced = false;
+      for _ in 0..80 {
+         if fs::read(&target).is_ok_and(|bytes| bytes == v1_good)
+            && fs::read_to_string(&version).is_ok_and(|ver| ver == "0.1.0\n")
+         {
+            synced = true;
+            break;
+         }
+         thread::sleep(Duration::from_millis(100));
+      }
+      assert!(
+         synced,
+         "{label}: expected target rolled back and version restored to 0.1.0, got {:?}",
+         fs::read_to_string(&version)
+      );
+   }
 }

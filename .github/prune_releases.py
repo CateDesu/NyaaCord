@@ -8,23 +8,30 @@ import hashlib
 import json
 import os
 import re
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import zipfile
+import zlib
 from pathlib import Path
 from typing import Callable
 
 DEFAULT_REPO = "CateDesu/NyaaCord"
 APPIMAGE_ASSET = "NyaaCord-x86_64.AppImage"
 LEGACY_APPIMAGE_ASSET = "Nyaacord-x86_64.AppImage"
+WINDOWS_ASSET = "NyaaCord-x86_64.exe"
 CHECKSUMS_ASSET = "SHA256SUMS.txt"
-REQUIRED_ASSETS = (APPIMAGE_ASSET, CHECKSUMS_ASSET)
+PACKAGE_ASSETS = (APPIMAGE_ASSET, WINDOWS_ASSET)
+# The updater caps package downloads on each platform.
+MAX_PACKAGE_BYTES = {APPIMAGE_ASSET: 2 * 1024**3, WINDOWS_ASSET: 1024**3}
 RELEASE_PROJECTION = (
     ".[] | {id, tag_name, draft, prerelease, "
     "assets: [.assets[] | {id, name, size, state, digest, updated_at}]}"
 )
 
-TAG_PATTERN = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$")
+TAG_PATTERN = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$", re.ASCII)
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 
@@ -45,7 +52,10 @@ def parse_version(tag: str) -> tuple[int, int, int, int]:
     if match is None:
         raise ValueError("Use a stable numeric v-prefixed tag")
     major, minor, patch, revision = match.groups()
-    return (int(major), int(minor), int(patch), int(revision or 0))
+    parts = (int(major), int(minor), int(patch), int(revision or 0))
+    if max(parts) > 2**64 - 1:
+        raise ValueError("Release version exceeds the updater's numeric range")
+    return parts
 
 
 def is_numeric_tag(tag: object) -> bool:
@@ -70,22 +80,17 @@ def has_required_assets(release: dict, *, allow_legacy: bool = False) -> bool:
     assets = release.get("assets")
     if not isinstance(assets, list):
         return False
-    appimage_names = (APPIMAGE_ASSET, LEGACY_APPIMAGE_ASSET) if allow_legacy else (APPIMAGE_ASSET,)
-    has_appimage = any(
-        isinstance(asset, dict)
-        and asset.get("name") in appimage_names
+    uploaded = {
+        asset["name"]
+        for asset in assets
+        if isinstance(asset, dict)
+        and isinstance(asset.get("name"), str)
         and asset.get("state") == "uploaded"
         and is_positive_int(asset.get("size"))
-        for asset in assets
-    )
-    has_sums = any(
-        isinstance(asset, dict)
-        and asset.get("name") == CHECKSUMS_ASSET
-        and asset.get("state") == "uploaded"
-        and is_positive_int(asset.get("size"))
-        for asset in assets
-    )
-    return has_appimage and has_sums
+    }
+    if allow_legacy:
+        return bool(uploaded & {APPIMAGE_ASSET, LEGACY_APPIMAGE_ASSET}) and CHECKSUMS_ASSET in uploaded
+    return uploaded.issuperset((*PACKAGE_ASSETS, CHECKSUMS_ASSET))
 
 
 def parse_release_stream(text: str) -> list[dict]:
@@ -116,7 +121,7 @@ def parse_sha256sums(text: str, asset_name: str) -> str:
         if len(parts) != 2:
             continue
         digest, name = parts
-        normalized_name = name.lstrip("*").removeprefix("./")
+        normalized_name = name.removeprefix("*").removeprefix("./")
         if normalized_name != asset_name:
             continue
         if SHA256_PATTERN.fullmatch(digest) is None:
@@ -140,10 +145,166 @@ def sha256_file(path: Path) -> str:
     return hasher.hexdigest()
 
 
+def _elf64_image_end(fh, head: bytes, size: int) -> int | None:
+    ph_offset, sh_offset = struct.unpack_from("<QQ", head, 32)
+    ph_size, ph_count, sh_size, sh_count = struct.unpack_from("<HHHH", head, 54)
+    if not ph_offset and not sh_offset:
+        return None
+    end = 64
+    if ph_offset:
+        if ph_offset < 64 or ph_size != 56 or not ph_count:
+            return None
+        ph_end = ph_offset + ph_size * ph_count
+        if ph_end > size:
+            return None
+        end = max(end, ph_end)
+        fh.seek(ph_offset)
+        table = fh.read(ph_size * ph_count)
+        if len(table) != ph_size * ph_count:
+            return None
+        for index in range(ph_count):
+            seg_off, _, _, file_size = struct.unpack_from("<QQQQ", table, index * ph_size + 8)
+            if file_size:
+                if seg_off + file_size > size:
+                    return None
+                end = max(end, seg_off + file_size)
+    if sh_offset:
+        if sh_offset < 64 or sh_size != 64 or not sh_count:
+            return None
+        sh_end = sh_offset + sh_size * sh_count
+        if sh_end > size:
+            return None
+        end = max(end, sh_end)
+        fh.seek(sh_offset)
+        table = fh.read(sh_size * sh_count)
+        if len(table) != sh_size * sh_count:
+            return None
+        for index in range(sh_count):
+            sec_type, = struct.unpack_from("<I", table, index * sh_size + 4)
+            sec_off, sec_size = struct.unpack_from("<QQ", table, index * sh_size + 24)
+            if sec_type != 8 and sec_size:
+                if sec_off + sec_size > size:
+                    return None
+                end = max(end, sec_off + sec_size)
+    return end
+
+
 def is_valid_appimage_header(path: Path) -> bool:
+    # Type 2 AppImages append SquashFS directly after the ELF runtime image.
+    size = path.stat().st_size
     with path.open("rb") as fh:
-        head = fh.read(11)
-    return len(head) == 11 and head[:4] == b"\x7fELF" and head[8:11] == b"AI\x02"
+        head = fh.read(64)
+        if (len(head) != 64 or head[:7] != b"\x7fELF\x02\x01\x01"
+                or head[8:11] != b"AI\x02" or head[18:20] != b"\x3e\x00"):
+            return False
+        offset = _elf64_image_end(fh, head, size)
+        if offset is None or offset + 96 > size:
+            return False
+        fh.seek(offset)
+        block = fh.read(96)
+    if len(block) != 96 or block[:4] != b"hsqs" or block[28:32] != b"\x04\x00\x00\x00":
+        return False
+    used, = struct.unpack_from("<Q", block, 40)
+    inode_table, directory_table = struct.unpack_from("<QQ", block, 64)
+    return 96 <= inode_table < used and 96 <= directory_table < used <= size - offset
+
+
+def _is_safe_archive_path(name: str) -> bool:
+    if not name or name.startswith("/") or "\\" in name or "\x00" in name:
+        return False
+    parts = [part for part in name.split("/") if part]
+    if not parts:
+        return False
+    if ":" in parts[0]:
+        return False
+    return all(part not in (".", "..") for part in parts)
+
+
+def is_bundled_windows_exe(path: Path) -> bool:
+    size = path.stat().st_size
+    with path.open("rb") as fh:
+        dos = fh.read(64)
+        if len(dos) < 64 or dos[:2] != b"MZ":
+            return False
+        offset = int.from_bytes(dos[60:64], "little")
+        if offset < 64 or offset + 26 > size:
+            return False
+        fh.seek(offset)
+        pe = fh.read(26)
+        if len(pe) != 26 or pe[:6] != b"PE\x00\x00\x64\x86":
+            return False
+        num_sections = int.from_bytes(pe[6:8], "little")
+        optional_size = int.from_bytes(pe[20:22], "little")
+        characteristics = int.from_bytes(pe[22:24], "little")
+        if (
+            not 2 <= optional_size <= size - offset - 24
+            or pe[24:26] != b"\x0b\x02"
+            or characteristics & 0x2000
+        ):
+            return False
+        sec_table = offset + 24 + optional_size
+        sec_end = sec_table + num_sections * 40
+        if sec_end > size:
+            return False
+        pe_end = sec_end
+        if num_sections:
+            fh.seek(sec_table)
+            raw_sections = fh.read(num_sections * 40)
+            if len(raw_sections) != num_sections * 40:
+                return False
+            for index in range(num_sections):
+                raw_size, raw_ptr = struct.unpack_from("<II", raw_sections, index * 40 + 16)
+                if raw_size:
+                    pe_end = max(pe_end, raw_ptr + raw_size)
+        if pe_end >= size:
+            return False
+    try:
+        with zipfile.ZipFile(path) as archive:
+            stamp = archive.getinfo("nyaacord-client.stamp")
+            discord = archive.getinfo("Discord.exe")
+            if (
+                stamp.is_dir()
+                or stamp.file_size > 128
+                or discord.is_dir()
+                or discord.file_size == 0
+            ):
+                return False
+            entries = sorted(archive.infolist(), key=lambda entry: entry.filename)
+            if len({entry.filename for entry in entries}) != len(entries):
+                return False
+            manifest = hashlib.sha256()
+            for entry in entries:
+                if (
+                    entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                    or stat.S_ISLNK(entry.external_attr >> 16)
+                    or not _is_safe_archive_path(entry.filename)
+                ):
+                    return False
+                if entry.is_dir() or entry == stamp:
+                    continue
+                with archive.open(entry) as stream:
+                    digest = hashlib.sha256()
+                    actual_size = 0
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        actual_size += len(chunk)
+                        digest.update(chunk)
+                if actual_size != entry.file_size:
+                    return False
+                manifest.update(f"{entry.filename}\0{actual_size}\0{digest.hexdigest()}\n".encode("utf-8"))
+            stamp_raw = archive.read(stamp)
+            if len(stamp_raw) > 128:
+                return False
+            return stamp_raw.strip() == b"v1:" + manifest.hexdigest().encode("ascii")
+    except (
+        KeyError,
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        zlib.error,
+        EOFError,
+        RuntimeError,
+        NotImplementedError,
+    ):
+        return False
 
 
 def retention_plan(releases: list[dict], tag: str | None = None) -> dict:
@@ -235,12 +396,15 @@ def verify_published_release(
     repo: str,
     keep: dict,
     local_dir: Path | None,
-    verify_appimage_bytes: bool,
+    verify_package_bytes: bool,
     execute: Callable[[list[str]], str],
 ) -> None:
     sums_asset = _single_uploaded_asset(keep, CHECKSUMS_ASSET)
-    app_asset = _single_uploaded_asset(keep, APPIMAGE_ASSET)
-    patterns = [CHECKSUMS_ASSET, APPIMAGE_ASSET] if verify_appimage_bytes else [CHECKSUMS_ASSET]
+    packages = {name: _single_uploaded_asset(keep, name) for name in PACKAGE_ASSETS}
+    for name, asset in packages.items():
+        if asset["size"] > MAX_PACKAGE_BYTES[name]:
+            raise ValueError(f"Published {name} exceeds the updater's download limit")
+    patterns = [CHECKSUMS_ASSET, *packages] if verify_package_bytes else [CHECKSUMS_ASSET]
 
     with tempfile.TemporaryDirectory(prefix="nyaacord-release-retention-") as tmp_dir:
         published = Path(tmp_dir) / "published"
@@ -264,38 +428,40 @@ def verify_published_release(
         if sums_path.stat().st_size != sums_asset["size"]:
             raise ValueError(f"Published asset size mismatch for {CHECKSUMS_ASSET}")
 
-        expected_sha = parse_sha256sums(sums_path.read_text(encoding="utf-8"), APPIMAGE_ASSET)
+        sums = sums_path.read_text(encoding="utf-8")
         sums_digest = sums_asset.get("digest")
         if sums_digest and sums_digest != f"sha256:{sha256_file(sums_path)}":
             raise ValueError(f"Published digest does not match {CHECKSUMS_ASSET}")
 
-        app_digest = app_asset.get("digest")
-        if app_digest and app_digest != f"sha256:{expected_sha}":
-            raise ValueError(f"Published digest does not match {APPIMAGE_ASSET}")
-
-        if verify_appimage_bytes:
-            app_path = published / APPIMAGE_ASSET
-            if not app_path.is_file() or app_path.stat().st_size == 0:
-                raise ValueError(f"Missing downloaded {APPIMAGE_ASSET}")
-            if app_path.stat().st_size != app_asset["size"]:
-                raise ValueError(f"Published asset size mismatch for {APPIMAGE_ASSET}")
-            if not is_valid_appimage_header(app_path):
-                raise ValueError(f"Published {APPIMAGE_ASSET} has an invalid AppImage header")
-            if sha256_file(app_path) != expected_sha:
-                raise ValueError(f"Published {APPIMAGE_ASSET} checksum mismatch")
-
         if local_dir is not None:
             local_sums = local_dir / CHECKSUMS_ASSET
-            local_app = local_dir / APPIMAGE_ASSET
-            if not local_sums.is_file() or not local_app.is_file():
+            if not local_sums.is_file():
                 raise ValueError(f"Local verified assets missing in {local_dir}")
             if local_sums.read_bytes() != sums_path.read_bytes():
                 raise ValueError(f"Published asset differs from local build: {CHECKSUMS_ASSET}")
-            if not verify_appimage_bytes:
-                raise ValueError("Cannot compare local AppImage without downloading published bytes")
-            app_path = published / APPIMAGE_ASSET
-            if local_app.stat().st_size != app_path.stat().st_size or sha256_file(local_app) != sha256_file(app_path):
-                raise ValueError(f"Published asset differs from local build: {APPIMAGE_ASSET}")
+
+        for name, asset in packages.items():
+            expected_sha = parse_sha256sums(sums, name)
+            digest = asset.get("digest")
+            if digest and digest != f"sha256:{expected_sha}":
+                raise ValueError(f"Published digest does not match {name}")
+            if verify_package_bytes:
+                path = published / name
+                if not path.is_file() or path.stat().st_size != asset["size"]:
+                    raise ValueError(f"Published asset size mismatch for {name}")
+                if sha256_file(path) != expected_sha:
+                    raise ValueError(f"Published {name} checksum mismatch")
+                validate = is_valid_appimage_header if name == APPIMAGE_ASSET else is_bundled_windows_exe
+                if not validate(path):
+                    raise ValueError(f"Published {name} has an invalid package")
+            if local_dir is not None:
+                if not verify_package_bytes:
+                    raise ValueError("Cannot compare local packages without downloading published bytes")
+                local_pkg = local_dir / name
+                if not local_pkg.is_file():
+                    raise ValueError(f"Local verified assets missing in {local_dir}")
+                if sha256_file(local_pkg) != expected_sha:
+                    raise ValueError(f"Published asset differs from local build: {name}")
 
 
 def prune_releases(

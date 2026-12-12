@@ -18,7 +18,7 @@ use phoenix_hook::{
 
 use crate::Found;
 
-/// Unique error string inside `ReqwestTransport::send` when handed a mobile
+/// Unique error string inside `ReqwestTransport::send` when handed a
 /// host-file body.
 const HOST_FILE_ANCHOR: &[u8] = b"a host file body needs the host's transport";
 

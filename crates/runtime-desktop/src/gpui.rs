@@ -290,7 +290,7 @@ struct UiState {
    open_select: Option<(String, String)>,
    cat_desktop_open: bool,
    cat_partial_open: bool,
-   cat_mobile_open: bool,
+   cat_unverified_open: bool,
 }
 
 impl Default for UiState {
@@ -302,7 +302,7 @@ impl Default for UiState {
          open_select: None,
          cat_desktop_open: true,
          cat_partial_open: false,
-         cat_mobile_open: false,
+         cat_unverified_open: false,
       }
    }
 }
@@ -348,7 +348,32 @@ enum Action {
    InstallCatalog(String),
 }
 
-static ACTIONS: LazyLock<Mutex<Vec<Action>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+/// Callback ids stay unique when GPUI delivers an event from an older frame.
+pub struct FrameActions<T>(Vec<(u64, T)>);
+
+impl<T> FrameActions<T> {
+   pub(crate) const fn new() -> Self {
+      Self(Vec::new())
+   }
+
+   pub(crate) fn with_capacity(capacity: usize) -> Self {
+      Self(Vec::with_capacity(capacity))
+   }
+
+   pub(crate) fn push(&mut self, action: T) -> u64 {
+      static NEXT: AtomicU64 = AtomicU64::new(1);
+      let id = NEXT.fetch_add(1, Ordering::Relaxed);
+      self.0.push((id, action));
+      id
+   }
+
+   pub(crate) fn get(&self, id: u64) -> Option<&T> {
+      let index = self.0.binary_search_by_key(&id, |entry| entry.0).ok()?;
+      Some(&self.0[index].1)
+   }
+}
+
+static ACTIONS: Mutex<FrameActions<Action>> = Mutex::new(FrameActions::new());
 
 struct PluginsSnapshot {
    plugins: Vec<phoenix_runtime::PluginInfo>,
@@ -427,9 +452,7 @@ fn cached_plugins() -> Arc<PluginsSnapshot> {
 
 fn lookup_action(id: u64) -> Option<Action> {
    let list = ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-   usize::try_from(id)
-      .ok()
-      .and_then(|idx| list.get(idx).cloned())
+   list.get(id).cloned()
 }
 
 /// Rust ABI like the `Fn::call` slot it fills: on Linux `extern "C"` would
@@ -524,7 +547,7 @@ unsafe extern "C" fn button_callback(
             match group {
                0 => ui.cat_desktop_open = !ui.cat_desktop_open,
                1 => ui.cat_partial_open = !ui.cat_partial_open,
-               _ => ui.cat_mobile_open = !ui.cat_mobile_open,
+               _ => ui.cat_unverified_open = !ui.cat_unverified_open,
             }
          },
          Action::ReloadAll => {
@@ -771,33 +794,30 @@ impl Style {
 
 struct Builder {
    sym: &'static GpuiSymbols,
-   actions: RefCell<Vec<Action>>,
+   actions: RefCell<FrameActions<Action>>,
 }
 
 impl Builder {
    const fn new(sym: &'static GpuiSymbols) -> Self {
       Self {
          sym,
-         actions: RefCell::new(Vec::new()),
+         actions: RefCell::new(FrameActions::new()),
       }
    }
 
    fn with_action_capacity(sym: &'static GpuiSymbols, capacity: usize) -> Self {
       Self {
          sym,
-         actions: RefCell::new(Vec::with_capacity(capacity)),
+         actions: RefCell::new(FrameActions::with_capacity(capacity)),
       }
    }
 
-   fn into_actions(self) -> Vec<Action> {
+   fn into_actions(self) -> FrameActions<Action> {
       self.actions.into_inner()
    }
 
    fn push_action(&self, action: Action) -> u64 {
-      let mut list = self.actions.borrow_mut();
-      let id = list.len() as u64;
-      list.push(action);
-      id
+      self.actions.borrow_mut().push(action)
    }
 
    #[expect(
@@ -1234,6 +1254,20 @@ pub fn argb_to_hsla(argb: u32) -> [f32; 4] {
    [h, s, l, a]
 }
 
+/// A boxed listener capture that GPUI will free with its own allocator.
+pub fn box_listener_id(id: u64) -> Option<*mut u8> {
+   let sym = SYMBOLS.get()?;
+   // SAFETY: the scrim listener vtable uses the same size and alignment as u64.
+   unsafe {
+      let data = (sym.alloc_or_oom)(align_of::<u64>(), size_of::<u64>());
+      if data.is_null() {
+         return None;
+      }
+      data.cast::<u64>().write_unaligned(id);
+      Some(data)
+   }
+}
+
 /// Allocates an `RcInner { strong: 1, weak: 1, action_id: value }` on
 /// `Discord.exe`'s own heap so Discord's `Rc::drop` frees it cleanly.
 pub fn alloc_rc_u64(value: u64) -> Option<*mut RcInner> {
@@ -1359,17 +1393,15 @@ const DESKTOP_FULL: &[&str] = &[
    "translate",
    "clear-urls",
    "fix-embeds",
+   "favorite-media",
 ];
 
 const DESKTOP_PARTIAL: &[&str] = &["fakenitro"];
-
-const MOBILE_ONLY: &[&str] = &["hide-composer-buttons", "reviewdb", "taptap", "example"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DesktopCompat {
    Full,
    Partial,
-   MobileOnly,
    Unverified,
 }
 
@@ -1379,8 +1411,6 @@ impl DesktopCompat {
          Self::Full
       } else if DESKTOP_PARTIAL.contains(&name) {
          Self::Partial
-      } else if MOBILE_ONLY.contains(&name) {
-         Self::MobileOnly
       } else {
          Self::Unverified
       }
@@ -1390,7 +1420,6 @@ impl DesktopCompat {
       match self {
          Self::Full => None,
          Self::Partial => Some("Partial Desktop"),
-         Self::MobileOnly => Some("Mobile Only"),
          Self::Unverified => Some("Unverified"),
       }
    }
@@ -1402,7 +1431,6 @@ impl DesktopCompat {
          // Warm amber
          Self::Partial => Some(([0.10, 0.85, 0.52, 0.14], [0.11, 0.92, 0.72, 1.0])),
          // Soft violet/purple — distinct from neutral buttons and red Remove
-         Self::MobileOnly => Some(([0.76, 0.72, 0.62, 0.18], [0.76, 0.86, 0.82, 1.0])),
          // Soft sky blue
          Self::Unverified => Some(([0.58, 0.78, 0.60, 0.14], [0.58, 0.88, 0.80, 1.0])),
       }
@@ -1416,7 +1444,7 @@ pub fn render_sunbird_page(sret: *mut RawAnyElement) -> bool {
    };
    let b = Builder::with_action_capacity(sym, 64);
 
-   let (tab, filter, expanded_plugins, open_select, cat_desktop, cat_partial, cat_mobile) = {
+   let (tab, filter, expanded_plugins, open_select, cat_desktop, cat_partial, cat_unverified) = {
       let ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
       (
          ui.tab,
@@ -1425,7 +1453,7 @@ pub fn render_sunbird_page(sret: *mut RawAnyElement) -> bool {
          ui.open_select.clone(),
          ui.cat_desktop_open,
          ui.cat_partial_open,
-         ui.cat_mobile_open,
+         ui.cat_unverified_open,
       )
    };
 
@@ -1495,7 +1523,7 @@ pub fn render_sunbird_page(sret: *mut RawAnyElement) -> bool {
       },
       Tab::Catalog => {
          let installed: HashSet<&str> = plugins.iter().map(|p| p.name.as_str()).collect();
-         root = render_catalog_tab(&b, root, &installed, cat_desktop, cat_partial, cat_mobile);
+         root = render_catalog_tab(&b, root, &installed, cat_desktop, cat_partial, cat_unverified);
       },
       Tab::General => {
          root = render_general_tab(&b, root);
@@ -1640,9 +1668,6 @@ fn render_plugins_tab(
          match compat {
             DesktopCompat::Full => {},
             DesktopCompat::Partial => desc_parts.push("Partial desktop support".to_owned()),
-            DesktopCompat::MobileOnly => {
-               desc_parts.push("Targets mobile UI; may not work on desktop".to_owned());
-            },
             DesktopCompat::Unverified => desc_parts.push("Unverified on desktop".to_owned()),
          }
       }
@@ -1960,7 +1985,7 @@ fn render_catalog_tab(
    installed: &HashSet<&str>,
    desktop_open: bool,
    partial_open: bool,
-   mobile_open: bool,
+   unverified_open: bool,
 ) -> RawDiv {
    root = b.push_div(
       root,
@@ -2030,7 +2055,7 @@ fn render_catalog_tab(
             .filter(|i| {
                matches!(
                   DesktopCompat::of(&i.name),
-                  DesktopCompat::MobileOnly | DesktopCompat::Unverified
+                  DesktopCompat::Unverified
                )
             })
             .collect();
@@ -2059,11 +2084,11 @@ fn render_catalog_tab(
             b,
             root,
             2,
-            "Mobile Only & Unverified",
-            "Targets Android Phoenix's UI tree or has not been confirmed on desktop yet.",
+            "Unverified",
+            "Desktop support has not been confirmed.",
             &other,
             installed,
-            mobile_open,
+            unverified_open,
          );
       },
    }

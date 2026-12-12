@@ -1,6 +1,7 @@
 // @description Translates messages from the message menu, or every message in selected channels, using Kagi or Google
 // @version 0.2.3
 // @author amaanq
+// @permissions gateway http
 
 const { gateway } = phoenix;
 

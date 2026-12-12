@@ -1000,20 +1000,6 @@ declare namespace Phoenix {
     /// relative to the API base, like `/users/@me`. Rejects until the app has made a request of its
     /// own.
     readonly discord: Discord;
-    /// Raw access to Phoenix's Android host modules (`GuestHost.invoke`).
-    readonly bridge: Bridge;
-  }
-
-  interface Bridge {
-    /// Invokes a native Phoenix host module method by its `hh.jb` numeric IDs (see
-    /// `docs/phoenix-356207.md`). Keys in `args` may be numeric `hh.jb` field IDs as strings
-    /// (e.g. `"421"`) or known Phoenix prop names.
-    invoke(
-      moduleId: number,
-      methodId: number,
-      args?: Record<string, unknown>,
-      body?: string
-    ): boolean;
   }
 
   interface AuthorizeOptions {
@@ -1078,7 +1064,7 @@ declare namespace Phoenix {
     ): Remover;
     /// Intercepts incoming Discord API responses matching `filter` (evaluated in Rust so
     /// non-matching replies never enter JS). May return `{ body }` or `{ status, body }` to
-    /// change the status too (desktop only: mobile keeps the reply's status), synchronously or as
+    /// change the status too, synchronously or as
     /// a Promise; runs off Phoenix's UI thread with a 4s fallback to the original reply.
     onResponse(
       filter: RequestFilter,
@@ -1135,7 +1121,7 @@ declare namespace Phoenix {
     onEmojiPick(handler: (emojiId: string, ctx: UiContext) => string | void): Remover;
     /// Suppresses Discord's local typing-start trigger while active, stopping local typing dots
     /// and outgoing typing notifications on Desktop Phoenix. Call the returned function to restore
-    /// normal typing behavior. On mobile, returns a no-op remover.
+    /// normal typing behavior.
     suppressTyping(): Remover;
   }
 
@@ -1333,6 +1319,8 @@ declare namespace Phoenix {
   /// land a moment after the screen they belong to. Everything goes away when the plugin is
   /// turned off.
   interface Ui {
+    /// Enable Discord’s native favorite star on desktop media.
+    favoriteMedia?(): Remover;
     /// In the chat header, left of search.
     addHeaderButton(options: ButtonOptions): ButtonRemover;
     /// In the message box, left of the emoji button.
@@ -1432,7 +1420,7 @@ declare namespace Phoenix {
     notify(options: NotifyOptions): () => void;
     /// Copies `text` to the device clipboard.
     copy(text: string): void;
-    /// A short message at the bottom of the screen, or in a banner at the top on iOS.
+    /// A short message at the bottom of the screen.
     toast(text: string): void;
   }
 

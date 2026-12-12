@@ -452,7 +452,7 @@ mod tests {
       install_with(&img, Some(sites), &installed, &check, target, |words| {
          calls += 1;
          assert_eq!(check.get(), Some(&sites.incomplete_check));
-         assert!(!words.is_empty());
+         assert_ne!(words, []);
          Err("protect failed")
       });
       assert_eq!(calls, 1);

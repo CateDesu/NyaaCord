@@ -399,14 +399,26 @@ fn tmp_path(path: &Path) -> PathBuf {
    path.with_file_name(name)
 }
 
-fn write_atomic(path: &Path, json: &str) -> std::io::Result<()> {
+pub(super) fn write_atomic(path: &Path, json: &str) -> std::io::Result<()> {
+   use std::io::Write as _;
    if let Some(parent) = path.parent()
       && !parent.as_os_str().is_empty()
    {
       fs::create_dir_all(parent)?;
    }
    let tmp = tmp_path(path);
-   if let Err(err) = fs::write(&tmp, json) {
+   let mut options = fs::OpenOptions::new();
+   options.write(true).create_new(true);
+   #[cfg(unix)]
+   {
+      use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+      let mode = fs::metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777);
+      options.mode(mode);
+   }
+   let mut file = options.open(&tmp)?;
+   let written = file.write_all(json.as_bytes());
+   drop(file);
+   if let Err(err) = written {
       let _ = fs::remove_file(&tmp);
       return Err(err);
    }
@@ -511,13 +523,14 @@ fn storage_at<'js>(
 }
 
 /// `phoenix.stores`, read-only SQL over Phoenix's cache.
-pub fn stores_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+pub fn stores_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
    let stores = Object::new(ctx.clone())?;
+   let owner = plugin.to_owned();
    stores.set(
       "sql",
       Function::new(
          ctx.clone(),
-         |ctx: Ctx<'js>, sql: String, args: Rest<Value<'js>>| {
+         move |ctx: Ctx<'js>, sql: String, args: Rest<Value<'js>>| {
             let args = args
                .0
                .into_iter()
@@ -530,7 +543,7 @@ pub fn stores_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
                })
                .collect::<rquickjs::Result<Vec<String>>>()?;
             let files = state().files_dir();
-            in_background_local(&ctx, move || {
+            in_background_local(&ctx, &owner, move || {
                Settlement::Rows(
                   store::database(&files).and_then(|db| store::query(&db, &sql, &args)),
                )

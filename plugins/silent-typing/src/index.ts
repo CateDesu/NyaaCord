@@ -1,6 +1,7 @@
-// @description Prevents Discord from sending or showing typing indicators
-// @version 2.1.0
+// @description Prevents Discord from sending typing indicators
+// @version 2.2.0
 // @author mantikafasi
+// @permissions discord-write messages
 
 const KEY = "enabled";
 const ACTIVE_TINT = 0xff5865f2;
@@ -20,7 +21,7 @@ function buttonLabel(on: boolean): string {
 function syncHooks(on: boolean) {
   if (on) {
     if (!stopTyping) {
-      stopTyping = phoenix.messages.suppressTyping();
+      stopTyping = phoenix.messages?.suppressTyping?.() ?? null;
     }
     if (!stopRequest) {
       stopRequest = phoenix.discord.onRequest(
@@ -55,7 +56,7 @@ const settings = phoenix.settings.define({
   enabled: {
     type: "switch",
     title: "Silent typing",
-    description: "Hide your typing indicator locally and block outgoing typing requests",
+    description: "Hide local typing dots and block outgoing typing requests",
     default: enabled,
     onChange(value) {
       apply(value, false);

@@ -415,12 +415,25 @@ impl Platform for Desktop {
       match run_package_update(version, update) {
          Ok(outcome) => {
             #[cfg(target_os = "linux")]
-            sync_managed_version(&outcome.target, &outcome.version);
+            let outcome = match &outcome {
+               phoenix_updater::appimage::CheckedAppImageUpdate::AlreadyInstalled(installed) => {
+                  phoenix_runtime::update::clear_found();
+                  phoenix_runtime::update::finish(Some(format!(
+                     "NyaaCord v{installed} is already installed."
+                  )));
+                  return;
+               },
+               phoenix_updater::appimage::CheckedAppImageUpdate::Installed(installed) => {
+                  let outcome = &installed.outcome;
+                  sync_managed_version(&outcome.target, &outcome.version);
+                  outcome
+               },
+            };
             phoenix_runtime::update::clear_found();
 
             #[cfg(windows)]
             {
-               let ver = outcome.version;
+               let ver = &outcome.version;
                phoenix_runtime::update::finish(Some(format!(
                   "Updated to NyaaCord v{ver}. Restart NyaaCord to apply."
                )));
@@ -435,7 +448,7 @@ impl Platform for Desktop {
                let no_relaunch =
                   std::env::var("NYAACORD_NO_RELAUNCH").is_ok_and(|value| value == "1");
                if no_relaunch {
-                  let ver = outcome.version;
+                  let ver = &outcome.version;
                   phoenix_runtime::update::finish(Some(format!(
                      "Updated to NyaaCord v{ver}. Restart NyaaCord to apply."
                   )));
@@ -451,7 +464,7 @@ impl Platform for Desktop {
                   std::process::id(),
                ) {
                   Ok(()) => {
-                     let ver = outcome.version;
+                     let ver = &outcome.version;
                      phoenix_runtime::update::finish(Some(format!(
                         "Updated to NyaaCord v{ver}. Restarting..."
                      )));
@@ -472,7 +485,7 @@ impl Platform for Desktop {
                   },
                   Err(err) => {
                      log::warn!("relaunch watchdog: {err}");
-                     let ver = outcome.version;
+                     let ver = &outcome.version;
                      phoenix_runtime::update::finish(Some(format!(
                         "Updated to NyaaCord v{ver}. Restart NyaaCord to apply."
                      )));
@@ -634,16 +647,7 @@ fn target_appimage_path() -> Option<PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn sync_managed_version(target: &Path, version: &str) {
-   let Some(dir) = target.parent() else {
-      return;
-   };
-   let launcher_matches = std::env::var_os("NYAACORD_LAUNCHER")
-      .filter(|value| !value.is_empty())
-      .map(PathBuf::from)
-      .and_then(|launcher| launcher.parent().map(Path::to_path_buf))
-      .is_some_and(|launcher_dir| launcher_dir == dir);
-   let managed = launcher_matches || (dir.join("sunbird").exists() && dir.join("version").exists());
-   if managed && let Err(err) = std::fs::write(dir.join("version"), format!("{version}\n")) {
+   if let Err(err) = phoenix_updater::appimage::sync_managed_version(target, version) {
       log::warn!("updating managed version file: {err}");
    }
 }
@@ -684,11 +688,20 @@ fn target_package_path() -> Option<PathBuf> {
    target_appimage_path()
 }
 
+#[cfg(target_os = "linux")]
+type PackageUpdate = phoenix_updater::appimage::CheckedAppImageUpdate;
+#[cfg(windows)]
+type PackageUpdate = phoenix_updater::ApplyOutcome;
+
 #[cfg(any(windows, target_os = "linux"))]
 fn run_package_update(
    version: &str,
    update: &phoenix_runtime::update::Update,
-) -> Result<phoenix_updater::ApplyOutcome, String> {
+) -> Result<PackageUpdate, String> {
+   #[cfg(target_os = "linux")]
+   use phoenix_updater::appimage::apply_update_if_newer as apply;
+   #[cfg(windows)] use phoenix_updater::apply_update as apply;
+
    let target =
       target_package_path().ok_or_else(|| "no writable launcher path found".to_owned())?;
    let cfg = phoenix_updater::Config::from_env().map_err(|err| err.to_string())?;
@@ -738,8 +751,7 @@ fn run_package_update(
          }
       }
    };
-   phoenix_updater::apply_update(&release, &target, &cfg, &mut on_progress)
-      .map_err(|err| err.to_string())
+   apply(&release, &target, &cfg, &mut on_progress).map_err(|err| err.to_string())
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -818,5 +830,40 @@ mod tests {
          resolve_target_windows_exe(None, Some(local), |_| false),
          None
       );
+   }
+
+   #[test]
+   fn sync_managed_version_updates_only_managed_appimage() {
+      let dir = std::env::temp_dir().join(format!(
+         "nyaacord-sync-version-{}",
+         std::process::id()
+      ));
+      let _ = std::fs::remove_dir_all(&dir);
+      std::fs::create_dir_all(&dir).expect("create dir");
+      let managed = dir.join("NyaaCord-x86_64.AppImage");
+      let other = dir.join("custom-test.AppImage");
+      let launcher = dir.join("sunbird");
+      let version = dir.join("version");
+      std::fs::write(&managed, b"app").expect("managed");
+      std::fs::write(&other, b"other").expect("other");
+      std::fs::write(&launcher, b"launcher").expect("launcher");
+      std::fs::write(&version, "0.1.0\n").expect("version");
+
+      // A sibling standalone AppImage must not overwrite the managed version stamp.
+      phoenix_updater::appimage::sync_managed_version_with(&other, "0.9.9", None, Some(&launcher))
+         .expect("skip sibling");
+      assert_eq!(std::fs::read_to_string(&version).unwrap(), "0.1.0\n");
+
+      // Direct launch of the managed AppImage updates the version stamp atomically.
+      phoenix_updater::appimage::sync_managed_version_with(&managed, "0.2.0", None, None)
+         .expect("sync managed");
+      assert_eq!(std::fs::read_to_string(&version).unwrap(), "0.2.0\n");
+
+      // Explicit NYAACORD_MANAGED_APPIMAGE updates even for a custom filename.
+      phoenix_updater::appimage::sync_managed_version_with(&other, "0.2.1", Some(&other), None)
+         .expect("sync explicit");
+      assert_eq!(std::fs::read_to_string(&version).unwrap(), "0.2.1\n");
+
+      let _ = std::fs::remove_dir_all(&dir);
    }
 }

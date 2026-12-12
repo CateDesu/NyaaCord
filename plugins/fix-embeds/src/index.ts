@@ -1,6 +1,7 @@
 // @description Rewrites X/Twitter, Instagram, TikTok, and custom links for working embeds
 // @version 1.3.1
 // @author cmdr-chara
+// @permissions messages http
 
 const cleanHost = (value: string) =>
   value

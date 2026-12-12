@@ -32,13 +32,20 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Advisory exclusive file lock serializing installs, updates, and rollbacks in one directory.
 pub struct UpdateLock {
-   file: File,
+   file:      File,
+   directory: PathBuf,
 }
 
 impl UpdateLock {
    /// Creates or opens `.client-sync.lock` in `dir` and acquires an exclusive lock.
    pub fn acquire(dir: &Path) -> Result<Self, Error> {
-      let path = dir.join(INSTALL_LOCK_FILE);
+      let directory = fs::canonicalize(dir).map_err(|source| {
+         Error::Io {
+            path: dir.to_owned(),
+            source,
+         }
+      })?;
+      let path = directory.join(INSTALL_LOCK_FILE);
       let file = OpenOptions::new()
          .read(true)
          .write(true)
@@ -50,7 +57,24 @@ impl UpdateLock {
             source,
          })?;
       file.lock().map_err(|source| Error::Io { path, source })?;
-      Ok(Self { file })
+      Ok(Self { file, directory })
+   }
+
+   fn check_parent(&self, target: &Path) -> Result<(), Error> {
+      let (parent, _) = target_parent_and_name(target)?;
+      let directory = fs::canonicalize(&parent).map_err(|source| {
+         Error::Io {
+            path: parent,
+            source,
+         }
+      })?;
+      if self.directory != directory {
+         return Err(Error::InvalidExecutable {
+            path:   target.to_owned(),
+            reason: "update lock belongs to another directory".to_owned(),
+         });
+      }
+      Ok(())
    }
 }
 
@@ -87,17 +111,14 @@ pub fn check_installed_for_release(
    InstallUpdateDecision::Apply
 }
 
-#[cfg_attr(
-   not(any(windows, test)),
-   allow(dead_code, reason = "used by Windows query_exe_version and host tests")
-)]
-fn parse_version_output(text: &str) -> Option<String> {
+pub(crate) fn parse_version_output(text: &str) -> Option<String> {
    let line = text.lines().next()?.trim();
    let ver = line
       .strip_prefix("NyaaCord ")
       .or_else(|| line.strip_prefix("Nyaacord "))?
       .trim();
-   (!ver.is_empty()).then(|| version::normalize(ver))
+   let version = version::normalize(ver);
+   (!version.is_empty()).then_some(version)
 }
 
 /// Queries `exe --version` without triggering auto-update or flashing a console window.
@@ -105,26 +126,90 @@ fn parse_version_output(text: &str) -> Option<String> {
 #[must_use]
 pub fn query_exe_version(exe: &Path) -> Option<String> {
    use std::{
-      os::windows::process::CommandExt as _,
-      process::{Command, Stdio},
+      os::windows::{
+         io::AsRawHandle as _,
+         process::CommandExt as _,
+      },
+      process::{
+         Command,
+         Stdio,
+      },
+      time::{
+         Duration,
+         Instant,
+      },
    };
 
    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-   let out = Command::new(exe)
+   #[link(name = "kernel32")]
+   unsafe extern "system" {
+      fn PeekNamedPipe(
+         pipe: *mut std::ffi::c_void,
+         buffer: *mut std::ffi::c_void,
+         size: u32,
+         read: *mut u32,
+         available: *mut u32,
+         left: *mut u32,
+      ) -> i32;
+   }
+
+   let mut child = Command::new(exe)
       .arg("--version")
       .env("NYAACORD_AUTO_UPDATE", "0")
       .stdin(Stdio::null())
       .stdout(Stdio::piped())
       .stderr(Stdio::null())
       .creation_flags(CREATE_NO_WINDOW)
-      .output()
+      .spawn()
       .ok()?;
-   if !out.status.success() {
-      return None;
+   let deadline = Instant::now() + Duration::from_secs(10);
+   let mut pipe = child.stdout.take()?;
+   let mut bytes = Vec::new();
+   while let Ok(status) = child.try_wait() {
+      // A descendant can retain stdout after the version command exits.
+      let mut available = 0;
+      // SAFETY: pipe owns a readable handle and available points to a writable
+      // DWORD.
+      if unsafe {
+         PeekNamedPipe(
+            pipe.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &raw mut available,
+            std::ptr::null_mut(),
+         )
+      } == 0
+         && io::Error::last_os_error().kind() != io::ErrorKind::BrokenPipe
+      {
+         break;
+      }
+      if u64::from(available) + bytes.len() as u64 > 4096
+         || (&mut pipe)
+            .take(u64::from(available))
+            .read_to_end(&mut bytes)
+            .is_err()
+      {
+         break;
+      }
+      if let Some(status) = status {
+         return if status.success() {
+            parse_version_output(std::str::from_utf8(&bytes).ok()?)
+         } else {
+            None
+         };
+      }
+      if Instant::now() >= deadline {
+         break;
+      }
+      if available == 0 {
+         std::thread::sleep(Duration::from_millis(20));
+      }
    }
-   let text = String::from_utf8(out.stdout).ok()?;
-   parse_version_output(&text)
+   let _ = child.kill();
+   let _ = child.wait();
+   None
 }
 
 struct TempFileGuard {
@@ -177,7 +262,7 @@ fn create_unique_temp_file(
    tag: &str,
 ) -> Result<(File, TempFileGuard), Error> {
    for _ in 0..16 {
-      let path = unique_temp_path(parent, name, tag);
+      let path = unique_temp_path(parent, name, tag).with_added_extension("exe");
       match OpenOptions::new().write(true).create_new(true).open(&path) {
          Ok(file) => return Ok((file, TempFileGuard::new(path))),
          Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {},
@@ -267,7 +352,13 @@ fn cleanup_stale_files(parent: &Path, name: &str) {
       if entry
          .file_name()
          .to_str()
-         .is_some_and(|file| file.starts_with(&prefix))
+         .and_then(|file| file.strip_prefix(&prefix))
+         .is_some_and(|suffix| {
+            suffix.split('.').count() == 3
+               && suffix
+                  .split('.')
+                  .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+         })
       {
          let _ = fs::remove_file(entry.path());
       }
@@ -418,8 +509,7 @@ pub fn verify_pe64(
 /// Moves an existing `target` to `<target>.previous` and moves `staged` into `target`.
 ///
 /// Renaming a running `.exe` within its directory succeeds on Windows even when overwriting it
-/// would fail. If `<target>.previous` is itself locked, it is moved aside to a stale temp name
-/// before placing the new backup.
+/// would fail. Keep the previous backup until both moves have succeeded.
 #[cfg_attr(
    not(any(windows, test)),
    allow(dead_code, reason = "used by Windows apply_update and host tests")
@@ -441,33 +531,37 @@ pub(crate) fn replace_exe_with_backup(
    }
 
    let prev = previous_path(target);
-   let mut displaced_prev: Option<PathBuf> = None;
-   if let Err(first_err) = fs::rename(target, &prev) {
-      if fs::symlink_metadata(&prev).is_ok() {
-         let stale_prev = unique_temp_path(&parent, &name, "stale");
-         fs::rename(&prev, &stale_prev).map_err(|_| Error::Io {
+   let displaced_prev = match fs::symlink_metadata(&prev) {
+      Ok(meta) if meta.is_file() => {
+         let stale = unique_temp_path(&parent, &name, "stale");
+         fs::rename(&prev, &stale).map_err(|source| Error::Io {
             path: prev.clone(),
-            source: first_err,
+            source,
          })?;
-         displaced_prev = Some(stale_prev);
-         if let Err(source) = fs::rename(target, &prev) {
-            if let Some(ref stale) = displaced_prev {
-               let _ = fs::rename(stale, &prev);
-            }
-            return Err(Error::Io { path: prev, source });
-         }
-      } else {
-         return Err(Error::Io {
+         Some(stale)
+      },
+      Ok(_) => {
+         return Err(Error::InvalidExecutable {
             path: prev,
-            source: first_err,
+            reason: "backup is not a regular file".to_owned(),
          });
+      },
+      Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+      Err(source) => return Err(Error::Io { path: prev, source }),
+   };
+
+   if let Err(source) = fs::rename(target, &prev) {
+      if let Some(stale) = displaced_prev {
+         let _ = fs::rename(stale, &prev);
       }
+      return Err(Error::Io { path: prev, source });
    }
 
    if let Err(source) = fs::rename(staged, target) {
-      let _ = fs::rename(&prev, target);
-      if let Some(stale) = displaced_prev {
-         let _ = fs::rename(&stale, &prev);
+      if fs::rename(&prev, target).is_ok()
+         && let Some(stale) = displaced_prev
+      {
+         let _ = fs::rename(stale, &prev);
       }
       return Err(Error::Io {
          path: target.to_path_buf(),
@@ -482,11 +576,22 @@ pub(crate) fn replace_exe_with_backup(
 }
 
 /// Restores `target` from `<target>.previous` while the caller already holds `UpdateLock`.
-pub fn rollback_exe_locked(_lock: &UpdateLock, target: &Path) -> Result<PathBuf, Error> {
-   let target = absolutize(target)?;
+pub fn rollback_exe_locked(lock: &UpdateLock, target: &Path) -> Result<PathBuf, Error> {
+   let target = resolve_target_path(target)?;
+   lock.check_parent(&target)?;
    let prev = previous_path(&target);
-   if !prev.exists() {
-      return Err(Error::NoPrevious { path: prev });
+   match fs::symlink_metadata(&prev) {
+      Ok(meta) if meta.is_file() => {},
+      Ok(_) => {
+         return Err(Error::InvalidExecutable {
+            path: prev,
+            reason: "backup is not a regular file".to_owned(),
+         });
+      },
+      Err(err) if err.kind() == io::ErrorKind::NotFound => {
+         return Err(Error::NoPrevious { path: prev });
+      },
+      Err(source) => return Err(Error::Io { path: prev, source }),
    }
 
    verify_pe64(&prev, None, None)?;
@@ -538,13 +643,12 @@ pub fn rollback_exe_locked(_lock: &UpdateLock, target: &Path) -> Result<PathBuf,
 
 /// Acquires `UpdateLock` and restores `target` from `<target>.previous` while keeping `.previous` intact.
 pub fn rollback_exe(target: &Path) -> Result<PathBuf, Error> {
-   let target = absolutize(target)?;
+   let target = resolve_target_path(target)?;
    let (parent, _) = target_parent_and_name(&target)?;
    let lock = UpdateLock::acquire(&parent)?;
    rollback_exe_locked(&lock, &target)
 }
 
-#[cfg(windows)]
 fn resolve_target_path(target: &Path) -> Result<PathBuf, Error> {
    let abs = absolutize(target)?;
    match fs::symlink_metadata(&abs) {
@@ -582,13 +686,14 @@ fn resolve_target_path(target: &Path) -> Result<PathBuf, Error> {
 /// the caller already holds `UpdateLock` for `target`'s parent directory.
 #[cfg(windows)]
 pub fn apply_update_locked(
-   _lock: &UpdateLock,
+   lock: &UpdateLock,
    release: &ReleaseInfo,
    target: &Path,
    config: &Config,
    on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<ApplyOutcome, Error> {
    let target = resolve_target_path(target)?;
+   lock.check_parent(&target)?;
    let expected_sha =
       sha256::normalize_hex(&release.sha256).ok_or_else(|| Error::InvalidChecksum {
          value: release.sha256.clone(),
@@ -633,7 +738,29 @@ pub fn apply_update_locked(
 
    let expected_size = (release.size > 0).then_some(release.size);
    verify_pe64(new_guard.path(), expected_size, None)?;
+   let expected_ver = crate::version::normalize(&release.version);
+   let version = query_exe_version(new_guard.path());
+   if version.as_deref() != Some(expected_ver.as_str()) {
+      return Err(Error::InvalidExecutable {
+         path:   target,
+         reason: format!(
+            "expected NyaaCord {}, downloaded launcher reported {}",
+            expected_ver,
+            version.as_deref().unwrap_or("no version")
+         ),
+      });
+   }
 
+   if fs::metadata(&target).is_ok_and(|meta| meta.len() == download.bytes)
+      && sha256::sha256_file(&target)? == expected_sha
+   {
+      let prev = previous_path(&target);
+      return Ok(ApplyOutcome {
+         target,
+         previous: prev.is_file().then_some(prev),
+         version: release.version.clone(),
+      });
+   }
    let previous = replace_exe_with_backup(new_guard.path(), &target)?;
    new_guard.disarm();
 
@@ -789,15 +916,50 @@ mod tests {
       fs::write(&target, &v1).expect("write v1");
       fs::write(&staged, &v2).expect("write v2");
 
+      let personal = dir.join(".NyaaCord.exe.stale.saved-copy");
+      fs::write(&personal, b"saved").expect("write personal backup");
       let prev = replace_exe_with_backup(&staged, &target).expect("replace");
+      assert_eq!(fs::read(&personal).unwrap(), b"saved");
       assert_eq!(prev, Some(previous_path(&target)));
       assert_eq!(fs::read(&target).expect("read target"), v2);
       assert_eq!(fs::read(previous_path(&target)).expect("read prev"), v1);
 
+      assert!(replace_exe_with_backup(&staged, &target).is_err());
+      assert_eq!(fs::read(&target).expect("target after failed swap"), v2);
+      assert_eq!(
+         fs::read(previous_path(&target)).expect("backup after failed swap"),
+         v1
+      );
+
+      #[cfg(unix)]
+      {
+         let alias_dir = dir.join("shortcuts");
+         fs::create_dir(&alias_dir).expect("create shortcut dir");
+         let alias = alias_dir.join("NyaaCord.exe");
+         std::os::unix::fs::symlink(&target, &alias).expect("create alias");
+         assert_eq!(
+            rollback_exe(&alias).expect("rollback via alias"),
+            previous_path(&target)
+         );
+         assert!(alias.is_symlink());
+         assert!(dir.join(INSTALL_LOCK_FILE).is_file());
+         assert!(!alias_dir.join(INSTALL_LOCK_FILE).exists());
+      }
       let restored_from = rollback_exe(&target).expect("rollback");
       assert_eq!(restored_from, previous_path(&target));
       assert_eq!(fs::read(&target).expect("read rolled back"), v1);
       assert!(previous_path(&target).exists());
+
+      #[cfg(unix)]
+      {
+         let prev = previous_path(&target);
+         fs::remove_file(&prev).expect("remove prev");
+         std::os::unix::fs::symlink(&target, &prev).expect("symlink prev");
+         assert!(matches!(
+            rollback_exe(&target),
+            Err(Error::InvalidExecutable { .. })
+         ));
+      }
 
       let _ = fs::remove_dir_all(&dir);
    }
@@ -861,6 +1023,15 @@ mod tests {
          assert_eq!(prev, Some(previous_path(&target)));
          assert_eq!(fs::read(&target).expect("read v2"), v2);
 
+         let other = dir.join("other");
+         fs::create_dir(&other).unwrap();
+         let other_lock = UpdateLock::acquire(&other).unwrap();
+         assert!(matches!(
+            rollback_exe_locked(&other_lock, &target),
+            Err(Error::InvalidExecutable { .. })
+         ));
+         assert_eq!(fs::read(&target).unwrap(), v2);
+
          let restored = rollback_exe_locked(&lock, &target).expect("rollback under lock");
          assert_eq!(restored, previous_path(&target));
          assert_eq!(fs::read(&target).expect("read restored v1"), v1);
@@ -883,5 +1054,6 @@ mod tests {
          Some("0.2.1".to_owned())
       );
       assert_eq!(parse_version_output("Other 0.2.2\n"), None);
+      assert_eq!(parse_version_output("NyaaCord v\n"), None);
    }
 }

@@ -3,7 +3,7 @@
 //! The event set is never compiled in.
 //! [`GatewayRegistry`](registry::GatewayRegistry) walks the target's registry
 //! at load time by event name, so a new Discord build brings its own events and
-//! needs no table entry. `cargo run -p sigscan -- liblibdiscord_wasm_host.so`
+//! needs no table entry. `cargo run -p sigscan -- discord-phoenix`
 //! dumps what it finds.
 
 use std::ffi::c_void;
@@ -14,8 +14,6 @@ pub mod desktop;
 pub mod file;
 #[cfg(target_arch = "x86_64")]
 pub mod http;
-pub mod ios;
-pub mod mobile;
 pub mod registry;
 
 /// What a locator found, or why this build does not match it.
@@ -37,22 +35,11 @@ pub struct StaffField {
    pub value: usize,
 }
 
-/// Libraries that carry the gateway registry, Phoenix's and the stand-in's.
-#[cfg(not(any(
-   target_os = "windows",
-   target_os = "ios",
-   all(target_os = "linux", target_arch = "x86_64")
-)))]
-pub const LIBRARIES: &[&str] = &["liblibdiscord_wasm_host.so", "libstand_in.so"];
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub const LIBRARIES: &[&str] = &["discord-phoenix", "libstand_in.so"];
-#[cfg(target_os = "ios")]
-pub const LIBRARIES: &[&str] = &["PhoenixFatClient"];
+pub const LIBRARIES: &[&str] = &["discord-phoenix"];
 #[cfg(target_os = "windows")]
-pub const LIBRARIES: &[&str] = &["Discord.exe", "stand_in.dll"];
+pub const LIBRARIES: &[&str] = &["Discord.exe"];
 
-/// Name of the plugin bundle the patcher stores next to the loader in the APK's
-/// native library directory, a JSON object of plugin name to source.
 pub const PLUGIN_BUNDLE: &str = "libplm.plugins.so";
 
 /// Offset of the handler pointer in a gateway registry entry `{name ptr, name
@@ -66,19 +53,6 @@ pub struct RawStr {
    pub len: usize,
 }
 
-/// Host fields after `name` and `data` that a handler reads and a synthetic
-/// event must carry. Desktop Phoenix and arm32 handlers read only `name` and `data`.
-#[cfg(not(any(
-   target_os = "windows",
-   all(target_os = "linux", target_arch = "x86_64"),
-   target_arch = "arm"
-)))]
-pub const REST_WORDS: usize = 4;
-#[cfg(any(
-   target_os = "windows",
-   all(target_os = "linux", target_arch = "x86_64"),
-   target_arch = "arm"
-))]
 pub const REST_WORDS: usize = 0;
 
 /// Phoenix's gateway event, `name` and `data` are borrowed UTF-8 with `data`
@@ -92,42 +66,10 @@ pub struct GatewayEvent {
    pub rest: [u64; REST_WORDS],
 }
 
-#[cfg(any(
-   target_os = "windows",
-   all(target_os = "linux", target_arch = "x86_64")
-))]
 const _: () = assert!(size_of::<GatewayEvent>() == 2 * size_of::<RawStr>());
 
-/// The Rust `Result` a handler returns through a hidden pointer:
-/// - 96 bytes (12 words) on Desktop Phoenix (`Discord.exe`, Linux
-///   `discord-phoenix`), with `Ok` niche `u64::MAX - 1`
-///   (`0xffff_ffff_ffff_fffe`)
-/// - 32 bytes (4 words) on mobile 64-bit, with `Ok` niche `u64::MAX`
-/// - 16 bytes (2 words) on armeabi-v7a, with `Ok` niche `u64::MAX`
-#[cfg(any(
-   target_os = "windows",
-   all(target_os = "linux", target_arch = "x86_64")
-))]
 pub const RESULT_WORDS: usize = 12;
-#[cfg(not(any(
-   target_os = "windows",
-   all(target_os = "linux", target_arch = "x86_64"),
-   target_arch = "arm"
-)))]
-pub const RESULT_WORDS: usize = 4;
-#[cfg(target_arch = "arm")]
-pub const RESULT_WORDS: usize = 2;
-
-#[cfg(any(
-   target_os = "windows",
-   all(target_os = "linux", target_arch = "x86_64")
-))]
 const OK_TAG: u64 = u64::MAX - 1;
-#[cfg(not(any(
-   target_os = "windows",
-   all(target_os = "linux", target_arch = "x86_64")
-)))]
-const OK_TAG: u64 = u64::MAX;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -160,22 +102,7 @@ mod tests {
       let mut err = HandlerResult::OK;
       err.0[0] = 0;
       assert!(!err.is_ok());
-      #[cfg(any(
-         target_os = "windows",
-         all(target_os = "linux", target_arch = "x86_64")
-      ))]
-      {
-         assert_eq!(size_of::<HandlerResult>(), 96);
-         assert_eq!(HandlerResult::OK.0[0], 0xFFFF_FFFF_FFFF_FFFE);
-      }
-      #[cfg(not(any(
-         target_os = "windows",
-         all(target_os = "linux", target_arch = "x86_64"),
-         target_arch = "arm"
-      )))]
-      {
-         assert_eq!(size_of::<HandlerResult>(), 32);
-         assert_eq!(HandlerResult::OK.0[0], u64::MAX);
-      }
+      assert_eq!(size_of::<HandlerResult>(), 96);
+      assert_eq!(HandlerResult::OK.0[0], 0xFFFF_FFFF_FFFF_FFFE);
    }
 }

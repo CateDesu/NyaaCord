@@ -1,7 +1,6 @@
-//! Desktop UI host primitives for Phoenix (Windows / macOS / Linux).
+//! Desktop UI host primitives for Phoenix (Windows and Linux).
 //!
-//! Desktop Phoenix renders natively in Rust with GPUI rather than Android's
-//! serialized UI-op bridge (`phoenix-ui-mobile`). This crate owns the
+//! Desktop Phoenix renders natively in Rust with GPUI and this crate owns the
 //! desktop-side UI interactions: clipboard, opening URLs / standalone settings
 //! window, system tray + global hotkey (`Ctrl+Shift+U`) + native notifications,
 //! and the self-contained Desktop Settings dashboard served over localhost.
@@ -33,10 +32,10 @@ use windows::Host as Os;
 pub const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
 /// Animated fox icon baked into the desktop bundle for the companion dashboard.
-pub const ICON_GIF: &[u8] = include_bytes!("../../../web/plugins/nyaacord.gif");
+pub const ICON_GIF: &[u8] = include_bytes!("../../../assets/nyaacord.gif");
 
 /// Static fox icon baked into the desktop bundle for native tray icons.
-pub const ICON_PNG: &[u8] = include_bytes!("../../../web/plugins/nyaacord.png");
+pub const ICON_PNG: &[u8] = include_bytes!("../../../assets/nyaacord.png");
 
 #[derive(Debug, flub::Error)]
 pub enum Error {

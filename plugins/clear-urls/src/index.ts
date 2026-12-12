@@ -1,6 +1,7 @@
 // @description Removes tracking parameters from links you send and receive
 // @version 0.1.4
 // @author amaanq
+// @permissions gateway messages discord-write http
 
 const { gateway, unchanged } = phoenix;
 

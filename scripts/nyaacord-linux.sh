@@ -11,7 +11,7 @@ repo=${NYAACORD_REPO:-CateDesu/NyaaCord}
 local_loader=${SUNBIRD_LOCAL_LOADER:-}
 install_version=${NYAACORD_INSTALL_VERSION:-}
 
-DEFAULT_PLUGINS="clear-urls dearrow fakenitro fix-embeds global-badges message-latency message-logger no-gift-button no-profile-themes no-reply-mention silent-typing spoiler-mode text-replace translate view-raw"
+DEFAULT_PLUGINS="clear-urls dearrow fakenitro favorite-media fix-embeds global-badges message-latency message-logger no-gift-button no-profile-themes no-reply-mention silent-typing spoiler-mode text-replace translate view-raw"
 
 refresh_desktop_cache() {
    if [ -d "$1" ] && command -v update-desktop-database >/dev/null 2>&1; then
@@ -249,7 +249,7 @@ extract_from_appimage() {
    if extract_batch_from_appimage "$src" "$WORK/extract" "$rel" &&
       [ -f "$WORK/extract/squashfs-root/$rel" ]; then
       cp "$WORK/extract/squashfs-root/$rel" "$dst"
-      return 0
+      return
    fi
    return 1
 }
@@ -300,44 +300,37 @@ PY
 }
 
 install_updater_binary() {
-   for cand in "$managed_appimage" "$legacy_appimage"; do
-      if [ -f "$cand" ] &&
-         extract_from_appimage "$cand" "usr/bin/nyaacord-updater" "$WORK/nyaacord-updater"; then
-         tmp=$(mktemp "$home/nyaacord-updater.XXXXXX")
-         if cp "$WORK/nyaacord-updater" "$tmp" && chmod +x "$tmp" && mv -f "$tmp" "$home/nyaacord-updater"; then
-            return 0
-         fi
-         rm -f "$tmp"
-      fi
-   done
    if [ -n "$repo_root" ] && [ -x "$repo_root/target/release/nyaacord-updater" ]; then
-      tmp=$(mktemp "$home/nyaacord-updater.XXXXXX")
-      if cp "$repo_root/target/release/nyaacord-updater" "$tmp" && chmod +x "$tmp" && mv -f "$tmp" "$home/nyaacord-updater"; then
+      tmp=$(mktemp "$stage/nyaacord-updater.XXXXXX")
+      if cp "$repo_root/target/release/nyaacord-updater" "$tmp" && chmod +x "$tmp" && mv -f "$tmp" "$stage/nyaacord-updater"; then
          return 0
       fi
       rm -f "$tmp"
    fi
    if [ -n "$repo_root" ] && [ -f "$repo_root/dist/NyaaCord-x86_64.AppImage" ] &&
       extract_from_appimage "$repo_root/dist/NyaaCord-x86_64.AppImage" "usr/bin/nyaacord-updater" "$WORK/nyaacord-updater"; then
-      tmp=$(mktemp "$home/nyaacord-updater.XXXXXX")
-      if cp "$WORK/nyaacord-updater" "$tmp" && chmod +x "$tmp" && mv -f "$tmp" "$home/nyaacord-updater"; then
+      tmp=$(mktemp "$stage/nyaacord-updater.XXXXXX")
+      if cp "$WORK/nyaacord-updater" "$tmp" && chmod +x "$tmp" && mv -f "$tmp" "$stage/nyaacord-updater"; then
          return 0
       fi
       rm -f "$tmp"
    fi
    if [ -n "$local_loader" ] && [ -x "$(dirname -- "$local_loader")/nyaacord-updater" ]; then
-      tmp=$(mktemp "$home/nyaacord-updater.XXXXXX")
-      if cp "$(dirname -- "$local_loader")/nyaacord-updater" "$tmp" && chmod +x "$tmp" && mv -f "$tmp" "$home/nyaacord-updater"; then
+      tmp=$(mktemp "$stage/nyaacord-updater.XXXXXX")
+      if cp "$(dirname -- "$local_loader")/nyaacord-updater" "$tmp" && chmod +x "$tmp" && mv -f "$tmp" "$stage/nyaacord-updater"; then
          return 0
       fi
       rm -f "$tmp"
+   fi
+   if [ -f "$home/nyaacord-updater" ] && [ -s "$home/nyaacord-updater" ] && [ -x "$home/nyaacord-updater" ]; then
+      cp -p "$home/nyaacord-updater" "$stage/nyaacord-updater" && return 0
    fi
    if [ -n "$repo_root" ] && command -v cargo >/dev/null 2>&1; then
       echo "Building nyaacord-updater from checkout..."
       (cd "$repo_root" && NYAACORD_VERSION="$seed_version" cargo build --release -p phoenix-updater)
       if [ -x "$repo_root/target/release/nyaacord-updater" ]; then
-         tmp=$(mktemp "$home/nyaacord-updater.XXXXXX")
-         if cp "$repo_root/target/release/nyaacord-updater" "$tmp" && chmod +x "$tmp" && mv -f "$tmp" "$home/nyaacord-updater"; then
+         tmp=$(mktemp "$stage/nyaacord-updater.XXXXXX")
+         if cp "$repo_root/target/release/nyaacord-updater" "$tmp" && chmod +x "$tmp" && mv -f "$tmp" "$stage/nyaacord-updater"; then
             return 0
          fi
          rm -f "$tmp"
@@ -350,10 +343,10 @@ install_plugin_bundle() {
    loader_path=$1
    beside="$(dirname -- "$loader_path")/libplm.plugins.so"
    if [ -r "$beside" ]; then
-      tmp=$(mktemp "$home/libplm.plugins.so.XXXXXX")
+      tmp=$(mktemp "$stage/libplm.plugins.so.XXXXXX")
       cp "$beside" "$tmp"
       chmod 0644 "$tmp"
-      mv -f "$tmp" "$home/libplm.plugins.so"
+      mv -f "$tmp" "$stage/libplm.plugins.so"
       return 0
    fi
    [ -n "$repo_root" ] || return 0
@@ -371,7 +364,7 @@ install_plugin_bundle() {
    bundled_count=0
    for name in $DEFAULT_PLUGINS; do
       entry_ts="$repo_root/plugins/$name/src/index.ts"
-      pre_js="$repo_root/web/plugins/$name.js"
+      pre_js="$repo_root/target/plugins/$name.js"
       if [ -n "$esbuild_bin" ] && [ -f "$entry_ts" ]; then
          header=$(python3 - "$entry_ts" <<'PY'
 import sys
@@ -394,7 +387,7 @@ PY
    done
 
    if [ "$bundled_count" -gt 0 ]; then
-      tmp=$(mktemp "$home/libplm.plugins.so.XXXXXX")
+      tmp=$(mktemp "$stage/libplm.plugins.so.XXXXXX")
       if python3 - "$WORK/plugins" "$tmp" <<'PY'
 import json, os, sys
 src_dir, out_path = sys.argv[1], sys.argv[2]
@@ -408,7 +401,7 @@ with open(out_path, "w", encoding="utf-8") as fh:
 PY
       then
          chmod 0644 "$tmp"
-         mv -f "$tmp" "$home/libplm.plugins.so"
+         mv -f "$tmp" "$stage/libplm.plugins.so"
       else
          rm -f "$tmp"
          return 1
@@ -464,9 +457,73 @@ PY
 }
 
 mkdir -p "$home" "$data/applications"
-rm -f "$home"/sunbird.png "$home"/sunbird-*.png
+stage=$(mktemp -d "$home/.install.XXXXXX")
+entry_tmp=
+changed=
+cleanup_install() {
+   rc=$?
+   trap - EXIT INT TERM HUP
+   keep_stage=0
+   if [ "$rc" -ne 0 ]; then
+      for key in $changed; do
+         dest=$home/$key
+         [ "$key" != com.discord.libdiscord.desktop ] || dest=$entry
+         if [ -e "$stage/old/$key" ] || [ -L "$stage/old/$key" ]; then
+            if ! same_entry "$stage/old/$key" "$dest"; then
+               mv -fT "$stage/old/$key" "$dest" || keep_stage=1
+            fi
+         else
+            rm -f "$dest" || keep_stage=1
+         fi
+      done
+   fi
+   if [ "$keep_stage" -eq 0 ]; then
+      rm -rf "$stage"
+   else
+      echo "Install recovery files remain in $stage/old" >&2
+   fi
+   [ -z "$entry_tmp" ] || rm -f "$entry_tmp"
+   rm -rf "$WORK"
+   if [ "${install_lock_dir:-}" ]; then rm -rf "$install_lock_dir"; fi
+   exit "$rc"
+}
+install_lock_dir=
+trap cleanup_install EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+mkdir "$stage/old"
 
-managed_appimage="$home/NyaaCord-x86_64.AppImage"
+same_entry() {
+   [ -e "$1" ] || [ -L "$1" ] || return 1
+   [ -e "$2" ] || [ -L "$2" ] || return 1
+   [ "$(stat -c '%d:%i' "$1")" = "$(stat -c '%d:%i' "$2")" ]
+}
+
+publish_file() {
+   source_file=$1
+   dest=$2
+   key=${dest##*/}
+   if [ -n "$source_file" ] && same_entry "$source_file" "$dest"; then
+      return 0
+   fi
+   if [ -L "$dest" ] || [ -e "$dest" ]; then
+      if [ ! -L "$dest" ] && [ ! -f "$dest" ]; then
+         echo "Expected a file at $dest" >&2
+         return 1
+      fi
+      ln -P "$dest" "$stage/old/$key" 2>/dev/null || cp -pP "$dest" "$stage/old/$key"
+   elif [ -z "$source_file" ]; then
+      return 0
+   fi
+   changed="$key $changed"
+   if [ -n "$source_file" ]; then
+      mv -fT "$source_file" "$dest"
+   else
+      rm -f "$dest"
+   fi
+}
+
+managed_appimage="$stage/NyaaCord-x86_64.AppImage"
 legacy_appimage="$home/Nyaacord-x86_64.AppImage"
 discord=
 mode=
@@ -493,28 +550,12 @@ fi
 
 case "$mode" in
    appimage_file)
-      tmp=$(mktemp "$home/NyaaCord-x86_64.AppImage.XXXXXX")
+      tmp=$(mktemp "$stage/NyaaCord-x86_64.AppImage.XXXXXX")
       if ! cp "$arg_path" "$tmp" || ! chmod +x "$tmp" || ! mv -f "$tmp" "$managed_appimage"; then
          rm -f "$tmp"
          echo "Failed to install AppImage to $managed_appimage" >&2
          exit 1
       fi
-      detected_ver=
-      if [ -f "$WORK/detected-version" ]; then
-         detected_ver=$(normalize_version "$(cat "$WORK/detected-version")")
-      elif extract_from_appimage "$managed_appimage" "usr/lib/nyaacord/version" "$WORK/app-ver"; then
-         detected_ver=$(normalize_version "$(cat "$WORK/app-ver")")
-      fi
-      if [ -n "$install_version" ]; then
-         printf '%s\n' "$(normalize_version "$install_version")" > "$home/version"
-      elif [ -n "$detected_ver" ]; then
-         printf '%s\n' "$detected_ver" > "$home/version"
-      else
-         printf '%s\n' "$seed_version" > "$home/version"
-      fi
-      rm -f "$home/libphoenix.so" "$home/libplm.plugins.so"
-      install_updater_binary || true
-      echo "Installed NyaaCord AppImage to $managed_appimage"
       ;;
    local_loader)
       loader_src=$local_loader
@@ -539,21 +580,21 @@ EOF
          exit 1
       fi
       [ -x "$discord" ] || chmod +x "$discord"
-      tmp=$(mktemp "$home/libphoenix.so.XXXXXX")
-      if ! cp "$loader_src" "$tmp" || ! mv -f "$tmp" "$home/libphoenix.so"; then
+      tmp=$(mktemp "$stage/libphoenix.so.XXXXXX")
+      if ! cp "$loader_src" "$tmp" || ! mv -f "$tmp" "$stage/libphoenix.so"; then
          rm -f "$tmp"
-         echo "Failed to install loader to $home/libphoenix.so" >&2
+         echo "Failed to install loader to $stage/libphoenix.so" >&2
          exit 1
       fi
       install_plugin_bundle "$loader_src"
-      printf '%s\n' "$seed_version" > "$home/version"
+      printf '%s\n' "$seed_version" > "$stage/version"
       install_updater_binary || true
-      echo "Installed local loader $loader_src (version $seed_version) for $discord"
+      echo "Prepared local loader $loader_src (version $seed_version) for $discord"
       ;;
    download_release)
       echo "Downloading latest NyaaCord release from $repo..."
-      if install_updater_binary && [ -x "$home/nyaacord-updater" ]; then
-         "$home/nyaacord-updater" update --current "0.0.0" --target "$managed_appimage" --repo "$repo"
+      if install_updater_binary && [ -x "$stage/nyaacord-updater" ]; then
+         "$stage/nyaacord-updater" update --current "0.0.0" --target "$managed_appimage" --repo "$repo"
       else
          sums_url="https://github.com/$repo/releases/latest/download/SHA256SUMS.txt"
          sums_file="$WORK/SHA256SUMS.txt"
@@ -569,7 +610,7 @@ EOF
             END {if (!found) print old}' "$sums_file")
          [ -n "$asset" ] || { echo "AppImage missing from SHA256SUMS.txt" >&2; exit 1; }
          url="https://github.com/$repo/releases/latest/download/$asset"
-         tmp=$(mktemp "$home/NyaaCord-x86_64.AppImage.XXXXXX")
+         tmp=$(mktemp "$stage/NyaaCord-x86_64.AppImage.XXXXXX")
          if ! curl -fsSL --proto =https --proto-redir =https -o "$tmp" "$url" || [ ! -s "$tmp" ]; then
             rm -f "$tmp"
             echo "Failed to download $url" >&2
@@ -583,38 +624,45 @@ EOF
          chmod +x "$tmp"
          mv -f "$tmp" "$managed_appimage"
       fi
-      if extract_from_appimage "$managed_appimage" "usr/lib/nyaacord/version" "$WORK/app-ver"; then
-         detected_ver=$(normalize_version "$(cat "$WORK/app-ver")")
-         printf '%s\n' "${detected_ver:-$seed_version}" > "$home/version"
-      else
-         printf '%s\n' "$seed_version" > "$home/version"
-      fi
-      rm -f "$home/libphoenix.so" "$home/libplm.plugins.so"
-      install_updater_binary || true
-      echo "Downloaded NyaaCord AppImage to $managed_appimage"
       ;;
 esac
 
-icon_tmp=$(mktemp "$home/nyaacord.png.XXXXXX")
+if [ "$mode" != local_loader ]; then
+   files=$WORK/package/squashfs-root
+   if ! extract_batch_from_appimage "$managed_appimage" "$WORK/package" usr/lib/nyaacord/version usr/bin/nyaacord-updater ||
+      [ ! -s "$files/usr/lib/nyaacord/version" ] || [ ! -f "$files/usr/bin/nyaacord-updater" ] || [ ! -s "$files/usr/bin/nyaacord-updater" ]; then
+      echo "NyaaCord AppImage is missing its version or updater" >&2
+      exit 1
+   fi
+   detected_ver=$(normalize_version "$(cat "$files/usr/lib/nyaacord/version")")
+   [ -n "$detected_ver" ] || { echo "Empty NyaaCord AppImage version" >&2; exit 1; }
+   printf '%s\n' "$detected_ver" > "$stage/version"
+   cp "$files/usr/bin/nyaacord-updater" "$stage/nyaacord-updater"
+   chmod +x "$stage/nyaacord-updater"
+fi
+
+icon_tmp=$(mktemp "$stage/nyaacord.png.XXXXXX")
 if [ -f "$managed_appimage" ] && extract_from_appimage "$managed_appimage" "nyaacord.png" "$icon_tmp" && [ -s "$icon_tmp" ]; then
-   chmod 0644 "$icon_tmp" && mv -f "$icon_tmp" "$home/nyaacord.png"
-elif [ -n "$repo_root" ] && [ -r "$repo_root/web/plugins/nyaacord.png" ]; then
-   cp "$repo_root/web/plugins/nyaacord.png" "$icon_tmp" && chmod 0644 "$icon_tmp" && mv -f "$icon_tmp" "$home/nyaacord.png"
+   chmod 0644 "$icon_tmp" && mv -f "$icon_tmp" "$stage/nyaacord.png"
+elif [ -n "$repo_root" ] && [ -r "$repo_root/assets/nyaacord.png" ]; then
+   cp "$repo_root/assets/nyaacord.png" "$icon_tmp" && chmod 0644 "$icon_tmp" && mv -f "$icon_tmp" "$stage/nyaacord.png"
 fi
 rm -f "$icon_tmp"
 
-gif_tmp=$(mktemp "$home/nyaacord.gif.XXXXXX")
-if [ -n "$repo_root" ] && [ -r "$repo_root/web/plugins/nyaacord.gif" ]; then
-   cp "$repo_root/web/plugins/nyaacord.gif" "$gif_tmp" && chmod 0644 "$gif_tmp" && mv -f "$gif_tmp" "$home/nyaacord.gif"
+gif_tmp=$(mktemp "$stage/nyaacord.gif.XXXXXX")
+if [ -n "$repo_root" ] && [ -r "$repo_root/assets/nyaacord.gif" ]; then
+   cp "$repo_root/assets/nyaacord.gif" "$gif_tmp" && chmod 0644 "$gif_tmp" && mv -f "$gif_tmp" "$stage/nyaacord.gif"
 elif [ -f "$managed_appimage" ] && extract_from_appimage "$managed_appimage" "usr/share/nyaacord/nyaacord.gif" "$gif_tmp" && [ -s "$gif_tmp" ]; then
-   chmod 0644 "$gif_tmp" && mv -f "$gif_tmp" "$home/nyaacord.gif"
+   chmod 0644 "$gif_tmp" && mv -f "$gif_tmp" "$stage/nyaacord.gif"
 fi
 rm -f "$gif_tmp"
 
 icon=com.discord.libdiscord
-[ ! -f "$home/nyaacord.png" ] || icon=$home/nyaacord.png
+if [ -f "$stage/nyaacord.png" ] || [ -f "$home/nyaacord.png" ]; then
+   icon=$home/nyaacord.png
+fi
 
-launcher_tmp=$(mktemp "$home/sunbird.XXXXXX")
+launcher_tmp=$(mktemp "$stage/sunbird.XXXXXX")
 cat > "$launcher_tmp" <<EOF
 #!/bin/sh
 set -eu
@@ -664,11 +712,13 @@ is_type2_appimage() {
 
 sync_from_managed() {
    [ -x "\$managed" ] || return 0
+   signature=\$(stat -Lc '%d:%i:%s:%y' "\$managed") || return 1
+   rm -f "\$home/.managed-image" || return 1
    if ! is_type2_appimage "\$managed"; then
       v=\$(managed_version)
       if [ -n "\$v" ]; then
          vtmp=\$(mktemp "\$home/version.XXXXXX")
-         if printf '%s\n' "\$v" > "\$vtmp" && chmod 0644 "\$vtmp" && mv -f "\$vtmp" "\$home/version"; then
+         if printf '%s\n' "\$v" > "\$vtmp" && chmod 0644 "\$vtmp" && mv -fT "\$vtmp" "\$home/version"; then
             :
          else
             rm -f "\$vtmp"
@@ -677,6 +727,8 @@ sync_from_managed() {
       return 0
    fi
    tmpd=\$(mktemp -d)
+   synced_version=0
+   synced_updater=0
    extracted=0
    if command -v unsquashfs >/dev/null 2>&1; then
       off=\$(env -u LD_PRELOAD -u APPIMAGE -u APPDIR -u OWD -u ARGV0 "\$managed" --appimage-offset 2>/dev/null || true)
@@ -711,23 +763,23 @@ sync_from_managed() {
    fi
    if [ -n "\$v" ]; then
       vtmp=\$(mktemp "\$home/version.XXXXXX")
-      if printf '%s\n' "\$v" > "\$vtmp" && chmod 0644 "\$vtmp" && mv -f "\$vtmp" "\$home/version"; then
-         :
+      if printf '%s\n' "\$v" > "\$vtmp" && chmod 0644 "\$vtmp" && mv -fT "\$vtmp" "\$home/version"; then
+         synced_version=1
       else
          rm -f "\$vtmp"
       fi
    fi
-   if [ -f "\$tmpd/squashfs-root/usr/bin/nyaacord-updater" ]; then
+   if [ -f "\$tmpd/squashfs-root/usr/bin/nyaacord-updater" ] && [ -s "\$tmpd/squashfs-root/usr/bin/nyaacord-updater" ]; then
       utmp=\$(mktemp "\$home/nyaacord-updater.XXXXXX")
-      if cp "\$tmpd/squashfs-root/usr/bin/nyaacord-updater" "\$utmp" && chmod +x "\$utmp" && mv -f "\$utmp" "\$updater"; then
-         :
+      if cp "\$tmpd/squashfs-root/usr/bin/nyaacord-updater" "\$utmp" && chmod +x "\$utmp" && mv -fT "\$utmp" "\$updater"; then
+         synced_updater=1
       else
          rm -f "\$utmp"
       fi
    fi
    if [ -s "\$tmpd/squashfs-root/nyaacord.png" ]; then
       itmp=\$(mktemp "\$home/nyaacord.png.XXXXXX")
-      if cp "\$tmpd/squashfs-root/nyaacord.png" "\$itmp" && chmod 0644 "\$itmp" && mv -f "\$itmp" "\$home/nyaacord.png"; then
+      if cp "\$tmpd/squashfs-root/nyaacord.png" "\$itmp" && chmod 0644 "\$itmp" && mv -fT "\$itmp" "\$home/nyaacord.png"; then
          :
       else
          rm -f "\$itmp"
@@ -735,22 +787,27 @@ sync_from_managed() {
    fi
    if [ -s "\$tmpd/squashfs-root/usr/share/nyaacord/nyaacord.gif" ]; then
       gtmp=\$(mktemp "\$home/nyaacord.gif.XXXXXX")
-      if cp "\$tmpd/squashfs-root/usr/share/nyaacord/nyaacord.gif" "\$gtmp" && chmod 0644 "\$gtmp" && mv -f "\$gtmp" "\$home/nyaacord.gif"; then
+      if cp "\$tmpd/squashfs-root/usr/share/nyaacord/nyaacord.gif" "\$gtmp" && chmod 0644 "\$gtmp" && mv -fT "\$gtmp" "\$home/nyaacord.gif"; then
          :
       else
          rm -f "\$gtmp"
       fi
    fi
+   if [ "\$synced_version" = 1 ] && [ "\$synced_updater" = 1 ] &&
+      [ "\$signature" = "\$(stat -Lc '%d:%i:%s:%y' "\$managed")" ]; then
+      stamp=\$(mktemp "\$home/.managed-image.XXXXXX")
+      printf '%s\n' "\$signature" > "\$stamp" && mv -fT "\$stamp" "\$home/.managed-image" || rm -f "\$stamp"
+   fi
    rm -rf "\$tmpd"
 }
 
-acquire_update_lock_blocking() {
+acquire_update_lock() {
    lock_file="\$home/.update.lock"
    lock_dir="\$home/.update.lock.d"
    if command -v flock >/dev/null 2>&1; then
       exec 9>>"\$lock_file"
-      flock 9 || true
-      return 0
+      if [ "\${1:-}" = background ]; then flock -n 9; else flock 9; fi
+      return
    fi
    i=0
    while ! mkdir "\$lock_dir" 2>/dev/null; do
@@ -765,8 +822,6 @@ acquire_update_lock_blocking() {
             ;;
          *)
             if ! kill -0 "\$old_pid" 2>/dev/null; then
-               stale=1
-            elif [ "\$mtime" -gt 0 ] && [ "\$age" -gt 1800 ]; then
                stale=1
             fi
             ;;
@@ -783,6 +838,7 @@ acquire_update_lock_blocking() {
             fi
          fi
       fi
+      [ "\${1:-}" != background ] || return 1
       if [ "\$i" -ge 60 ]; then
          echo "Another NyaaCord update is already in progress." >&2
          return 1
@@ -795,137 +851,31 @@ acquire_update_lock_blocking() {
    trap 'exit 143' TERM
 }
 
-start_bg_auto_update() {
-   lock_file="\$home/.update.lock"
-   lock_dir="\$home/.update.lock.d"
-   if command -v flock >/dev/null 2>&1; then
-      (
-         trap '' HUP
-         exec 9>>"\$lock_file"
-         flock -n 9 || exit 0
-         before_ver=\$(current_version 9>&-)
-         env -u LD_PRELOAD "\$updater" update --current "\$before_ver" --target "\$managed" --timeout 5 --quiet 9>&- || true
-         if [ -x "\$managed" ]; then
-            new_v=\$(managed_version 9>&-)
-            if [ -n "\$new_v" ] && [ "\$new_v" != "\$before_ver" ]; then
-               sync_from_managed 9>&-
-            fi
-         fi
-      ) </dev/null >/dev/null 2>&1 &
-   else
-      # Use a child sh so \$\$ is the worker PID rather than the exec'd Discord PID.
-      sh -c '
-         set -eu
-         trap "" HUP
-         home=\$1; managed=\$2; updater=\$3; lock_dir=\$4
-         if ! mkdir "\$lock_dir" 2>/dev/null; then
-            old_pid=\$(cat "\$lock_dir/pid" 2>/dev/null || true)
-            now=\$(date +%s 2>/dev/null || printf 0)
-            mtime=\$(stat -c "%Y" "\$lock_dir" 2>/dev/null || printf 0)
-            age=\$((now - mtime))
-            stale=0
-            case "\$old_pid" in
-               ""|*[!0-9]*)
-                  [ "\$mtime" -gt 0 ] && [ "\$age" -gt 60 ] && stale=1
-                  ;;
-               *)
-                  if ! kill -0 "\$old_pid" 2>/dev/null; then
-                     stale=1
-                  elif [ "\$mtime" -gt 0 ] && [ "\$age" -gt 1800 ]; then
-                     stale=1
-                  fi
-                  ;;
-            esac
-            [ "\$stale" -eq 1 ] || exit 0
-            cur_pid=\$(cat "\$lock_dir/pid" 2>/dev/null || true)
-            [ "\$cur_pid" = "\$old_pid" ] || exit 0
-            stale_dir="\$lock_dir.stale.\$\$"
-            rm -rf "\$stale_dir" 2>/dev/null || true
-            if mv "\$lock_dir" "\$stale_dir" 2>/dev/null; then
-               rm -rf "\$stale_dir" 2>/dev/null || true
-            fi
-            mkdir "\$lock_dir" 2>/dev/null || exit 0
-         fi
-         tmpd=
-         cleanup_bg() {
-            rm -rf "\$lock_dir"
-            [ -z "\$tmpd" ] || rm -rf "\$tmpd"
-         }
-         trap cleanup_bg EXIT
-         trap "exit 130" INT
-         trap "exit 143" TERM
-         printf "%s\n" "\$\$" > "\$lock_dir/pid" 2>/dev/null || true
-         managed_ver() {
-            env -u LD_PRELOAD -u APPIMAGE -u APPDIR -u OWD -u ARGV0 NYAACORD_AUTO_UPDATE=0 "\$managed" --version 2>/dev/null \
-               | sed -n "s/^Nyaa[Cc]ord //p" | head -n 1 | tr -d "\r" | sed "s/^[vV]//" || true
-         }
-         is_type2() {
-            [ -f "\$1" ] && [ -r "\$1" ] || return 1
-            hex=\$(od -An -tx1 -N11 "\$1" 2>/dev/null | tr -d " \t\r\n")
-            case "\$hex" in
-               7f454c46????????414902) return 0 ;;
-               *) return 1 ;;
-            esac
-         }
-         before_ver=
-         if [ -x "\$managed" ]; then
-            before_ver=\$(managed_ver)
-         fi
-         if [ -z "\$before_ver" ] && [ -f "\$home/version" ]; then
-            before_ver=\$(tr -d "\r\n" < "\$home/version" | sed "s/^[vV]//")
-         fi
-         before_ver=\${before_ver:-0.0.0}
-         env -u LD_PRELOAD "\$updater" update --current "\$before_ver" --target "\$managed" --timeout 5 --quiet || true
-         if [ -x "\$managed" ]; then
-            new_v=\$(managed_ver)
-            if [ -n "\$new_v" ] && [ "\$new_v" != "\$before_ver" ]; then
-               vtmp=\$(mktemp "\$home/version.XXXXXX")
-               printf "%s\n" "\$new_v" > "\$vtmp" && chmod 0644 "\$vtmp" && mv -f "\$vtmp" "\$home/version" || rm -f "\$vtmp"
-               if is_type2 "\$managed"; then
-                  tmpd=\$(mktemp -d)
-                  extracted=0
-                  if command -v unsquashfs >/dev/null 2>&1; then
-                     off=\$(env -u LD_PRELOAD -u APPIMAGE -u APPDIR -u OWD -u ARGV0 "\$managed" --appimage-offset 2>/dev/null || true)
-                     case "\$off" in
-                        ""|*[!0-9]*) ;;
-                        *)
-                           if env -u LD_PRELOAD unsquashfs -n -q -f -o "\$off" -d "\$tmpd/squashfs-root" "\$managed" \
-                              usr/lib/nyaacord/version usr/bin/nyaacord-updater nyaacord.png usr/share/nyaacord/nyaacord.gif >/dev/null 2>&1 &&
-                              [ -f "\$tmpd/squashfs-root/usr/bin/nyaacord-updater" ]; then
-                              extracted=1
-                           else
-                              rm -rf "\$tmpd/squashfs-root"
-                           fi
-                           ;;
-                     esac
-                  fi
-                  if [ "\$extracted" -eq 0 ]; then
-                     (
-                        cd "\$tmpd"
-                        for rel in usr/lib/nyaacord/version usr/bin/nyaacord-updater nyaacord.png usr/share/nyaacord/nyaacord.gif; do
-                           env -u LD_PRELOAD -u APPIMAGE -u APPDIR -u OWD -u ARGV0 "\$managed" --appimage-extract "\$rel" >/dev/null 2>&1 || true
-                        done
-                     )
-                  fi
-                  if [ -f "\$tmpd/squashfs-root/usr/bin/nyaacord-updater" ]; then
-                     utmp=\$(mktemp "\$home/nyaacord-updater.XXXXXX")
-                     cp "\$tmpd/squashfs-root/usr/bin/nyaacord-updater" "\$utmp" && chmod +x "\$utmp" && mv -f "\$utmp" "\$updater" || rm -f "\$utmp"
-                  fi
-                  if [ -s "\$tmpd/squashfs-root/nyaacord.png" ]; then
-                     itmp=\$(mktemp "\$home/nyaacord.png.XXXXXX")
-                     cp "\$tmpd/squashfs-root/nyaacord.png" "\$itmp" && chmod 0644 "\$itmp" && mv -f "\$itmp" "\$home/nyaacord.png" || rm -f "\$itmp"
-                  fi
-                  if [ -s "\$tmpd/squashfs-root/usr/share/nyaacord/nyaacord.gif" ]; then
-                     gtmp=\$(mktemp "\$home/nyaacord.gif.XXXXXX")
-                     cp "\$tmpd/squashfs-root/usr/share/nyaacord/nyaacord.gif" "\$gtmp" && chmod 0644 "\$gtmp" && mv -f "\$gtmp" "\$home/nyaacord.gif" || rm -f "\$gtmp"
-                  fi
-                  rm -rf "\$tmpd"
-                  tmpd=
-               fi
-            fi
-         fi
-      ' _ "\$home" "\$managed" "\$updater" "\$lock_dir" </dev/null >/dev/null 2>&1 &
+has_updater() {
+   [ -f "\$updater" ] && [ -s "\$updater" ] && [ -x "\$updater" ]
+}
+
+rollback_managed() {
+   if has_updater; then
+      "\$updater" rollback --target "\$managed" "\$@"
+      return
    fi
+   # A broken current image may be unable to restore its own helper.
+   (
+      tmpd=\$(mktemp -d) || exit 1
+      trap 'rm -rf "\$tmpd"' EXIT
+      helper=usr/bin/nyaacord-updater
+      path=\$tmpd/squashfs-root/\$helper
+      ( cd "\$tmpd" && env -u LD_PRELOAD -u APPIMAGE -u APPDIR -u OWD -u ARGV0 "\$managed.previous" --appimage-extract "\$helper" >/dev/null ) &&
+         [ -f "\$path" ] && [ -s "\$path" ] && chmod +x "\$path" &&
+         "\$path" rollback --target "\$managed" "\$@"
+   )
+}
+
+managed_helpers_current() {
+   has_updater &&
+      [ -s "\$home/version" ] && [ -f "\$home/.managed-image" ] &&
+      [ "\$(cat "\$home/.managed-image")" = "\$(stat -Lc '%d:%i:%s:%y' "\$managed")" ]
 }
 
 usage() {
@@ -943,12 +893,18 @@ USAGE
 }
 
 case "\${1:-}" in
+   --background-update)
+      trap '' HUP
+      acquire_update_lock background || exit 0
+      before_ver=\$(current_version 9>&-)
+      env -u LD_PRELOAD "\$updater" update --current "\$before_ver" --target "\$managed" --timeout 5 --quiet 9>&- || exit 0
+      if [ -x "\$managed" ] && ! managed_helpers_current; then sync_from_managed 9>&-; fi
+      exit 0
+      ;;
    --version|--help|-h|--rollback) ;;
    *)
-      if [ -x "\$managed" ]; then
-         if [ ! -x "\$updater" ] || [ -n "\$(find "\$managed" -prune -newer "\$updater" 2>/dev/null || true)" ]; then
-            sync_from_managed
-         fi
+      if [ -x "\$managed" ] && ! managed_helpers_current; then
+         ( acquire_update_lock && { managed_helpers_current || sync_from_managed 9>&-; } )
       fi
       ;;
 esac
@@ -965,7 +921,7 @@ case "\${1:-}" in
       ;;
    --check-update)
       shift
-      if [ ! -x "\$updater" ]; then
+      if ! has_updater; then
          echo "nyaacord-updater is missing at \$updater" >&2
          exit 1
       fi
@@ -974,11 +930,11 @@ case "\${1:-}" in
       ;;
    --update)
       shift
-      if [ ! -x "\$updater" ]; then
+      if ! has_updater; then
          echo "nyaacord-updater is missing at \$updater" >&2
          exit 1
       fi
-      acquire_update_lock_blocking
+      acquire_update_lock
       cur_ver=\$(current_version 9>&-)
       set +e
       "\$updater" update --current "\$cur_ver" --target "\$managed" "\$@" 9>&-
@@ -991,13 +947,9 @@ case "\${1:-}" in
       ;;
    --rollback)
       shift
-      if [ ! -x "\$updater" ]; then
-         echo "nyaacord-updater is missing at \$updater" >&2
-         exit 1
-      fi
-      acquire_update_lock_blocking
+      acquire_update_lock
       set +e
-      "\$updater" rollback --target "\$managed" "\$@" 9>&-
+      rollback_managed "\$@" 9>&-
       rc=\$?
       set -e
       if [ "\$rc" -eq 0 ]; then
@@ -1015,16 +967,16 @@ if [ "\${1:-}" = "--" ]; then
    shift
 fi
 
-if [ "\${NYAACORD_NO_AUTO_UPDATE:-0}" != "1" ] && [ -x "\$updater" ]; then
-   start_bg_auto_update
+if [ "\${NYAACORD_NO_AUTO_UPDATE:-0}" != "1" ] && has_updater; then
+   "\$home/sunbird" --background-update </dev/null >/dev/null 2>&1 &
 fi
 
 if [ -x "\$managed" ]; then
    if [ -f "\$managed.previous" ]; then
-      m_id=\$(stat -c '%d:%i' "\$managed" 2>/dev/null || true)
-      p_id=\$(stat -c '%d:%i' "\$managed.previous" 2>/dev/null || true)
+      m_id=\$(stat -Lc '%d:%i' "\$managed" 2>/dev/null || true)
+      p_id=\$(stat -Lc '%d:%i' "\$managed.previous" 2>/dev/null || true)
       if [ -n "\$m_id" ] && [ "\$m_id" != "\$p_id" ]; then
-         before_sig=\$(stat -c '%d:%i:%Y' "\$managed" 2>/dev/null || true)
+         before_sig=\$(stat -Lc '%d:%i:%Y' "\$managed" 2>/dev/null || true)
          start_ts=\$(date +%s)
          set +e
          NYAACORD_AUTO_UPDATE=0 "\$managed" "\$@"
@@ -1032,9 +984,12 @@ if [ -x "\$managed" ]; then
          set -e
          end_ts=\$(date +%s)
          elapsed=\$((end_ts - start_ts))
-         after_sig=\$(stat -c '%d:%i:%Y' "\$managed" 2>/dev/null || true)
-         if [ "\$rc" -ne 0 ] && [ "\$elapsed" -le 4 ] && [ "\$after_sig" = "\$before_sig" ] && [ -x "\$updater" ]; then
-            if ( acquire_update_lock_blocking && "\$updater" rollback --target "\$managed" 9>&- && sync_from_managed 9>&- ); then
+         after_sig=\$(stat -Lc '%d:%i:%Y' "\$managed" 2>/dev/null || true)
+         if [ "\$rc" -ne 0 ] && [ "\$elapsed" -le 4 ] && [ "\$after_sig" = "\$before_sig" ]; then
+            if ( acquire_update_lock &&
+               [ "\$(stat -Lc '%d:%i:%Y' "\$managed" 2>/dev/null)" = "\$before_sig" ] &&
+               NYAACORD_ROLLBACK_IF_CURRENT="\$before_sig" rollback_managed 9>&- &&
+               sync_from_managed 9>&- ); then
                if command -v notify-send >/dev/null 2>&1; then
                   if [ -f "\$home/nyaacord.png" ]; then
                      notify-send --app-name=NyaaCord --hint=string:desktop-entry:com.discord.libdiscord -i "\$home/nyaacord.png" "NyaaCord" "Update failed to start. Rolled back to previous version." || true
@@ -1139,7 +1094,7 @@ fi
 exec env LD_PRELOAD="\$home/libphoenix.so\${LD_PRELOAD:+:\$LD_PRELOAD}" "\$discord" "\$@"
 EOF
 chmod +x "$launcher_tmp"
-mv -f "$launcher_tmp" "$home/sunbird"
+mv -f "$launcher_tmp" "$stage/sunbird"
 
 exec_args=
 [ -n "$no_runtime" ] && exec_args=" --no-runtime"
@@ -1161,16 +1116,71 @@ MimeType=x-scheme-handler/discord;
 X-NyaaCord-Managed=true
 EOF
 chmod 0644 "$entry_tmp"
-mv -f "$entry_tmp" "$entry"
+# The launcher takes its update lock before the updater locks the directory.
+if command -v flock >/dev/null 2>&1; then
+   exec 9>>"$home/.update.lock"
+   flock 9
+else
+   mkdir "$home/.update.lock.d" || { echo "Another update is in progress." >&2; exit 1; }
+   install_lock_dir=$home/.update.lock.d
+   printf '%s\n' "$$" > "$install_lock_dir/pid"
+fi
+exec 8<"$home"
+if command -v flock >/dev/null 2>&1; then
+   flock 8
+elif command -v python3 >/dev/null 2>&1; then
+   python3 -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX)'
+else
+   echo "The installer needs flock or python3 to lock the install directory." >&2
+   exit 1
+fi
 
-[ "$mode" != local_loader ] || rm -f "$managed_appimage" "$managed_appimage.previous"
-# On case-folded filesystems both paths can refer to the new installation.
-for suffix in '' .previous; do
-   if [ ! "$legacy_appimage$suffix" -ef "$managed_appimage$suffix" ]; then
-      rm -f "$legacy_appimage$suffix"
+live_image=$home/NyaaCord-x86_64.AppImage
+if [ "$mode" = local_loader ]; then
+   publish_file "" "$live_image"
+   publish_file "" "$live_image.previous"
+else
+   old_image=$live_image
+   [ -f "$old_image" ] || old_image=$legacy_appimage
+   different=0
+   if [ -f "$old_image" ]; then
+      cmp -s "$old_image" "$managed_appimage" || different=$?
+      [ "$different" -le 1 ] || { echo "Could not compare the installed AppImage" >&2; exit 1; }
+   fi
+   if [ "$different" -eq 1 ]; then
+      ln -L "$old_image" "$managed_appimage.previous" 2>/dev/null || cp -p "$old_image" "$managed_appimage.previous"
+      publish_file "$managed_appimage.previous" "$live_image.previous"
+   elif [ ! -e "$live_image.previous" ] && [ -f "$legacy_appimage.previous" ]; then
+      cp -p "$legacy_appimage.previous" "$managed_appimage.previous"
+      publish_file "$managed_appimage.previous" "$live_image.previous"
+   fi
+   publish_file "$managed_appimage" "$live_image"
+   publish_file "" "$home/libphoenix.so"
+   publish_file "" "$home/libplm.plugins.so"
+fi
+for name in libphoenix.so libplm.plugins.so nyaacord-updater version nyaacord.png nyaacord.gif sunbird; do
+   if [ -f "$stage/$name" ]; then
+      publish_file "$stage/$name" "$home/$name"
    fi
 done
-rm -f "$legacy_entry"
+publish_file "$entry_tmp" "$entry"
+# On case-folded filesystems both paths can refer to the new installation.
+for suffix in '' .previous; do
+   if [ ! "$legacy_appimage$suffix" -ef "$live_image$suffix" ]; then
+      publish_file "" "$legacy_appimage$suffix"
+   fi
+done
+changed=
+exec 8<&- 9>&-
+if [ -n "$install_lock_dir" ]; then
+   rm -rf "$install_lock_dir"
+   install_lock_dir=
+fi
+for obsolete in "$home"/sunbird.png "$home"/sunbird-*.png "$legacy_entry"; do
+   if [ -f "$obsolete" ] || [ -L "$obsolete" ]; then
+      rm -f "$obsolete" || echo "Could not remove obsolete file $obsolete" >&2
+   fi
+done
 refresh_desktop_cache "$data/applications"
 
 echo "NyaaCord is installed. Open \"NyaaCord\" from your app menu or run $home/sunbird."

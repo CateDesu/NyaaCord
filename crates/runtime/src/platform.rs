@@ -1,7 +1,7 @@
 //! What a platform crate gives the core: its HTTP stack, its view of
 //! Phoenix's cache, its share of the `phoenix` API and its way of telling the
-//! user things. `phoenix-runtime-mobile` and `phoenix-runtime-desktop`
-//! implement it and pass it to [`crate::start`].
+//! user things. `phoenix-runtime-desktop`
+//! implements it and passes it to [`crate::start`].
 
 use std::{ffi::c_void, path::Path};
 

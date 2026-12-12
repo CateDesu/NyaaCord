@@ -1,6 +1,7 @@
 // @description Replaces YouTube titles and thumbnails in embeds using DeArrow
-// @version 0.2.1
+// @version 0.2.2
 // @author amaanq
+// @permissions gateway discord-write http
 
 const { gateway } = phoenix;
 
@@ -103,7 +104,7 @@ const lookup = (id: string): Promise<Replacement> => {
 const collectTargets = (embeds: Phoenix.Embed[] | undefined, out: EmbedTarget[]) => {
   if (!embeds?.length) return;
   for (const embed of embeds) {
-    const id = videoId(embed.url);
+    const id = videoId(embed?.url);
     if (id) out.push({ embed, id });
   }
 };
@@ -149,22 +150,34 @@ const apply = async (embeds: Phoenix.Embed[] | undefined) => {
   return applyTargets(targets, fetched);
 };
 
+const pendingEmbeds = new Map<string, Phoenix.Embed[]>();
+
 const rebrand = (message: Phoenix.GatewayMessage) => {
+  if (!message?.id || !message.channel_id) return;
   const embeds = message.embeds;
+  if (embeds === undefined && message.content === undefined) return;
+  pendingEmbeds.delete(message.id);
   if (!embeds?.length || (!replaceTitles && !replaceThumbnails)) return;
+  pendingEmbeds.set(message.id, embeds);
   void apply(embeds).then((changed) => {
-    if (!changed) return;
+    if (pendingEmbeds.get(message.id) !== embeds || !changed) return;
     phoenix.enqueue(gateway.messageUpdate, {
       id: message.id,
       channel_id: message.channel_id,
       ...(message.guild_id ? { guild_id: message.guild_id } : {}),
       embeds,
     });
+  }).catch((err) => phoenix.log.warn(`dearrow: ${err}`)).finally(() => {
+    if (pendingEmbeds.get(message.id) === embeds) pendingEmbeds.delete(message.id);
   });
 };
 
 phoenix.on(gateway.messageCreate, rebrand);
 phoenix.on(gateway.messageUpdate, rebrand);
+if (gateway.messageDelete) phoenix.on(gateway.messageDelete, ({ id }) => pendingEmbeds.delete(id));
+if (gateway.messageDeleteBulk) phoenix.on(gateway.messageDeleteBulk, ({ ids }) => {
+  for (const id of ids) pendingEmbeds.delete(id);
+});
 
 // Desktop loads message history over HTTP, past the gateway.
 phoenix.discord.onResponse({ method: "GET", pathPrefix: "/channels/", pathSuffix: "/messages" }, (res) => {
@@ -173,7 +186,7 @@ phoenix.discord.onResponse({ method: "GET", pathPrefix: "/channels/", pathSuffix
   if (!Array.isArray(messages)) return;
   const targets: EmbedTarget[] = [];
   for (const message of messages) {
-    collectTargets(message.embeds, targets);
+    collectTargets(message?.embeds, targets);
   }
   if (!targets.length) return;
   const missing = new Set<string>();

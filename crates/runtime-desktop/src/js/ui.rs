@@ -2,11 +2,13 @@
 //! GPUI message accessories ([`crate::accessories`]).
 //!
 //! Native clipboard, toasts, notifications, and `addMessageAccessory` run live
-//! on Desktop Phoenix. Remaining mobile-only UI-op slot hooks return harmless
+//! on Desktop Phoenix. Unsupported UI-op slot hooks return harmless
 //! no-op removers so cross-platform plugins load cleanly without throwing.
 
 use std::{
+   cell::RefCell,
    path::{Path, PathBuf},
+   rc::Rc,
    sync::{
       Arc, Mutex, PoisonError,
       atomic::{AtomicU64, Ordering},
@@ -180,8 +182,8 @@ fn evaluate_accessories_in_ctx<'js>(
       let _ = arg.set("reply", reply).catch(ctx);
    }
 
-   let mut out = Vec::new();
-   for acc in snapshot {
+   let slots = Rc::new(RefCell::new(vec![None; snapshot.len()]));
+   for (index, acc) in snapshot.into_iter().enumerate() {
       restart_budget(ctx);
       match acc.render.call::<_, Value<'_>>((arg.clone(),)).catch(ctx) {
          Ok(val) if val.is_promise() => {
@@ -189,25 +191,19 @@ fn evaluate_accessories_in_ctx<'js>(
                && let Ok(then) = promise.get::<_, Function<'_>>("then").catch(ctx)
             {
                let mid = message_id;
-               let acc_id = acc.id;
+               let resolved_slots = Rc::clone(&slots);
                let prio = acc.priority;
                let err_plugin = acc.plugin.clone();
                let on_resolve =
                   Function::new(ctx.clone(), move |ctx: Ctx<'js>, resolved: Value<'js>| {
-                     let active = ctx.userdata::<Desktop<'js>>().is_some_and(|registry| {
-                        registry
-                           .accessories
-                           .borrow()
-                           .iter()
-                           .any(|entry| entry.id == acc_id)
-                     });
-                     if !active {
-                        return;
-                     }
-                     if let Some(item) = parse_rendered(&ctx, &resolved, prio) {
-                        let mut all = evaluate_sync_only(&ctx, mid, Some((prio, item)));
-                        all.sort_by_key(|a| a.priority);
-                        accessories::set_rendered_for_epoch(mid, epoch, all);
+                     if accessories::is_current_render(mid, epoch)
+                        && let Some(item) = parse_rendered(&ctx, &resolved, prio)
+                     {
+                        let mut slots = resolved_slots.borrow_mut();
+                        slots[index] = Some(item);
+                        let items = slots.iter().flatten().cloned().collect();
+                        drop(slots);
+                        accessories::set_rendered(mid, epoch, items);
                      }
                   })
                   .catch(ctx);
@@ -226,7 +222,7 @@ fn evaluate_accessories_in_ctx<'js>(
          },
          Ok(val) => {
             if let Some(rendered) = parse_rendered(ctx, &val, acc.priority) {
-               out.push(rendered);
+               slots.borrow_mut()[index] = Some(rendered);
             }
          },
          Err(err) => {
@@ -234,49 +230,10 @@ fn evaluate_accessories_in_ctx<'js>(
          },
       }
    }
-   out
-}
-
-fn evaluate_sync_only<'js>(
-   ctx: &Ctx<'js>,
-   message_id: u64,
-   extra: Option<(i32, RenderedAccessory)>,
-) -> Vec<RenderedAccessory> {
-   let mut out = Vec::new();
-   if let Some((_, item)) = extra {
-      out.push(item);
+   match Rc::try_unwrap(slots) {
+      Ok(slots) => slots.into_inner().into_iter().flatten().collect(),
+      Err(slots) => slots.borrow().iter().flatten().cloned().collect(),
    }
-   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-      return out;
-   };
-   let snapshot: Vec<DesktopAccessory<'js>> = registry.accessories.borrow().clone();
-   drop(registry);
-
-   let id_str = message_id.to_string();
-   let Ok(arg) = Object::new(ctx.clone()).catch(ctx) else {
-      return out;
-   };
-   let _ = arg.set("messageId", id_str.as_str()).catch(ctx);
-   let _ = arg.set("channelId", Value::new_null(ctx.clone())).catch(ctx);
-   let _ = arg
-      .set("currentUserId", Value::new_null(ctx.clone()))
-      .catch(ctx);
-
-   for acc in snapshot {
-      restart_budget(ctx);
-      match acc.render.call::<_, Value<'_>>((arg.clone(),)).catch(ctx) {
-         Ok(val)
-            if !val.is_promise()
-               && let Some(rendered) = parse_rendered(ctx, &val, acc.priority)
-               && !out.contains(&rendered) =>
-         {
-            out.push(rendered);
-         },
-         Ok(_) => {},
-         Err(err) => log::error!("[{}] addMessageAccessory render: {err}", acc.plugin),
-      }
-   }
-   out
 }
 
 /// Evaluates every registered desktop `addMessageAccessory` for `message_id`.
@@ -298,8 +255,11 @@ pub fn render_accessories_batch(
    engine.with(|ctx| {
       let mut out = Vec::with_capacity(requests.len());
       for &(message_id, epoch) in requests {
-         let items = evaluate_accessories_in_ctx(&ctx, message_id, epoch);
-         out.push((message_id, epoch, items));
+         // An explicit refresh can finish while this worker waits for the engine.
+         if accessories::is_pending_render(message_id, epoch) {
+            let items = evaluate_accessories_in_ctx(&ctx, message_id, epoch);
+            out.push((message_id, epoch, items));
+         }
       }
       out
    })
@@ -344,24 +304,40 @@ fn add_message_accessory<'js>(
    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
       if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
          let mut list = registry.accessories.borrow_mut();
+         let before = list.len();
          list.retain(|entry| entry.id != id);
-         accessories::set_active_count(list.len());
-         accessories::clear_cache();
-         accessories::invalidate_discord_windows();
+         if list.len() != before {
+            accessories::set_active_count(list.len());
+            accessories::clear_cache();
+            accessories::invalidate_discord_windows();
+         }
       }
    })?;
    remove.set(
       "update",
-      Function::new(ctx.clone(), |ctx: Ctx<'js>, message_id: Opt<String>| {
-         if let Some(mid) = message_id.0.and_then(|s| s.parse::<u64>().ok()) {
-            let epoch = accessories::cache_epoch();
-            let items = evaluate_accessories_in_ctx(&ctx, mid, epoch);
-            accessories::set_rendered(mid, items);
-         } else {
-            accessories::clear_cache();
-            accessories::invalidate_discord_windows();
-         }
-      })?,
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, message_id: Opt<String>| {
+            let active = ctx.userdata::<Desktop<'js>>().is_some_and(|registry| {
+               registry
+                  .accessories
+                  .borrow()
+                  .iter()
+                  .any(|entry| entry.id == id)
+            });
+            if !active {
+               return;
+            }
+            if let Some(mid) = message_id.0.and_then(|s| s.parse::<u64>().ok()) {
+               let epoch = accessories::begin_render(mid);
+               let items = evaluate_accessories_in_ctx(&ctx, mid, epoch);
+               accessories::set_rendered(mid, epoch, items);
+            } else {
+               accessories::clear_cache();
+               accessories::invalidate_discord_windows();
+            }
+         },
+      )?,
    )?;
    Ok(remove)
 }
@@ -668,9 +644,12 @@ fn add_message_action<'js>(
    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
       if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
          let mut list = registry.actions.borrow_mut();
+         let before = list.len();
          list.retain(|entry| entry.id != id);
-         let meta = list.iter().map(DesktopAction::meta).collect();
-         context_menu::sync_actions(meta);
+         if list.len() != before {
+            let meta = list.iter().map(DesktopAction::meta).collect();
+            context_menu::sync_actions(meta);
+         }
       }
    })?;
    remove.set("update", Function::new(ctx.clone(), || {})?)?;
@@ -864,9 +843,12 @@ fn invoke_page_button(button_id: u64) {
    };
    engine.with(|ctx| {
       let Some((plugin, on_press)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
-         let map = registry.page_buttons.borrow();
-         let (_, plugin, func) = map.get(&button_id)?;
-         Some((plugin.clone(), func.clone()))
+         let page = registry.page.borrow();
+         let page = page.as_ref()?;
+         if !modal::page_is_open(page.id) {
+            return None;
+         }
+         Some((page.plugin.clone(), page.buttons.get(&button_id)?.clone()))
       }) else {
          return;
       };
@@ -881,10 +863,8 @@ fn open_page<'js>(
    plugin: &str,
    options: &Object<'js>,
 ) -> rquickjs::Result<Object<'js>> {
-   static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
    static NEXT_BTN: AtomicU64 = AtomicU64::new(1);
 
-   let page_id = NEXT_PAGE.fetch_add(1, Ordering::Relaxed);
    let title = options
       .get::<_, Option<String>>("title")?
       .unwrap_or_else(|| "NyaaCord".to_owned());
@@ -951,14 +931,15 @@ fn open_page<'js>(
       }
    }
 
-   if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
-      let mut map = registry.page_buttons.borrow_mut();
-      for (btn_id, func) in new_buttons {
-         map.insert(btn_id, (page_id, plugin.to_owned(), func));
-      }
-   }
-
    let modal_id = modal::open_page(PageModalSpec { title, sections });
+   if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+      *registry.choice.borrow_mut() = None;
+      *registry.page.borrow_mut() = Some(super::PluginPage {
+         id: modal_id,
+         plugin: plugin.to_owned(),
+         buttons: new_buttons.into_iter().collect(),
+      });
+   }
    let obj = Object::new(ctx.clone())?;
    obj.set(
       "close",
@@ -966,9 +947,9 @@ fn open_page<'js>(
          modal::close_page(modal_id);
          if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
             registry
-               .page_buttons
+               .page
                .borrow_mut()
-               .retain(|_, (pid, ..)| *pid != page_id);
+               .take_if(|page| page.id == modal_id);
          }
       })?,
    )?;
@@ -1089,16 +1070,18 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
    )?;
 
    install_noop_ui_shims(ctx, &ui)?;
+   let owner = plugin.to_owned();
    ui.set(
       "choose",
-      Function::new(ctx.clone(), |ctx: Ctx<'js>, options: Object<'js>| {
-         choose_dialog(&ctx, &options)
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         choose_dialog(&ctx, &owner, &options)
       })?,
    )?;
+   let owner = plugin.to_owned();
    ui.set(
       "showSheet",
-      Function::new(ctx.clone(), |ctx: Ctx<'js>, options: Object<'js>| {
-         sheet_dialog(&ctx, &options)
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         sheet_dialog(&ctx, &owner, &options)
       })?,
    )?;
    Ok(ui)
@@ -1140,6 +1123,7 @@ fn install_noop_ui_shims<'js>(ctx: &Ctx<'js>, ui: &Object<'js>) -> rquickjs::Res
 /// was dismissed.
 fn choose_dialog<'js>(
    ctx: &Ctx<'js>,
+   plugin: &str,
    options: &Object<'js>,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
    let title = options.get::<_, Option<String>>("title")?;
@@ -1153,12 +1137,13 @@ fn choose_dialog<'js>(
    }
    let body = message.map(|text| ModalSection::Text { title: None, text });
    let title = title.unwrap_or_else(|| "NyaaCord".to_owned());
-   in_background_interactive(ctx, move || answer(title, body, items))
+   ask_dialog(ctx, plugin, title, body, items)
 }
 
 /// `phoenix.ui.showSheet` as a native Mana modal with the code viewer.
 fn sheet_dialog<'js>(
    ctx: &Ctx<'js>,
+   plugin: &str,
    options: &Object<'js>,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
    let title = options.get::<_, Option<String>>("title")?;
@@ -1177,17 +1162,32 @@ fn sheet_dialog<'js>(
       highlight,
    };
    let title = title.unwrap_or_else(|| "NyaaCord".to_owned());
-   in_background_interactive(ctx, move || answer(title, Some(body), items))
+   ask_dialog(ctx, plugin, title, Some(body), items)
 }
 
-/// Opens a choose dialog and waits for the picked index, -1 when it is
-/// dismissed or left open for ten minutes.
-fn answer(
+fn ask_dialog<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
    title: String,
    body: Option<ModalSection>,
    items: Vec<modal::ChoiceOption>,
-) -> Settlement {
-   Settlement::Int(Ok(modal::ask(title, body, items, Duration::from_mins(10))))
+) -> rquickjs::Result<rquickjs::Promise<'js>> {
+   let registry = ctx
+      .userdata::<Desktop<'js>>()
+      .ok_or_else(|| Exception::throw_internal(ctx, "no desktop registry"))?;
+   let choice = Arc::new(modal::Choice::new());
+   let waiting = Arc::clone(&choice);
+   let promise = in_background_interactive(ctx, plugin, move || {
+      Settlement::Int(Ok(waiting.answer(Duration::from_mins(10))))
+   })?;
+   // Open in call order, after reserving a worker and before this plugin can unload.
+   if promise.state() == rquickjs::promise::PromiseState::Pending {
+      if modal::show_choice(&choice, title, body, items) {
+         *registry.page.borrow_mut() = None;
+      }
+      *registry.choice.borrow_mut() = Some((plugin.to_owned(), choice));
+   }
+   Ok(promise)
 }
 
 fn parse_choice_options<'js>(
@@ -1415,6 +1415,72 @@ mod tests {
    static ACC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
    #[test]
+   fn unloading_a_dialog_owner_wakes_its_worker_and_leaves_other_modals_open() {
+      let _modal = modal::MODAL_TEST_LOCK
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner);
+      let _desktop = ACC_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      let engine = desktop_engine();
+      eval_desktop_plugin(
+         &engine,
+         "dialog-owner",
+         "phoenix.ui.choose({options:['OK']});",
+      );
+      engine.with(|ctx| {
+         let registry = ctx.userdata::<Desktop<'_>>().unwrap();
+         let choices = registry.choice.borrow();
+         let (owner, choice) = choices.as_ref().unwrap();
+         assert_eq!(owner, "dialog-owner");
+         assert_eq!(choice.wait(Duration::ZERO), Some(-1));
+      });
+      let choice = Arc::new(modal::Choice::new());
+      let id = modal::open_page(PageModalSpec {
+         title: "Another page".to_owned(),
+         sections: vec![],
+      });
+      engine.with(|ctx| {
+         let registry = ctx.userdata::<Desktop<'_>>().unwrap();
+         *registry.choice.borrow_mut() = Some(("dialog-owner".to_owned(), Arc::clone(&choice)));
+         crate::js::unload(&ctx, "unrelated");
+         assert_eq!(choice.wait(Duration::ZERO), None);
+         crate::js::unload(&ctx, "dialog-owner");
+         assert_eq!(choice.wait(Duration::ZERO), Some(-1));
+         assert!(modal::page_is_open(id));
+      });
+      modal::close_page(id);
+      drop_desktop_engine(engine);
+   }
+
+   #[test]
+   fn replacing_plugin_pages_drops_previous_buttons_and_unload_closes_only_the_owner() {
+      let _modal = modal::MODAL_TEST_LOCK
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let _desktop = ACC_TEST_LOCK
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let engine = desktop_engine();
+      let open = r"phoenix.ui.openPage({sections:[{type:'buttons', buttons:[{label:'OK', onPress(){}}]}]});";
+      eval_desktop_plugin(&engine, "old-page", open);
+      eval_desktop_plugin(&engine, "new-page", open);
+      engine.with(|ctx| {
+         let registry = ctx.userdata::<Desktop<'_>>().unwrap();
+         let page = registry.page.borrow();
+         let active = page.as_ref().unwrap();
+         assert_eq!(active.plugin, "new-page");
+         assert_eq!(active.buttons.len(), 1);
+         let id = active.id;
+         drop(page);
+         crate::js::unload(&ctx, "old-page");
+         assert!(modal::page_is_open(id));
+         crate::js::unload(&ctx, "new-page");
+         assert!(!modal::page_is_open(id));
+         assert!(registry.page.borrow().is_none());
+      });
+      drop_desktop_engine(engine);
+   }
+
+   #[test]
    fn async_message_accessory_resolves_and_sync_render_stays_healthy() {
       let _serial = ACC_TEST_LOCK
          .lock()
@@ -1438,12 +1504,12 @@ mod tests {
             });
          "#,
       );
-      let epoch = accessories::mark_pending_for_test(123_456);
+      let epoch = accessories::begin_render(123_456);
       let first = render_accessories(&engine, 123_456, epoch);
       assert_eq!(first.len(), 1);
       assert_eq!(first[0].text, "sync-1");
       // The worker finishing after drain must not clobber the async entry already
-      // stored by `set_rendered_for_epoch`.
+      // stored by the promise.
       assert!(!accessories::finish_pending(123_456, epoch, first));
       let cached = accessories::cached_for_test(123_456).expect("cached async+sync accessories");
       assert_eq!(
@@ -1451,12 +1517,52 @@ mod tests {
             .iter()
             .map(|item| item.text.as_str())
             .collect::<Vec<_>>(),
-         vec!["from-promise", "sync-2"]
+         vec!["from-promise", "sync-1"]
       );
-      // The async callback invoked `evaluate_sync_only`, bumping `calls` to 2.
-      let second = render_accessories(&engine, 123_457, epoch);
+      let second = render_accessories(&engine, 123_457, accessories::begin_render(123_457));
       assert_eq!(second.len(), 1);
-      assert_eq!(second[0].text, "sync-3");
+      assert_eq!(second[0].text, "sync-2");
+      drop_desktop_engine(engine);
+   }
+
+   #[test]
+   fn current_render_keeps_both_resolutions_and_ignores_the_previous_render() {
+      let _serial = ACC_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      let engine = desktop_engine();
+      eval_desktop_plugin(
+         &engine,
+         "two-accessories",
+         r"
+         const first = [], second = [];
+         const handle = phoenix.ui.addMessageAccessory({
+            render: () => new Promise(resolve => first.push(resolve)),
+         });
+         phoenix.ui.addMessageAccessory({
+            render: () => new Promise(resolve => second.push(resolve)),
+         });
+         phoenix.settings.define({
+            refresh: {type:'button', title:'Refresh', onPress() { handle.update('123456'); }},
+            resolve: {type:'button', title:'Resolve', onPress() {
+               second[1]('second');
+               first[1]('first');
+               first[0]({ get text() { handle(); return 'stale first'; } });
+               second[0]('stale second');
+            }},
+         });
+      ",
+      );
+      let epoch = accessories::begin_render(123_456);
+      assert_eq!(render_accessories(&engine, 123_456, epoch), []);
+      engine.press("two-accessories", "refresh");
+      engine.press("two-accessories", "resolve");
+      let items = accessories::cached_for_test(123_456).unwrap();
+      assert_eq!(
+         items
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>(),
+         ["first", "second"]
+      );
       drop_desktop_engine(engine);
    }
 
@@ -1487,7 +1593,7 @@ mod tests {
             });
          "#,
       );
-      let epoch = accessories::mark_pending_for_test(999_001);
+      let epoch = accessories::begin_render(999_001);
       let initial = render_accessories(&engine, 999_001, epoch);
       assert_eq!(initial, Vec::new());
       assert!(!accessories::finish_pending(999_001, epoch, initial));
@@ -1496,6 +1602,98 @@ mod tests {
       // the older promise afterward must not resurrect the removed accessory.
       engine.press("async-unload", "finish");
       assert_eq!(accessories::cached_for_test(999_001), None);
+      drop_desktop_engine(engine);
+   }
+
+   #[test]
+   fn stale_accessory_handle_after_reload_cannot_flush_active_cache() {
+      let _serial = ACC_TEST_LOCK
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let engine = desktop_engine();
+      eval_desktop_plugin(
+         &engine,
+         "reloader",
+         r#"
+            const handle = phoenix.ui.addMessageAccessory({
+               priority: 1,
+               render: () => "v1",
+            });
+            phoenix.settings.define({
+               callOld: {
+                  type: "button",
+                  title: "Call old",
+                  onPress() {
+                     handle();
+                     handle.update();
+                     handle.update("777001");
+                  },
+               },
+            });
+         "#,
+      );
+      // Unload desktop registrations for reloader, then register a survivor and cache a message.
+      engine.with(|ctx| crate::js::unload(&ctx, "reloader"));
+      eval_desktop_plugin(
+         &engine,
+         "survivor",
+         r#"
+            phoenix.ui.addMessageAccessory({
+               priority: 1,
+               render: () => "alive",
+            });
+         "#,
+      );
+      let epoch = accessories::begin_render(777_001);
+      let items = render_accessories(&engine, 777_001, epoch);
+      assert!(accessories::finish_pending(777_001, epoch, items));
+      assert_eq!(
+         accessories::cached_for_test(777_001).unwrap()[0].text,
+         "alive"
+      );
+
+      // Stale remover and update calls on an already-unloaded handle must not
+      // clear the cache or invalidate survivor's rendered accessories.
+      let before_epoch = accessories::cache_epoch();
+      engine.press("reloader", "callOld");
+      assert_eq!(accessories::cache_epoch(), before_epoch);
+      assert_eq!(
+         accessories::cached_for_test(777_001).unwrap()[0].text,
+         "alive"
+      );
+
+      drop_desktop_engine(engine);
+   }
+
+   #[test]
+   fn open_page_clears_previous_choice_ownership() {
+      let _modal = modal::MODAL_TEST_LOCK
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let _desktop = ACC_TEST_LOCK
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let engine = desktop_engine();
+      eval_desktop_plugin(
+         &engine,
+         "dialog-owner",
+         "phoenix.ui.choose({options:['OK']});",
+      );
+      eval_desktop_plugin(
+         &engine,
+         "page-owner",
+         "phoenix.ui.openPage({title:'Page', sections:[]});",
+      );
+      engine.with(|ctx| {
+         let registry = ctx.userdata::<Desktop<'_>>().unwrap();
+         assert!(registry.choice.borrow().is_none());
+         let page = registry.page.borrow();
+         assert_eq!(page.as_ref().unwrap().plugin, "page-owner");
+         let id = page.as_ref().unwrap().id;
+         drop(page);
+         crate::js::unload(&ctx, "page-owner");
+         assert!(!modal::page_is_open(id));
+      });
       drop_desktop_engine(engine);
    }
 
@@ -1610,13 +1808,20 @@ mod tests {
             });
          "#,
       );
-      let epoch = accessories::cache_epoch();
-      let results = render_accessories_batch(&engine, &[(101, epoch), (202, epoch)]);
+      let requests = [
+         (101, accessories::begin_render(101)),
+         (202, accessories::begin_render(202)),
+      ];
+      let results = render_accessories_batch(&engine, &requests);
       assert_eq!(results.len(), 2);
       assert_eq!(results[0].0, 101);
       assert_eq!(results[0].2[0].text, "id:101");
       assert_eq!(results[1].0, 202);
       assert_eq!(results[1].2[0].text, "id:202");
+      for (mid, render, items) in results {
+         accessories::set_rendered(mid, render, items);
+      }
+      assert_eq!(render_accessories_batch(&engine, &requests), []);
       drop_desktop_engine(engine);
    }
 

@@ -272,7 +272,7 @@ fn read_sqlite_header(file: &fs::File) -> Option<[u8; 26]> {
 
 /// Opens Phoenix's database read-only beside Phoenix's own connection.
 ///
-/// On Linux and iOS, file locks belong to the process, so this second `SQLite`
+/// On Linux, file locks belong to the process, so this second `SQLite`
 /// inside Phoenix's process would take Phoenix's WAL locks as free, reset the
 /// shared `-shm` index Phoenix has mapped (a `SIGBUS` in Phoenix's database
 /// thread on Linux), and drop Phoenix's locks on close. `immutable` takes no

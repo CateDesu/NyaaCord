@@ -2554,7 +2554,7 @@ pub struct EmojiCheck {
    pub intention: usize,
 }
 
-/// The same leaf Android has, answering 3 for profiles first.
+/// The leaf that answers 3 for profiles first.
 ///
 /// `movzx r, byte [ctx + intention]; mov al, 3; mov r2, r; or r2, 2;
 /// cmp r2, 14; jne; ret`. The intention's offset is read back from the

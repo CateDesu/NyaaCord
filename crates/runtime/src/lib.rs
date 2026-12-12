@@ -424,10 +424,12 @@ pub fn set_enabled(name: &str, enabled: bool) {
 }
 
 /// Sets one of a plugin's settings and remembers it across restarts.
-pub fn set_setting(plugin: &str, key: &str, value: Chosen) {
-   if let Some(engine) = engine() {
-      engine.set_setting(plugin, key, value);
-   }
+#[expect(
+   clippy::must_use_candidate,
+   reason = "callers may ignore a stale setting"
+)]
+pub fn set_setting(plugin: &str, key: &str, value: Chosen) -> bool {
+   engine().is_some_and(|engine| engine.set_setting(plugin, key, value))
 }
 
 /// Runs a button setting's `onPress`.
@@ -736,13 +738,11 @@ pub fn save_source(name: &str, source: String) -> Result<(), Error> {
    let state = STATE.get().ok_or(Error::NotStarted)?;
    validate_plugin_source(&source)?;
    let plugins_dir = state.plugins_dir();
-   if let Some(mut engine) = engine() {
-      let bundled = engine.bundled_source(name);
-      persist_plugin_file(&plugins_dir, name, &source, bundled.as_deref())?;
-      engine.install(name, source);
-   } else {
-      write_source_file(&plugins_dir, name, &source)?;
-   }
+   let mut engine = engine().ok_or(Error::NotStarted)?;
+   let bundled = engine.bundled_source(name);
+   persist_plugin_file(&plugins_dir, name, &source, bundled.as_deref())?;
+   engine.install(name, source);
+   drop(engine);
    Ok(())
 }
 
@@ -763,9 +763,9 @@ pub fn bundled_source(name: &str) -> Option<String> {
 pub fn uninstall(name: &str) -> Result<Removed, Error> {
    let state = STATE.get().ok_or(Error::NotStarted)?;
    let file = state.plugins_dir().join(format!("{name}.js"));
+   let mut engine = engine().ok_or(Error::NotStarted)?;
    std::fs::remove_file(&file).map_err(io_error(&file))?;
-   let outcome = engine().map_or(Removed::Removed, |mut engine| engine.uninstall(name));
-   Ok(outcome)
+   Ok(engine.uninstall(name))
 }
 
 /// Evaluates an enabled plugin again with its hooks cleared.

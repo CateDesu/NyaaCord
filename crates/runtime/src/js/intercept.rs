@@ -3,7 +3,7 @@
 
 use std::{
    cell::{Cell, RefCell},
-   rc::Rc,
+   rc::{Rc, Weak},
    sync::{Arc, mpsc::Sender},
 };
 
@@ -274,13 +274,35 @@ fn extract_hook_status(ctx: &Ctx<'_>, value: &Value<'_>) -> Option<i32> {
 
 /// What the rest of a response chain needs. A promise's fulfil and reject
 /// handlers share one, and whichever runs first takes it.
-struct Pending<'js> {
+pub(super) struct Pending<'js> {
    remaining: Vec<u64>,
    method: String,
    path: String,
    status: i32,
    body: BodyState<'js>,
    responder: discord::ResponseResponder,
+}
+
+pub(super) type WaitingResponse<'js> = Weak<RefCell<Option<Pending<'js>>>>;
+
+pub(super) fn resume_after_unload<'js>(ctx: &Ctx<'js>, registry: &Registry<'js>, plugin: &str) {
+   let waiting = registry
+      .waiting_responses
+      .borrow_mut()
+      .remove(plugin)
+      .unwrap_or_default();
+   for response in waiting {
+      if let Some(shared) = response.upgrade()
+         && let Some(mut pending) = take_pending(&shared)
+      {
+         let hooks = registry.response_hooks.borrow();
+         pending
+            .remaining
+            .retain(|id| hooks.get(id).is_some_and(|(owner, _)| owner != plugin));
+         drop(hooks);
+         run_response_chain(ctx, pending);
+      }
+   }
 }
 
 fn take_pending<'js>(shared: &RefCell<Option<Pending<'js>>>) -> Option<Pending<'js>> {
@@ -340,6 +362,12 @@ fn run_response_chain<'js>(ctx: &Ctx<'js>, mut pending: Pending<'js>) {
       // Rust closures hold no JS values during waits or Engine::drop.
       pending.body.clear_js_refs();
       let shared = Rc::new(RefCell::new(Some(pending)));
+      if let Some(registry) = ctx.userdata::<Registry<'js>>() {
+         let mut waiting = registry.waiting_responses.borrow_mut();
+         let responses = waiting.entry(plugin.clone()).or_default();
+         responses.retain(|response| response.strong_count() != 0);
+         responses.push(Rc::downgrade(&shared));
+      }
       let ok_shared = Rc::clone(&shared);
       let ok = Function::new(ctx.clone(), move |value: Value<'js>| {
          let Some(mut rest) = take_pending(&ok_shared) else {
@@ -874,6 +902,90 @@ mod tests {
 
       discord::forget_request_hooks("exc-clean");
       discord::forget_response_hooks("exc-clean");
+   }
+
+   #[test]
+   fn unloading_a_waiting_plugin_resumes_other_hooks_and_discards_its_late_job() {
+      let mut engine = Engine::new(&GatewayRegistry::default()).unwrap();
+      let old = r"
+         const s = phoenix.settings.define({count: {type:'number', title:'Count', default:0}});
+         phoenix.discord.onResponse({pathPrefix:'/fixture-wait'}, async () => {
+            await phoenix.fetch('fixture');
+            s.count++;
+            return {body: 'stale'};
+         });
+      ";
+      engine.install("waiting-fixture", old.to_owned());
+      engine.install(
+         "next-fixture",
+         r"
+         phoenix.discord.onResponse({pathPrefix:'/fixture-wait'}, () => ({body:'continued'}));
+      "
+         .to_owned(),
+      );
+      let matched = discord::matching_response_hooks("GET", "/fixture-wait");
+      let (tx, rx) = mpsc::channel();
+      engine.intercept_response(
+         matched,
+         "GET".into(),
+         "/fixture-wait".into(),
+         200,
+         vec![],
+         tx,
+      );
+      assert!(rx.try_recv().is_err());
+      let job = engine.with(|ctx| {
+         *ctx
+            .userdata::<Registry<'_>>()
+            .unwrap()
+            .pending
+            .borrow()
+            .keys()
+            .next()
+            .unwrap()
+      });
+      engine.reload("waiting-fixture");
+      assert_eq!(rx.try_recv().unwrap(), (200, b"continued".to_vec()));
+      engine.settle(job, crate::js::background::Settlement::Int(Ok(0)));
+      let plugin = engine
+         .plugins()
+         .into_iter()
+         .find(|info| info.name == "waiting-fixture")
+         .unwrap();
+      assert_eq!(plugin.settings[0].control, crate::Control::Number(0.0));
+      engine.set_enabled("next-fixture", false);
+      engine.set_enabled("waiting-fixture", false);
+   }
+
+   #[test]
+   fn unloading_a_hook_discards_a_response_resolved_by_cleanup() {
+      let mut engine = Engine::new(&GatewayRegistry::default()).unwrap();
+      engine.install("cleanup-fixture", r"
+         let finish;
+         phoenix.discord.onResponse({pathPrefix:'/fixture-cleanup'}, () => new Promise(resolve => { finish = resolve; }));
+         phoenix.discord.onResponse({pathPrefix:'/fixture-cleanup'}, () => ({status: 203}));
+         phoenix.onUnload(() => finish({status: 201}));
+      ".to_owned());
+      engine.install(
+         "other-cleanup-fixture",
+         r"
+         phoenix.discord.onResponse({pathPrefix:'/fixture-cleanup'}, () => ({body:'next'}));
+      "
+         .to_owned(),
+      );
+      let (tx, rx) = mpsc::channel();
+      engine.intercept_response(
+         discord::matching_response_hooks("GET", "/fixture-cleanup"),
+         "GET".into(),
+         "/fixture-cleanup".into(),
+         200,
+         vec![],
+         tx,
+      );
+      assert!(rx.try_recv().is_err());
+      engine.set_enabled("cleanup-fixture", false);
+      assert_eq!(rx.try_recv().unwrap(), (200, b"next".to_vec()));
+      engine.set_enabled("other-cleanup-fixture", false);
    }
 
    #[test]

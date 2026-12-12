@@ -1,6 +1,7 @@
 // @description Sends custom and animated emojis as links, and renders fake emojis, stickers, and GIFs as real ones
 // @version 0.4.4
 // @author mantikafasi
+// @permissions gateway messages discord
 
 const { gateway, unchanged } = phoenix;
 
@@ -154,7 +155,6 @@ const addStickers = (list: Phoenix.Sticker[] | undefined) => {
 // emojis/stickers live in its cache. Ids in keys are zero-padded to 20 digits.
 const BOOTSTRAP_GAP_MS = 5000;
 const BOOTSTRAP_WINDOW_MS = 30_000;
-const missingTables = new Set<string>();
 let lastLoad = 0;
 let loading = false;
 let pendingForce = false;
@@ -172,25 +172,22 @@ const load = async () => {
     const prevChannels = channelGuild.size;
     const prevGuilds = lastGuilds;
     let guildCount = 0;
-    let schemaReady = false;
     try {
       const guilds = await phoenix.stores.sql<{ g: string; e: string | null; s: string | null }>(
         "SELECT k AS g, json_extract(CAST(v AS TEXT), '$.emojis') AS e," +
           " json_extract(CAST(v AS TEXT), '$.stickers') AS s FROM guilds",
       );
-      schemaReady = true;
       guildCount = guilds.length;
       for (const { g, e, s } of guilds) {
         if (e) addEmojis(unpad(g), JSON.parse(e));
         if (s) addStickers(JSON.parse(s));
       }
     } catch {
-      // Older Android SQLite builds lack json_extract, so parse the rows in JS.
+      // Parse rows directly when SQLite JSON functions are unavailable.
       try {
         const guilds = await phoenix.stores.sql<{ g: string; v: string | null }>(
           "SELECT k AS g, CAST(v AS TEXT) AS v FROM guilds",
         );
-        schemaReady = true;
         guildCount = guilds.length;
         for (const { g, v } of guilds) {
           if (!v) continue;
@@ -205,23 +202,17 @@ const load = async () => {
     if (guildCount > lastGuilds) {
       lastGuilds = guildCount;
     }
-    // `guild:channel` keys: Android keeps them in `channel_stubs`, Desktop in
-    // `channels`. One row per guild keeps this under the 10000-row limit.
-    for (const table of ["channel_stubs", "channels"]) {
-      if (missingTables.has(table)) continue;
-      try {
-        const channels = await phoenix.stores.sql<{ g: string; c: string | null }>(
-          `SELECT substr(k, 1, 20) AS g, group_concat(substr(k, 22)) AS c FROM ${table}` +
-            " WHERE k NOT LIKE '00000000000000000000:%' GROUP BY 1",
-        );
-        for (const { g, c } of channels) {
-          if (!c) continue;
-          for (const id of c.split(",")) channelGuild.set(unpad(id), unpad(g));
-        }
-      } catch (err) {
-        if (schemaReady && /no such table/i.test(String(err))) missingTables.add(table);
+    // Group channel IDs by guild to stay under the 10000 row limit.
+    try {
+      const channels = await phoenix.stores.sql<{ g: string; c: string | null }>(
+        "SELECT substr(k, 1, 20) AS g, group_concat(substr(k, 22)) AS c FROM channels" +
+          " WHERE k NOT LIKE '00000000000000000000:%' GROUP BY 1",
+      );
+      for (const { g, c } of channels) {
+        if (!c) continue;
+        for (const id of c.split(",")) channelGuild.set(unpad(id), unpad(g));
       }
-    }
+    } catch {}
     const grew =
       guildCount !== prevGuilds ||
       emojis.size !== prevEmojis ||
@@ -329,7 +320,6 @@ const applyUser = (user: { id?: string; premium_type?: number } | null | undefin
     for (const map of [emojis, byName, stickers, channelGuild, picked, transformed] as Map<string, unknown>[]) {
       map.clear();
     }
-    missingTables.clear();
     lastGuilds = 0;
     stableLoads = 0;
     bootstrapUntil = Date.now() + BOOTSTRAP_WINDOW_MS;
@@ -391,7 +381,6 @@ const readTier = (force = false) => {
     });
 };
 readTier(true);
-// READY skips the event registry on mobile, so this only fires on Desktop.
 if (gateway.ready) {
   phoenix.on(gateway.ready, (ready) => {
     const switched = applyUser(ready.user);

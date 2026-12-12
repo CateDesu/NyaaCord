@@ -119,6 +119,13 @@ impl Recovery {
          self.pending = Some((active, pending));
          return;
       }
+      if matches!(result, Refresh::Limited(_))
+         && let Some(entry) = self.history.get_mut(&job.history_key())
+      {
+         // The server deferred this request. Preserve the budget for an actual repair.
+         entry.attempts = entry.attempts.saturating_sub(1);
+         entry.next = self.next;
+      }
       if matches!(result, Refresh::Done) && matches!(pending, Pending::Fetching) {
          self.complete(job);
       }
@@ -943,6 +950,29 @@ mod tests {
             "{name} blocked a different channel at the deadline"
          );
       }
+   }
+
+   #[test]
+   fn rate_limits_defer_the_same_channel_without_exhausting_its_repairs() {
+      let mut now = Instant::now();
+      let mut state = Recovery::new(now);
+      let delay = Duration::from_secs(4);
+      for _ in 0..ATTEMPTS {
+         let job = job(now);
+         state.start(job, now, |_| true);
+         assert!(matches!(state.pending, Some((active, Pending::Fetching)) if active == job));
+         state.finish(job, Refresh::Limited(delay), now);
+         state.start(job, now + delay / 2, |_| panic!("retried too soon"));
+         now += delay;
+      }
+      let job = job(now);
+      state.start(job, now, |_| true);
+      state.finish(job, Refresh::Channel(METADATA.into()), now);
+      assert!(
+         state
+            .take(job.store, "TYPING_START", "{}", now, job.session)
+            .is_some()
+      );
    }
 
    #[test]

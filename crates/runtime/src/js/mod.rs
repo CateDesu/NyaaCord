@@ -73,11 +73,15 @@ pub struct Engine {
    plugins: BTreeMap<String, Loaded>,
    choices_dirty: Arc<AtomicBool>,
    choices_path: Option<std::path::PathBuf>,
+   retry_choices_at: Cell<Option<Instant>>,
 }
 
 impl Drop for Engine {
    fn drop(&mut self) {
       self.budget.restart();
+      if self.retry_choices_at.get().is_some() {
+         self.save_choices();
+      }
       self.console.with(|ctx| {
          let _ = ctx.globals().remove("phoenix");
       });
@@ -176,12 +180,37 @@ struct Choices<'a> {
    disabled: BTreeSet<String>,
    #[serde(default)]
    enabled: BTreeSet<String>,
-   #[serde(default)]
+   #[serde(default, deserialize_with = "read_settings")]
    settings: Cow<'a, ChosenMap>,
    #[serde(default)]
    staff: bool,
    #[serde(default)]
    remote_shell: bool,
+}
+
+// Older number inputs could save a non-finite number as JSON null.
+fn read_settings<'de, D: serde::Deserializer<'de>>(
+   reader: D,
+) -> Result<Cow<'static, ChosenMap>, D::Error> {
+   use serde::Deserialize;
+   let serde_json::Value::Object(plugins) = serde_json::Value::deserialize(reader)? else {
+      return Ok(Cow::Owned(BTreeMap::new()));
+   };
+   Ok(Cow::Owned(
+      plugins
+         .into_iter()
+         .filter_map(|(name, values)| {
+            let serde_json::Value::Object(values) = values else {
+               return None;
+            };
+            let chosen = values
+               .into_iter()
+               .filter_map(|(key, value)| Some((key, serde_json::from_value(value).ok()?)))
+               .collect();
+            Some((name, chosen))
+         })
+         .collect(),
+   ))
 }
 
 impl Default for Choices<'_> {
@@ -222,11 +251,13 @@ pub struct Registry<'js> {
    unloads: RefCell<HashMap<String, Vec<Function<'js>>>>,
    /// The resolve and reject of each promise a worker thread will settle, by
    /// id.
-   pending: RefCell<HashMap<u64, (Function<'js>, Function<'js>)>>,
+   pending: RefCell<HashMap<u64, background::PendingJob<'js>>>,
    /// `phoenix.discord.onRequest` interceptors, by id.
    request_hooks: RefCell<HashMap<u64, (String, Function<'js>)>>,
    /// `phoenix.discord.onResponse` interceptors, by id.
    response_hooks: RefCell<HashMap<u64, (String, Function<'js>)>>,
+   /// Suspended hook chains that must continue when the plugin they await unloads.
+   waiting_responses: RefCell<HashMap<String, Vec<intercept::WaitingResponse<'js>>>>,
    /// `phoenix.messages.onSend` interceptors in registration order, by id.
    pub interceptors: RefCell<Vec<(u64, String, Function<'js>)>>,
    /// Set when JS writes to a setting returned by `phoenix.settings.define`.
@@ -311,6 +342,7 @@ impl Engine {
          plugins: BTreeMap::new(),
          choices_dirty,
          choices_path: None,
+         retry_choices_at: Cell::new(None),
       })
    }
 
@@ -376,7 +408,12 @@ impl Engine {
       if self.runtime.is_job_pending() {
          self.drain();
       }
-      if self.take_choices_dirty() {
+      if self.take_choices_dirty()
+         || self
+            .retry_choices_at
+            .get()
+            .is_some_and(|at| Instant::now() >= at)
+      {
          self.save_choices();
       }
    }
@@ -463,18 +500,19 @@ impl Engine {
             run().catch(&ctx).map_err(js_error)
          })
       };
-      let Some(loaded) = self.plugins.get_mut(name) else {
-         return;
-      };
-      match outcome {
+      let state = match outcome {
          Ok(()) => {
             log::info!("loaded plugin {name}");
-            loaded.state = PluginState::On;
+            PluginState::On
          },
          Err(err) => {
             log::error!("plugin {name} failed to load: {err}");
-            loaded.state = PluginState::Failed(err.to_string());
+            self.unload(name);
+            PluginState::Failed(err.to_string())
          },
+      };
+      if let Some(loaded) = self.plugins.get_mut(name) {
+         loaded.state = state;
       }
    }
 
@@ -499,6 +537,14 @@ impl Engine {
                log::error!("[{name}] onUnload: {err}");
             }
          }
+         // Cleanup callbacks may settle a suspended response as soon as the job queue drains.
+         intercept::resume_after_unload(&ctx, &registry, name);
+      });
+      self.with(|ctx| {
+         let Some(registry) = ctx.userdata::<Registry<'_>>() else {
+            return;
+         };
+         registry.unloads.borrow_mut().remove(name);
          registry.defined.borrow_mut().remove(name);
          registry
             .request_hooks
@@ -510,6 +556,10 @@ impl Engine {
             .borrow_mut()
             .retain(|_, (plugin, _)| plugin != name);
          discord::forget_response_hooks(name);
+         registry
+            .pending
+            .borrow_mut()
+            .retain(|_, job| job.plugin.as_deref() != Some(name));
          let remaining_interceptors = {
             let mut list = registry.interceptors.borrow_mut();
             list.retain(|(_, plugin, _)| plugin != name);
@@ -554,20 +604,29 @@ impl Engine {
    /// Adds `name` or replaces its source, then runs it unless the user turned
    /// it off.
    pub fn install(&mut self, name: &str, source: String) {
-      let enabled = if let Some(loaded) = self.plugins.get_mut(name) {
+      let default_off = Header::from(source.as_str()).default_off;
+      let (enabled, default_changed) = if let Some(loaded) = self.plugins.get_mut(name) {
+         let changed = Header::from(loaded.source.as_str()).default_off != default_off;
          loaded.install(source);
-         loaded.state.is_on()
+         let enabled = loaded.state.is_on();
+         if enabled {
+            self.unload(name);
+         }
+         (enabled, changed)
       } else {
+         let enabled = !default_off;
          let mut loaded = Loaded::new(source, Origin::Installed);
-         loaded.state = PluginState::On;
+         loaded.state = PluginState::from_switch(enabled);
          self.plugins.insert(name.to_owned(), loaded);
-         true
+         (enabled, false)
       };
       if enabled {
-         self.unload(name);
          self.eval(name);
       }
       crate::bump_plugins_generation();
+      if default_changed {
+         self.save_choices();
+      }
    }
 
    /// Drops a user-installed plugin or restores a bundled plugin immediately
@@ -625,6 +684,7 @@ impl Engine {
 
    pub fn save_choices(&self) {
       let _ = self.take_choices_dirty();
+      self.retry_choices_at.set(None);
       let path = self
          .choices_path
          .clone()
@@ -647,7 +707,7 @@ impl Engine {
          let registry = ctx.userdata::<Registry<'_>>();
          let chosen = registry.as_ref().map(|registry| registry.chosen.borrow());
          let empty = BTreeMap::new();
-         serde_json::to_vec(&Choices {
+         serde_json::to_string(&Choices {
             disabled,
             enabled,
             settings: Cow::Borrowed(chosen.as_deref().unwrap_or(&empty)),
@@ -656,14 +716,25 @@ impl Engine {
          })
       });
       let write = || -> std::io::Result<()> {
-         if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-         {
-            fs::create_dir_all(parent)?;
+         let json = json?;
+         let mut target = path.clone();
+         // Resolve the final link even when its settings file has not been created yet.
+         let mut links = 0;
+         while target.is_symlink() {
+            if links == 40 {
+               return Err(std::io::Error::other("too many links in settings path"));
+            }
+            let link = fs::read_link(&target)?;
+            target.pop();
+            target.push(link);
+            links += 1;
          }
-         fs::write(&path, json?)
+         storage::write_atomic(&target, &json)
       };
       if let Err(err) = write() {
+         self
+            .retry_choices_at
+            .set(Some(Instant::now() + Duration::from_secs(5)));
          log::error!("{}: {err}", path.display());
       }
    }
@@ -743,6 +814,7 @@ fn registry<'js>(
       pending: RefCell::default(),
       request_hooks: RefCell::default(),
       response_hooks: RefCell::default(),
+      waiting_responses: RefCell::default(),
       interceptors: RefCell::default(),
       choices_dirty,
    })
@@ -800,13 +872,16 @@ fn api<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
          Ok::<_, rquickjs::Error>(())
       })?,
    )?;
-   api.set("stores", stores_object(ctx)?)?;
+   api.set("stores", stores_object(ctx, plugin)?)?;
    api.set("discord", discord_object(ctx, plugin)?)?;
+   let owner = plugin.to_owned();
    api.set(
       "fetch",
       Function::new(
          ctx.clone(),
-         |ctx: Ctx<'js>, url: String, init: Opt<Object<'js>>| start_fetch(&ctx, url, init.0),
+         move |ctx: Ctx<'js>, url: String, init: Opt<Object<'js>>| {
+            start_fetch(&ctx, &owner, url, init.0)
+         },
       )?,
    )?;
    Ok(api)
@@ -1175,6 +1250,196 @@ mod tests {
       std::env::temp_dir()
          .join(format!("nyaacord-js-{label}-{}-{n}", std::process::id()))
          .join("plugins.json")
+   }
+
+   #[test]
+   fn install_honors_default_off_and_persists_state_when_the_default_changes() {
+      let mut engine = Engine::new(&GatewayRegistry::default()).unwrap();
+      let path = temp_choices_path("install-default");
+      engine.set_choices_path(path.clone());
+      let off = "// @enabled false\nthrow Error('started')";
+      engine.install("optional", off.to_owned());
+      assert!(!engine.plugins()[0].enabled);
+      assert!(engine.plugins()[0].error.is_none());
+
+      engine.install("optional", "// now on by default".to_owned());
+      let saved = fs::read(&path).unwrap();
+      let choices: Choices<'_> = serde_json::from_slice(&saved).unwrap();
+      assert!(choices.disabled.contains("optional"));
+      engine.set_enabled("optional", true);
+      engine.install("optional", off.to_owned());
+      let saved = fs::read(&path).unwrap();
+      let choices: Choices<'_> = serde_json::from_slice(&saved).unwrap();
+      assert!(choices.enabled.contains("optional"));
+      fs::remove_dir_all(path.parent().unwrap()).unwrap();
+   }
+
+   #[test]
+   fn failed_plugin_start_releases_its_registrations() {
+      let mut engine = Engine::new(&GatewayRegistry::default()).unwrap();
+      engine.install(
+         "partial",
+         r"
+         const s = phoenix.settings.define({
+            cleaned: { type: 'number', title: 'Cleaned', default: 0 }
+         });
+         phoenix.onUnload(() => { s.cleaned += 1; });
+         throw Error('initialization failed');
+      "
+         .to_owned(),
+      );
+      let plugin = &engine.plugins()[0];
+      assert!(plugin.error.is_some());
+      assert!(plugin.settings.is_empty());
+      engine.set_enabled("partial", false);
+      engine.install(
+         "partial",
+         "phoenix.settings.define({cleaned: {type: 'number', title: 'Cleaned', default: 0}})"
+            .to_owned(),
+      );
+      engine.set_enabled("partial", true);
+      assert_eq!(
+         setting_control(&engine.plugins()[0], "cleaned"),
+         Some(Control::Number(1.0))
+      );
+   }
+
+   #[test]
+   fn host_writes_cannot_corrupt_saved_choices_or_call_stale_settings() {
+      let path = temp_choices_path("host-write");
+      let mut engine = Engine::new(&GatewayRegistry::default()).unwrap();
+      engine.set_choices_path(path.clone());
+      engine.install(
+         "prefs",
+         r"
+         const s = phoenix.settings.define({
+            value: { type: 'number', title: 'Value', default: 1, onChange() { s.calls++; } },
+            calls: { type: 'number', title: 'Calls', default: 0 },
+            mode: { type: 'select', title: 'Mode', options: [{value:'first'}] },
+         });
+      "
+         .to_owned(),
+      );
+      engine.set_setting("prefs", "value", Chosen::Number(2.5));
+      for value in [Chosen::Number(f64::NAN), Chosen::Text("bad".into())] {
+         engine.set_setting("prefs", "value", value);
+      }
+      engine.set_setting("prefs", "mode", Chosen::Text("removed".into()));
+      engine.set_setting("prefs", "missing", Chosen::Switch(true));
+      engine.set_setting("gone", "value", Chosen::Number(f64::INFINITY));
+      let saved = fs::read(&path).unwrap();
+      let choices: Choices<'_> = serde_json::from_slice(&saved).unwrap();
+      assert_eq!(choices.settings["prefs"].len(), 2);
+      assert_eq!(choices.settings["prefs"]["value"], Chosen::Number(2.5));
+      assert_eq!(choices.settings["prefs"]["calls"], Chosen::Number(1.0));
+      assert!(!choices.settings.contains_key("gone"));
+      fs::remove_dir_all(path.parent().unwrap()).unwrap();
+   }
+
+   #[test]
+   fn a_button_from_a_disabled_plugin_cannot_report_a_successful_press() {
+      let mut engine = Engine::new(&GatewayRegistry::default()).unwrap();
+      engine.install(
+         "buttons",
+         "phoenix.settings.define({go:{type:'button', title:'Go', onPress(){}}})".into(),
+      );
+      assert!(engine.press("buttons", "go"));
+      assert!(!engine.press("buttons", "removed"));
+      engine.set_enabled("buttons", false);
+      assert!(!engine.press("buttons", "go"));
+   }
+
+   #[cfg(unix)]
+   #[test]
+   fn first_choice_save_follows_dangling_links_and_creates_a_private_file() {
+      use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+      let path = temp_choices_path("dangling-link");
+      let dir = path.parent().unwrap();
+      fs::create_dir_all(dir).unwrap();
+      symlink("prefs-link", &path).unwrap();
+      symlink("choices.json", dir.join("prefs-link")).unwrap();
+      let mut engine = Engine::new(&GatewayRegistry::default()).unwrap();
+      engine.set_choices_path(path.clone());
+      engine.save_choices();
+      let target = dir.join("choices.json");
+      assert_eq!(
+         fs::metadata(&target).unwrap().permissions().mode() & 0o077,
+         0
+      );
+      assert!(path.is_symlink());
+      assert!(dir.join("prefs-link").is_symlink());
+      serde_json::from_slice::<Choices<'_>>(&fs::read(target).unwrap()).unwrap();
+      fs::remove_dir_all(dir).unwrap();
+   }
+
+   #[test]
+   fn failed_choice_save_retries_after_the_directory_recovers() {
+      let dir = temp_choices_path("retry").parent().unwrap().to_owned();
+      fs::create_dir_all(&dir).unwrap();
+      let blocked = dir.join("blocked");
+      fs::write(&blocked, b"fixture").unwrap();
+      let path = blocked.join("plugins.json");
+      let mut engine = Engine::new(&GatewayRegistry::default()).unwrap();
+      engine.set_choices_path(path.clone());
+      engine.install(
+         "prefs",
+         "phoenix.settings.define({n:{type:'number',title:'N'}})".into(),
+      );
+      assert!(engine.set_setting("prefs", "n", Chosen::Number(42.0)));
+      assert!(engine.retry_choices_at.get().is_some());
+      fs::remove_file(&blocked).unwrap();
+      engine.retry_choices_at.set(Some(Instant::now()));
+      engine.with(|_| ());
+      let saved = fs::read(path).unwrap();
+      let choices: Choices<'_> = serde_json::from_slice(&saved).unwrap();
+      assert_eq!(choices.settings["prefs"]["n"], Chosen::Number(42.0));
+      assert!(engine.retry_choices_at.get().is_none());
+      fs::remove_dir_all(&dir).unwrap();
+   }
+
+   #[test]
+   fn old_null_number_leaves_other_saved_choices_intact() {
+      let choices: Choices<'_> = serde_json::from_str(
+         r#"{
+         "disabled":["optional"], "staff":true,
+         "settings":{"prefs":{"invalid":null,"unexpected":[],"valid":12},"another":{"enabled":true},"damaged":false}
+      }"#,
+      )
+      .unwrap();
+      assert!(choices.staff && choices.disabled.contains("optional"));
+      assert_eq!(choices.settings["prefs"].len(), 1);
+      assert_eq!(choices.settings["prefs"]["valid"], Chosen::Number(12.0));
+      assert_eq!(choices.settings["another"]["enabled"], Chosen::Switch(true));
+      assert!(!choices.settings.contains_key("damaged"));
+   }
+
+   #[test]
+   fn setting_defaults_must_be_valid_choices() {
+      let mut engine = Engine::new(&GatewayRegistry::default()).unwrap();
+      for (spec, reason) in [
+         (
+            "type:'number', default: Infinity",
+            "finite default expected",
+         ),
+         (
+            "type:'select', options:[{value:'a'}], default:'b'",
+            "default must be an option",
+         ),
+      ] {
+         engine.install(
+            "invalid-default",
+            format!("phoenix.settings.define({{x:{{title:'X', {spec}}}}})"),
+         );
+         assert!(
+            engine.plugins()[0]
+               .error
+               .as_deref()
+               .unwrap()
+               .contains(reason)
+         );
+         assert!(engine.plugins()[0].settings.is_empty());
+      }
    }
 
    #[test]

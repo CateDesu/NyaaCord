@@ -10,6 +10,7 @@ DEFAULT_PLUGINS=(
    clear-urls
    dearrow
    fakenitro
+   favorite-media
    fix-embeds
    global-badges
    message-latency
@@ -31,7 +32,7 @@ Usage: scripts/build-windows.sh [options]
 Options:
   --version <ver>       Version to embed (default: NYAACORD_VERSION or Cargo.toml workspace version)
   --client <path>       Discord Phoenix Windows setup exe or directory containing Discord.exe
-                        (default: DISCORD_PHOENIX_WINDOWS_SETUP or auto-detect)
+                        (default: pinned stable client)
   --no-client           Build a thin launcher without bundling Discord Phoenix
   --out <path>          Output executable path (default: dist/NyaaCord-x86_64.exe)
   --skip-plugins        Skip esbuild plugin bundling (embed an empty plugin map)
@@ -105,19 +106,6 @@ find_esbuild() {
    return 1
 }
 
-discover_client() {
-   local cand
-   for cand in \
-      "$ROOT/DiscordPhoenixSetup.exe" \
-      "$HOME/Downloads/DiscordPhoenixSetup.exe" \
-      "$HOME/Applications/DiscordPhoenixSetup.exe"; do
-      if [ -f "$cand" ]; then
-         printf '%s\n' "$cand"
-         return 0
-      fi
-   done
-}
-
 version=${NYAACORD_VERSION:-}
 client=${DISCORD_PHOENIX_WINDOWS_SETUP:-}
 client_explicit=0
@@ -183,11 +171,8 @@ if ! cargo xwin --version >/dev/null 2>&1; then
    exit 1
 fi
 
-if [ "$no_client" = 0 ]; then
-   if [ -z "$client" ]; then
-      client=$(discover_client || true)
-   fi
-   if [ -z "$client" ] || { [ ! -f "$client" ] && [ ! -d "$client" ]; }; then
+if [ "$no_client" = 0 ] && [ -n "$client" ]; then
+   if [ ! -f "$client" ] && [ ! -d "$client" ]; then
       echo "Discord Phoenix Windows client not found. Pass --client <path>, set DISCORD_PHOENIX_WINDOWS_SETUP, or pass --no-client." >&2
       exit 1
    fi
@@ -203,18 +188,11 @@ if [ -z "$version" ]; then
 fi
 version=$(normalize_version "$version")
 
-icon_src="$ROOT/web/plugins/nyaacord.png"
+icon_src="$ROOT/assets/nyaacord.png"
 [ -f "$icon_src" ] || { echo "Missing $icon_src" >&2; exit 1; }
 
 WORK=$(mktemp -d)
-out_tmp=""
-cleanup() {
-   rm -rf "$WORK"
-   if [ -n "$out_tmp" ]; then
-      rm -f "$out_tmp"
-   fi
-}
-trap cleanup EXIT
+trap 'rm -rf "$WORK"' EXIT
 
 plugins_bundle="$WORK/libplm.plugins.so"
 if [ "$skip_plugins" = 1 ]; then
@@ -440,7 +418,7 @@ echo "Building phoenix-loader (phoenix.dll, version $version)..."
    XWIN_SDK_VERSION="$xwin_sdk_ver" \
    CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="$crt_flags" \
    NYAACORD_VERSION="$version" \
-      cargo xwin build --release --target "$TARGET" -p phoenix-loader
+      python3 "$ROOT/scripts/desktop.py" win --build "$version"
 )
 
 dll_bin="$ROOT/target/$TARGET/release/phoenix.dll"
@@ -461,7 +439,7 @@ echo "Building phoenix-inject (NyaaCord-x86_64.exe, version $version)..."
    NYAACORD_EMBED_PLUGINS="$plugins_bundle" \
    NYAACORD_ICON_ICO="$ico_path" \
    NYAACORD_EXPECT_CLIENT="$expect_client" \
-      cargo xwin build --release --target "$TARGET" -p phoenix-inject
+      cargo xwin build --locked --release --target "$TARGET" -p phoenix-inject
 )
 
 exe_bin="$ROOT/target/$TARGET/release/phoenix-inject.exe"
@@ -662,8 +640,12 @@ PY
 
 client_zip=""
 if [ "$no_client" = 0 ]; then
-   mkdir -p "$WORK/client"
-   if [ -d "$client" ]; then
+   if [ -z "$client" ]; then
+      client_dir="$WORK/client"
+      python3 "$ROOT/scripts/desktop.py" win --unpack "$client_dir"
+      cp "$(dirname "$dll_bin")/Sunbird-LICENSE.txt" "$client_dir/"
+   elif [ -d "$client" ]; then
+      mkdir -p "$WORK/client"
       client_dir="$client"
       if [ ! -f "$client_dir/Discord.exe" ]; then
          echo "Discord.exe not found in $client_dir" >&2
@@ -681,6 +663,8 @@ if [ "$no_client" = 0 ]; then
    fi
 
    bundled_discord_exe="$WORK/client/Discord.exe"
+   # Keep Discord's signed stable executable intact.
+   if [ -n "$client" ]; then
    echo "Updating bundled Discord.exe Task Manager metadata..."
    python3 - "$bundled_discord_exe" <<'PY'
 import array, struct, sys
@@ -890,6 +874,7 @@ print(
 )
 PY
 
+   fi
    client_zip="$WORK/client.zip"
    echo "Packing Windows client overlay archive..."
    python3 - "$client_dir" "$client_zip" "$bundled_discord_exe" <<'PY'
@@ -920,23 +905,7 @@ for root, dirnames, filenames in os.walk(src_dir, followlinks=False):
 files.sort(key=lambda item: item[0])
 assert any(rel == "Discord.exe" for rel, _ in files), "Discord.exe missing from client payload"
 
-manifest = []
 stamp_hasher = hashlib.sha256()
-for rel, full in files:
-    size = os.path.getsize(full)
-    fh_hasher = hashlib.sha256()
-    with open(full, "rb") as fh:
-        while True:
-            chunk = fh.read(CHUNK_BYTES)
-            if not chunk:
-                break
-            fh_hasher.update(chunk)
-    digest = fh_hasher.hexdigest()
-    manifest.append((rel, full, size, digest))
-    stamp_hasher.update(f"{rel}\0{size}\0{digest}\n".encode("utf-8"))
-
-stamp = f"v1:{stamp_hasher.hexdigest()}\n"
-
 with zipfile.ZipFile(
     zip_path,
     "w",
@@ -944,7 +913,10 @@ with zipfile.ZipFile(
     compresslevel=6,
     allowZip64=True,
 ) as zf:
-    for rel, full, size, _ in manifest:
+    for rel, full in files:
+        size = os.path.getsize(full)
+        digest = hashlib.sha256()
+        written = 0
         zi = zipfile.ZipInfo(filename=rel, date_time=FIXED_TIME)
         zi.compress_type = zipfile.ZIP_DEFLATED
         zi.external_attr = 0o100644 << 16
@@ -954,13 +926,17 @@ with zipfile.ZipFile(
                 if not chunk:
                     break
                 dst.write(chunk)
+                written += len(chunk)
+                digest.update(chunk)
+        stamp_hasher.update(f"{rel}\0{written}\0{digest.hexdigest()}\n".encode("utf-8"))
+    stamp = f"v1:{stamp_hasher.hexdigest()}\n"
     stamp_info = zipfile.ZipInfo(filename="nyaacord-client.stamp", date_time=FIXED_TIME)
     stamp_info.compress_type = zipfile.ZIP_DEFLATED
     stamp_info.external_attr = 0o100644 << 16
     with zf.open(stamp_info, "w") as dst:
         dst.write(stamp.encode("utf-8"))
 
-print(f"Packed {len(manifest)} client files ({os.path.getsize(zip_path)} bytes)")
+print(f"Packed {len(files)} client files ({os.path.getsize(zip_path)} bytes)")
 print(f"Client stamp: {stamp.strip()}")
 PY
 fi
@@ -1006,43 +982,17 @@ else
 fi
 
 out_dir=$(dirname "$out")
-out_base=$(basename "$out")
-mkdir -p "$out_dir"
-out_tmp="$out.tmp"
-cp -f "$staged_out" "$out_tmp"
-mv -f "$out_tmp" "$out"
-out_tmp=""
-
-(cd "$out_dir" && sha256sum "$out_base") > "$out.sha256"
-
-if [ "$(realpath "$out_dir")" = "$(realpath "$ROOT/dist")" ]; then
-   python3 - "$out_dir/SHA256SUMS.txt" "$out.sha256" "$out_base" <<'PY'
-import os, sys
-sums_path, new_sum_path, target_name = sys.argv[1], sys.argv[2], sys.argv[3]
-new_line = open(new_sum_path, encoding="utf-8").read().strip()
-entries = {}
-if os.path.isfile(sums_path):
-    for line in open(sums_path, encoding="utf-8"):
-        line = line.strip()
-        if not line:
-            continue
-        parts = line.split(None, 1)
-        if len(parts) == 2:
-            entries[parts[1].lstrip("*")] = line
-entries[target_name] = new_line
-with open(sums_path, "w", encoding="utf-8") as fh:
-    for name in sorted(entries):
-        fh.write(entries[name] + "\n")
-PY
+manifest=()
+if [ "$(realpath -m "$out_dir")" = "$(realpath -m "$ROOT/dist")" ]; then
+   manifest=(--manifest)
 fi
-
+sha256=$(python3 "$ROOT/scripts/publish-package.py" "$staged_out" "$out" --sidecar "${manifest[@]}")
 size_bytes=$(stat -c %s "$out")
 size_human=$(du -h "$out" | cut -f1)
-sha256=$(cut -d' ' -f1 "$out.sha256")
 echo "Built $out"
 echo "Size: $size_human ($size_bytes bytes)"
 echo "SHA-256: $sha256"
 echo "Checksum file: $out.sha256"
-if [ "$(realpath "$out_dir")" = "$(realpath "$ROOT/dist")" ]; then
+if [ "${#manifest[@]}" -gt 0 ]; then
    echo "Checksums: $out_dir/SHA256SUMS.txt"
 fi

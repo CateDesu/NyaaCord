@@ -39,6 +39,7 @@ pub struct Version {
    pub major: u64,
    pub minor: u64,
    pub patch: u64,
+   pub revision: u64,
    pub prerelease: Vec<PreIdent>,
 }
 
@@ -70,9 +71,13 @@ impl Version {
       let major = parse_digits(parts.next()?)?;
       let minor = parse_digits(parts.next()?)?;
       let patch = parse_digits(parts.next()?)?;
-      if parts.next().is_some() {
-         return None;
-      }
+      let revision = match parts.next() {
+         Some(part) if pre_raw.is_none() && !stripped.contains('+') && parts.next().is_none() => {
+            parse_digits(part)?
+         },
+         Some(_) => return None,
+         None => 0,
+      };
 
       let mut prerelease = Vec::new();
       if let Some(pre) = pre_raw {
@@ -99,6 +104,7 @@ impl Version {
          major,
          minor,
          patch,
+         revision,
          prerelease,
       })
    }
@@ -111,6 +117,7 @@ impl Ord for Version {
          .cmp(&other.major)
          .then_with(|| self.minor.cmp(&other.minor))
          .then_with(|| self.patch.cmp(&other.patch))
+         .then_with(|| self.revision.cmp(&other.revision))
          .then_with(|| compare_prerelease(&self.prerelease, &other.prerelease))
    }
 }
@@ -124,6 +131,9 @@ impl PartialOrd for Version {
 impl fmt::Display for Version {
    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
       write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
+      if self.revision > 0 {
+         write!(f, ".{}", self.revision)?;
+      }
       for (idx, ident) in self.prerelease.iter().enumerate() {
          if idx == 0 {
             f.write_str("-")?;
@@ -183,8 +193,7 @@ pub fn parse(raw: &str) -> Option<Version> {
 
 /// Returns true when `candidate` is newer than `current`.
 ///
-/// Legacy or dev strings that do not parse as 3 part semver are replaced by any
-/// valid semver release.
+/// Stable releases can include a fourth numeric revision. A recognized release replaces a dev build.
 #[must_use]
 pub fn is_newer(candidate: &str, current: &str) -> bool {
    let Some(cand) = Version::parse(candidate) else {
@@ -230,7 +239,7 @@ mod tests {
          "",
          "0",
          "1.2",
-         "1.2.3.4",
+         "1.2.3.4.5",
          "2026.11.26.0843-7f5c2ee",
          "v1.2.3-",
          "v1.2.3-rc..1",
@@ -251,6 +260,16 @@ mod tests {
       assert!(is_newer("0.1.0-beta.1", "0.1.0-alpha.9"));
       assert!(is_newer("0.1.0-alpha.1", "0.1.0-1"));
       assert!(is_newer("0.1.0-rc.1.1", "0.1.0-rc.1"));
+   }
+
+   #[test]
+   fn compares_stable_release_revisions() {
+      assert!(is_newer("v0.2.2.1", "0.2.2"));
+      assert!(is_newer("v0.2.2.10", "0.2.2.9"));
+      assert!(!is_newer("v0.2.2", "0.2.2.1"));
+      assert!(!is_newer("v0.2.2.0", "0.2.2"));
+      assert!(is_newer("v0.2.3", "0.2.2.1"));
+      assert_eq!(parse("v0.2.2.1").unwrap().to_string(), "0.2.2.1");
    }
 
    #[test]

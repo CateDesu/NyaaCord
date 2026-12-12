@@ -25,11 +25,10 @@ use phoenix_sigs::{
    Found, desktop,
    file::{BinaryFile, Machine},
    http::DesktopHttpTransport,
-   ios, mobile,
    registry::GatewayRegistry,
 };
 
-const USAGE: &str = "usage: sigscan <library.so | Discord.exe | PhoenixFatClient | main.jsbundle> \
+const USAGE: &str = "usage: sigscan <discord-phoenix | Discord.exe> \
                      [check | strings <text> | refs <addr> | dis <addr> [count]]";
 
 fn main() -> misstep::Result<()> {
@@ -37,14 +36,6 @@ fn main() -> misstep::Result<()> {
    let args = env::args().skip(1).collect::<Vec<String>>();
    let path = args.first().context(USAGE)?;
    let data = fs::read(path).with_context(|| format!("reading {path}"))?;
-   if data.starts_with(&ios::HERMES_MAGIC) {
-      let switch = ios::switch_entrypoint(&data).map_err(misstep::Report::msg)?;
-      println!(
-         "ok    {:<20} {:#x}",
-         "switch entrypoint", switch.default_config
-      );
-      return Ok(());
-   }
    let parsed = BinaryFile::parse(path, &data)?;
    let image = parsed.image();
    let base = image.pdata.map_or(0, |(base, ..)| base);
@@ -57,11 +48,7 @@ fn main() -> misstep::Result<()> {
    let tools = Tools { image, base };
    match args.get(1).map(String::as_str) {
       None => dump(image),
-      Some("check") => check(
-         image,
-         parsed.machine(),
-         matches!(parsed, BinaryFile::MachO(_)),
-      ),
+      Some("check") => check(image, parsed.machine()),
       Some("strings") => tools.strings(args.get(2).context(USAGE)?),
       Some("scan") => tools.scan(&args[2..].join(" ")),
       Some("refs") => {
@@ -82,7 +69,7 @@ fn main() -> misstep::Result<()> {
 
 /// Runs every locator for `machine` and prints what each found.
 #[expect(clippy::too_many_lines, reason = "one report per locator")]
-fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()> {
+fn check(image: &Image<'_>, machine: Machine) -> misstep::Result<()> {
    let mut missed = 0;
    let mut report = |name: &str, found: Found<String>| match found {
       Ok(detail) => println!("ok    {name:<20} {detail}"),
@@ -444,66 +431,6 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                ))
             }),
          );
-      },
-      Machine::Aarch64 if macho => {
-         let registry = GatewayRegistry::locate(image).map_err(|err| err.to_string());
-         report(
-            "gateway registry",
-            registry
-               .as_ref()
-               .map(|registry| format!("{} events", registry.iter().count()))
-               .map_err(Clone::clone),
-         );
-         report(
-            "guest bridge",
-            ios::bridge(image).map(|bridge| {
-               format!(
-                  "{:#x}, vtable {:#x}, dispatch at +{:#x}, host vtable {:#x}",
-                  bridge.call, bridge.vtable, bridge.dispatch, bridge.host_vtable
-               )
-            }),
-         );
-         let names = ["Networking.request", "@http", "headers"];
-         report(
-            "host names",
-            match ios::host_names(image, &names)[..] {
-               [Some(request), Some(http), Some(headers)] => Ok(format!(
-                  "request {request}, @http {http}, headers {headers}"
-               )),
-               ref numbers => Err(format!("{names:?} read as {numbers:?}")),
-            },
-         );
-         report(
-            "access gate",
-            ios::access_gate(image).map(|[a, b]| format!("{a:#x}, {b:#x}")),
-         );
-      },
-      Machine::Aarch64 => {
-         let registry = GatewayRegistry::locate(image).map_err(|err| err.to_string());
-         report(
-            "gateway registry",
-            registry
-               .as_ref()
-               .map(|registry| format!("{} events", registry.iter().count()))
-               .map_err(Clone::clone),
-         );
-         report(
-            "staff flag",
-            mobile::staff_aarch64(image).map(|field| format!("{field:x?}")),
-         );
-         report("emoji check", mobile::emoji_aarch64(image).map(at));
-      },
-      Machine::Arm => {
-         let registry = GatewayRegistry::locate(image).map_err(|err| err.to_string());
-         report(
-            "gateway registry",
-            registry
-               .as_ref()
-               .map(|registry| format!("{} events", registry.iter().count()))
-               .map_err(Clone::clone),
-         );
-         report("staff check", mobile::staff_arm(image).map(at));
-         report("emoji check", mobile::emoji_arm(image).map(at));
       },
    }
    if missed > 0 {

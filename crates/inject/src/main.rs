@@ -745,11 +745,17 @@ fn unique_sibling(dir: &Path, base: &str, tag: &str) -> PathBuf {
       reason = "bundled client cleanup runs on Windows and in tests"
    )
 )]
-fn is_old_client_dir(name: &str, prefix: &str) -> bool {
-   name.starts_with(prefix)
-      && Path::new(name)
-         .extension()
-         .is_some_and(|ext| ext.eq_ignore_ascii_case("old"))
+fn is_transaction_backup(name: &str, prefix: &str) -> bool {
+   let Some(fields) = name
+      .strip_prefix(prefix)
+      .and_then(|s| s.strip_suffix(".old"))
+   else {
+      return false;
+   };
+   fields.split('.').count() == 3
+      && fields
+         .split('.')
+         .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[cfg_attr(
@@ -768,7 +774,7 @@ fn cleanup_old_dirs(dir: &Path, base: &str) {
       if entry
          .file_name()
          .to_str()
-         .is_some_and(|name| is_old_client_dir(name, &prefix))
+         .is_some_and(|name| is_transaction_backup(name, &prefix))
       {
          let _ = std::fs::remove_dir_all(entry.path());
       }
@@ -789,10 +795,7 @@ fn cleanup_old_files(dir: &Path, base: &str) {
    };
    for entry in entries.flatten() {
       if let Some(name) = entry.file_name().to_str()
-         && name.starts_with(&prefix)
-         && Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("old"))
+         && is_transaction_backup(name, &prefix)
       {
          let _ = std::fs::remove_file(entry.path());
       }
@@ -831,7 +834,7 @@ fn recover_client_backup(home: &Path, app_dir: &Path) {
       let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
          continue;
       };
-      if !is_old_client_dir(&name, &prefix) {
+      if !is_transaction_backup(&name, &prefix) {
          continue;
       }
       let path = entry.path();
@@ -1170,8 +1173,9 @@ fn plan_manual_update(
    if force {
       return ManualUpdatePrecheck::ForceFetch;
    }
-   if !target_exists || same_binary {
-      return ManualUpdatePrecheck::CheckVersion(version::normalize(running_ver));
+   let running = version::normalize(running_ver);
+   if !target_exists || (same_binary && target_ver == Some(running.as_str())) {
+      return ManualUpdatePrecheck::CheckVersion(running);
    }
    let Some(inst_raw) = target_ver.filter(|val| !val.trim().is_empty()) else {
       return ManualUpdatePrecheck::UnknownTarget;
@@ -1205,21 +1209,37 @@ enum LockedUpdateAction {
    )
 )]
 fn decide_locked_manual_update(
+   running_ver: &str,
    target_exists: bool,
+   same_binary: bool,
    live_ver: Option<&str>,
    release_ver: &str,
    force: bool,
 ) -> LockedUpdateAction {
-   use phoenix_updater::pe::{InstallUpdateDecision, check_installed_for_release};
+   use phoenix_updater::{
+      pe::{
+         InstallUpdateDecision,
+         check_installed_for_release,
+      },
+      version,
+   };
 
    if force || !target_exists {
       return LockedUpdateAction::Apply;
    }
+   let running = version::normalize(running_ver);
+   if same_binary && live_ver.map(version::normalize).as_deref() == Some(running.as_str()) {
+      return if version::is_newer(release_ver, &running) {
+         LockedUpdateAction::Apply
+      } else {
+         LockedUpdateAction::UpToDate(running)
+      };
+   }
    match check_installed_for_release(live_ver, release_ver) {
       InstallUpdateDecision::Apply => LockedUpdateAction::Apply,
       InstallUpdateDecision::AlreadyCurrent => LockedUpdateAction::UpToDate(live_ver.map_or_else(
-         || phoenix_updater::version::normalize(release_ver),
-         phoenix_updater::version::normalize,
+         || version::normalize(release_ver),
+         version::normalize,
       )),
       InstallUpdateDecision::UnknownInstalled => LockedUpdateAction::UnknownTarget,
    }
@@ -2001,7 +2021,15 @@ impl ClientTransaction {
             .with_context(|| format!("syncing {}", tmp.path().display()))?;
       }
 
-      let backup = if dest.exists() {
+      let existing = match std::fs::symlink_metadata(dest) {
+         Ok(meta) => {
+            ensure!(meta.is_file(), "{} is not a regular file", dest.display());
+            true
+         },
+         Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+         Err(err) => return Err(err).with_context(|| format!("checking {}", dest.display()))?,
+      };
+      let backup = if existing {
          let old = unique_sibling(dir, name, "old");
          std::fs::rename(dest, &old)
             .with_context(|| format!("moving existing {}", dest.display()))?;
@@ -2237,35 +2265,85 @@ fn resolve_discord_exe_with(
 mod windows {
    use std::{
       env,
-      ffi::{OsStr, OsString, c_void},
+      ffi::{
+         OsStr,
+         OsString,
+         c_void,
+      },
       fs,
-      io::{self, Write},
-      os::windows::{ffi::OsStrExt, process::CommandExt as _},
-      path::{Path, PathBuf},
-      process::{Command, Stdio},
+      io::{
+         self,
+         Write,
+      },
+      os::windows::{
+         ffi::OsStrExt,
+         process::CommandExt as _,
+      },
+      path::{
+         Path,
+         PathBuf,
+      },
+      process::{
+         Command,
+         Stdio,
+      },
       ptr,
-      time::{Duration, Instant},
+      time::{
+         Duration,
+         Instant,
+      },
    };
 
-   use misstep::{OptionExt, ResultExt, bail};
+   use misstep::{
+      OptionExt,
+      ResultExt,
+      bail,
+   };
    use phoenix_updater::{
-      CheckResult, Config, ReleaseInfo, check_latest, fetch_latest,
+      CheckResult,
+      Config,
+      ReleaseInfo,
+      check_latest,
+      fetch_latest,
       pe::{
-         InstallUpdateDecision, UpdateLock, apply_update_locked, check_installed_for_release,
-         query_exe_version, rollback_exe_locked,
+         InstallUpdateDecision,
+         UpdateLock,
+         apply_update_locked,
+         check_installed_for_release,
+         query_exe_version,
+         rollback_exe_locked,
       },
-      sha256, version,
+      sha256,
    };
    use serde::Serialize;
 
    use super::{
-      AutoUpdateLock, ClientTransaction, EmbeddedAssets, InstalledAction, LockedUpdateAction,
-      ManualUpdatePrecheck, Mode, USAGE, VERSION, acquire_install_lock,
-      begin_client_sync_with_overlay, build_restart_args, build_windows_cmdline,
-      decide_installed_action, decide_locked_manual_update, discord_match_paths,
-      embedded::{EMBEDDED_DLL, EMBEDDED_DLL_SHA256, EMBEDDED_PLUGINS, EMBEDDED_PLUGINS_SHA256},
-      install_home_in, installed_version_unknown_error, open_validated_overlay, plan_manual_update,
-      resolve_discord_exe_with, run_installed_action, should_spawn_background_update,
+      AutoUpdateLock,
+      ClientTransaction,
+      EmbeddedAssets,
+      LockedUpdateAction,
+      ManualUpdatePrecheck,
+      Mode,
+      USAGE,
+      VERSION,
+      acquire_install_lock,
+      begin_client_sync_with_overlay,
+      build_restart_args,
+      build_windows_cmdline,
+      decide_locked_manual_update,
+      discord_match_paths,
+      embedded::{
+         EMBEDDED_DLL,
+         EMBEDDED_DLL_SHA256,
+         EMBEDDED_PLUGINS,
+         EMBEDDED_PLUGINS_SHA256,
+      },
+      install_home_in,
+      open_validated_overlay,
+      plan_manual_update,
+      resolve_discord_exe_with,
+      run_installed_action,
+      should_spawn_background_update,
       sync_embedded_assets_with,
    };
 
@@ -2695,15 +2773,13 @@ mod windows {
       Ok(())
    }
 
-   fn write_version_beside(target: &Path, ver: &str) {
-      let Some(dir) = target.parent() else {
+   fn write_installed_version(target: &Path, ver: &str) {
+      let Ok(local) = local_app_data() else {
          return;
       };
-      let is_installed =
-         local_app_data().is_ok_and(|local| super::paths_equal(&install_home_in(&local), dir));
-      let stamp = dir.join("version.txt");
-      if is_installed || stamp.is_file() {
-         let _ = fs::write(stamp, format!("{ver}\n"));
+      let home = install_home_in(&local);
+      if super::paths_equal(target, &home.join("NyaaCord.exe")) {
+         let _ = fs::write(home.join("version.txt"), format!("{ver}\n"));
       }
    }
 
@@ -2733,7 +2809,10 @@ mod windows {
       ui: &Ui,
    ) -> misstep::Result<()> {
       let cfg = build_updater_config(repo, api, timeout)?;
-      let result = check_latest(VERSION, &cfg)?;
+      let target = default_update_target()?;
+      let current = query_exe_version(&target)
+         .with_context(|| format!("could not verify NyaaCord version at {}", target.display()))?;
+      let result = check_latest(&current, &cfg)?;
       if json {
          let payload = match &result {
             CheckResult::UpToDate { current, latest } => CheckJson::UpToDate {
@@ -2743,7 +2822,7 @@ mod windows {
             },
             CheckResult::Available(release) => CheckJson::Available {
                update_available: true,
-               current: version::normalize(VERSION),
+               current,
                release,
             },
          };
@@ -2760,10 +2839,7 @@ mod windows {
          CheckResult::Available(release) => {
             ui.info(&format!(
                "Update available: {} -> {} ({}, {} bytes)",
-               version::normalize(VERSION),
-               release.version,
-               release.asset_name,
-               release.size
+               current, release.version, release.asset_name, release.size
             ));
             ui.info(&format!("Release: {}", release.release_url));
          },
@@ -2788,7 +2864,7 @@ mod windows {
       let me = env::current_exe().ok();
       let target_exists = target.is_file();
       let same_binary = me.as_deref().is_some_and(|exe| same_file(exe, target));
-      let target_ver = (!force && target_exists && !same_binary)
+      let target_ver = (!force && target_exists)
          .then(|| query_exe_version(target))
          .flatten();
 
@@ -2840,10 +2916,21 @@ mod windows {
       let lock = acquire_install_lock(&parent)?;
 
       let live_exists = target.is_file();
+      let same_binary = env::current_exe()
+         .ok()
+         .as_deref()
+         .is_some_and(|exe| same_file(exe, &target));
       let live_ver = (!force && live_exists)
          .then(|| query_exe_version(&target))
          .flatten();
-      match decide_locked_manual_update(live_exists, live_ver.as_deref(), &release.version, force) {
+      match decide_locked_manual_update(
+         VERSION,
+         live_exists,
+         same_binary,
+         live_ver.as_deref(),
+         &release.version,
+         force,
+      ) {
          LockedUpdateAction::UpToDate(current) => {
             ui.info(&format!(
                "Up to date (current: {current}, latest: {})",
@@ -2899,7 +2986,7 @@ mod windows {
       if !ui.quiet && printed {
          let _ = writeln!(io::stderr());
       }
-      write_version_beside(&outcome.target, &outcome.version);
+      write_installed_version(&outcome.target, &outcome.version);
       drop(lock);
       refresh_updated_shortcuts(&outcome.target)?;
       ui.info(&format!(
@@ -2922,7 +3009,7 @@ mod windows {
       let lock = acquire_install_lock(&parent)?;
       let prev = rollback_exe_locked(&lock, &target)?;
       if let Some(restored_ver) = query_exe_version(&target) {
-         write_version_beside(&target, &restored_ver);
+         write_installed_version(&target, &restored_ver);
       }
       drop(lock);
       refresh_updated_shortcuts(&target)?;
@@ -3007,7 +3094,10 @@ mod windows {
       cfg.connect_timeout_ms = 5_000;
       cfg.stall_timeout_secs = 15;
 
-      let Ok(CheckResult::Available(release)) = check_latest(VERSION, &cfg) else {
+      let Some(current) = query_exe_version(&launcher) else {
+         return;
+      };
+      let Ok(CheckResult::Available(release)) = check_latest(&current, &cfg) else {
          return;
       };
       if fs::create_dir_all(&home).is_err() {
@@ -3032,12 +3122,7 @@ mod windows {
          return;
       };
 
-      // Smoke-test the replacement executable under the lock before keeping it.
-      let Some(new_ver) = query_exe_version(&outcome.target) else {
-         let _ = rollback_exe_locked(&lock, &outcome.target);
-         return;
-      };
-      write_version_beside(&outcome.target, &new_ver);
+      write_installed_version(&outcome.target, &outcome.version);
       drop(lock);
       if let Err(err) = refresh_updated_shortcuts(&outcome.target) {
          let _ = writeln!(
@@ -3230,36 +3315,22 @@ mod windows {
       )
    }
 
-   /// Rechecks `existing_launcher` under `lock`, failing closed if its version is unreadable
-   /// and releasing `lock` before handing off to a newer install.
-   fn hand_off_if_newer_locked(
-      lock: UpdateLock,
-      me: &Path,
-      existing_launcher: &Path,
-      target_exe: Option<&Path>,
-      no_runtime: bool,
-      discord_args: &[OsString],
-      quiet: bool,
-   ) -> misstep::Result<Option<UpdateLock>> {
-      if existing_launcher.is_file() && !same_file(me, existing_launcher) {
-         let installed_ver = query_exe_version(existing_launcher);
-         match decide_installed_action(VERSION, installed_ver.as_deref(), false) {
-            InstalledAction::HandOffToInstalled => {
-               drop(lock);
-               spawn_launcher_handoff(
-                  existing_launcher,
-                  target_exe,
-                  no_runtime,
-                  discord_args,
-                  quiet,
-               )?;
-               return Ok(None);
-            },
-            InstalledAction::InstalledVersionUnknown => {
-               drop(lock);
-               return Err(installed_version_unknown_error(existing_launcher));
-            },
-            InstalledAction::CheckWith(_) => {},
+   fn lock_running_package(home: &Path, me: &Path) -> misstep::Result<Option<UpdateLock>> {
+      let lock = acquire_install_lock(home)?;
+      let installed = home.join("NyaaCord.exe");
+      if same_file(me, &installed) {
+         let version = query_exe_version(&installed)
+            .with_context(|| format!("reading version of {}", installed.display()))?;
+         if version != phoenix_updater::version::normalize(VERSION) {
+            // An update or rollback replaced the executable while this process
+            // waited.
+            drop(lock);
+            let status = Command::new(&installed)
+               .args(env::args_os().skip(1))
+               .status()
+               .with_context(|| format!("starting {}", installed.display()))?;
+            misstep::ensure!(status.success(), "installed launcher exited with {status}");
+            return Ok(None);
          }
       }
       Ok(Some(lock))
@@ -3274,11 +3345,13 @@ mod windows {
       discord_args: &[OsString],
       quiet: bool,
    ) -> misstep::Result<Option<(PathBuf, PathBuf, Option<PathBuf>)>> {
-      let overlay = open_validated_overlay(me)?;
       let home_renamed = refresh_install_case(home)?;
       let existing_launcher = home.join("NyaaCord.exe");
-      let had_launcher = existing_launcher.is_file();
-      if had_launcher
+      fs::create_dir_all(home).with_context(|| format!("creating {}", home.display()))?;
+      let Some(lock) = lock_running_package(home, me)? else {
+         return Ok(None);
+      };
+      if existing_launcher.is_file()
          && check_existing_launcher(
             me,
             &existing_launcher,
@@ -3291,21 +3364,7 @@ mod windows {
          return Ok(None);
       }
 
-      fs::create_dir_all(home).with_context(|| format!("creating {}", home.display()))?;
-      let lock = acquire_install_lock(home)?;
-      let Some(lock) = hand_off_if_newer_locked(
-         lock,
-         me,
-         &existing_launcher,
-         target_exe,
-         no_runtime,
-         discord_args,
-         quiet,
-      )?
-      else {
-         return Ok(None);
-      };
-
+      let overlay = open_validated_overlay(me)?;
       let will_replace = launcher_differs(me, &existing_launcher);
       let mut tx = begin_client_sync_with_overlay(
          lock,
@@ -3472,10 +3531,12 @@ mod windows {
             let local = local_app_data()?;
             let home = install_home_in(&local);
             let me = env::current_exe().context("resolving current executable")?;
-            let overlay = open_validated_overlay(&me)?;
             refresh_install_case(&home)?;
             fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
-            let lock = acquire_install_lock(&home)?;
+            let Some(lock) = lock_running_package(&home, &me)? else {
+               return Ok(());
+            };
+            let overlay = open_validated_overlay(&me)?;
             let will_replace = launcher_differs(&me, &home.join("NyaaCord.exe"));
             let mut tx =
                begin_client_sync_with_overlay(lock, &me, &home, overlay, true, will_replace)?;
@@ -4243,6 +4304,17 @@ mod tests {
       assert!(!launcher.exists() && !plugins.exists() && !dll.exists());
       assert!(!home.join(CLIENT_DIR_NAME).exists());
 
+      std::fs::create_dir(&dll).expect("create conflicting directory");
+      std::fs::write(dll.join("keep"), b"user data").unwrap();
+      {
+         let mut tx = begin_full_sync(&exe_v1, &home).unwrap();
+         tx.copy_file(&exe_v1, &launcher).unwrap();
+         assert!(tx.write_file(&dll, b"replacement").is_err());
+      }
+      assert!(!launcher.exists() && !discord.exists());
+      assert_eq!(std::fs::read(dll.join("keep")).unwrap(), b"user data");
+      std::fs::remove_dir_all(&dll).unwrap();
+
       // Commit complete v1 installation and snapshot all v1 digests.
       {
          let mut tx = begin_full_sync(&exe_v1, &home).expect("begin v1");
@@ -4307,6 +4379,12 @@ mod tests {
       let thin_exe = root.join("thin.exe");
       std::fs::write(&thin_exe, build_fake_pe64(None, &[])).expect("write thin exe");
 
+      let saved = home.join("app.saved.old");
+      std::fs::create_dir(&saved).unwrap();
+      std::fs::write(saved.join(CLIENT_EXE_NAME), b"personal copy").unwrap();
+      let saved_dll = home.join("phoenix.dll.saved.old");
+      std::fs::write(&saved_dll, b"personal DLL").unwrap();
+
       // Missing app dir recovers the sorted-last usable app.*.old backup.
       let old_a = home.join("app.1.1.0.old");
       let old_b = home.join("app.1.2.0.old");
@@ -4326,6 +4404,11 @@ mod tests {
       );
       assert!(!old_a.exists());
       assert!(!old_b.exists());
+      assert_eq!(
+         std::fs::read(saved.join(CLIENT_EXE_NAME)).unwrap(),
+         b"personal copy"
+      );
+      assert_eq!(std::fs::read(&saved_dll).unwrap(), b"personal DLL");
 
       // When app is unusable (exists without Discord.exe), a failed sync preserves app.*.old.
       let broken_app = home.join(CLIENT_DIR_NAME);
@@ -4576,36 +4659,52 @@ mod tests {
       );
       assert_eq!(
          plan_manual_update("0.2.1", true, true, None, false),
+         ManualUpdatePrecheck::UnknownTarget
+      );
+      assert_eq!(
+         plan_manual_update("0.2.2", true, true, Some("0.2.1"), false),
          ManualUpdatePrecheck::CheckVersion("0.2.1".to_owned())
+      );
+      assert_eq!(
+         plan_manual_update("dev", true, true, Some("dev"), false),
+         ManualUpdatePrecheck::CheckVersion("dev".to_owned())
       );
 
       // Under UpdateLock, an already-current target skips replacement (preserving .previous) unless --force.
       assert_eq!(
-         decide_locked_manual_update(true, Some("0.2.2"), "0.2.2", false),
+         decide_locked_manual_update("0.2.1", true, false, Some("0.2.2"), "0.2.2", false),
          LockedUpdateAction::UpToDate("0.2.2".to_owned())
       );
       assert_eq!(
-         decide_locked_manual_update(true, Some("0.2.3"), "0.2.2", false),
+         decide_locked_manual_update("0.2.1", true, false, Some("0.2.3"), "0.2.2", false),
          LockedUpdateAction::UpToDate("0.2.3".to_owned())
       );
       assert_eq!(
-         decide_locked_manual_update(true, Some("0.2.1"), "0.2.2", false),
+         decide_locked_manual_update("0.2.1", true, false, Some("0.2.1"), "0.2.2", false),
          LockedUpdateAction::Apply
       );
       assert_eq!(
-         decide_locked_manual_update(true, None, "0.2.2", false),
+         decide_locked_manual_update("0.2.1", true, false, None, "0.2.2", false),
          LockedUpdateAction::UnknownTarget
       );
       assert_eq!(
-         decide_locked_manual_update(true, Some("bad"), "0.2.2", false),
+         decide_locked_manual_update("0.2.1", true, false, Some("bad"), "0.2.2", false),
          LockedUpdateAction::UnknownTarget
       );
       assert_eq!(
-         decide_locked_manual_update(true, Some("0.2.2"), "0.2.2", true),
+         decide_locked_manual_update("dev", true, true, Some("dev"), "0.2.2", false),
          LockedUpdateAction::Apply
       );
       assert_eq!(
-         decide_locked_manual_update(false, None, "0.2.2", false),
+         decide_locked_manual_update("dev", true, false, Some("dev"), "0.2.2", false),
+         LockedUpdateAction::UnknownTarget
+      );
+      assert_eq!(
+         decide_locked_manual_update("0.2.1", true, false, Some("0.2.2"), "0.2.2", true),
+         LockedUpdateAction::Apply
+      );
+      assert_eq!(
+         decide_locked_manual_update("0.2.1", false, false, None, "0.2.2", false),
          LockedUpdateAction::Apply
       );
    }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds a self-contained NyaaCord Linux x86-64 AppImage from a base Discord Phoenix AppImage.
+# Builds a self-contained NyaaCord Linux x86-64 AppImage with Discord Phoenix stable.
 set -euo pipefail
 
 CALLER_PWD=$PWD
@@ -9,6 +9,7 @@ DEFAULT_PLUGINS=(
    clear-urls
    dearrow
    fakenitro
+   favorite-media
    fix-embeds
    global-badges
    message-latency
@@ -29,7 +30,7 @@ Usage: scripts/build-appimage.sh [options]
 
 Options:
   --version <ver>       Version to embed (default: NYAACORD_VERSION or Cargo.toml workspace version)
-  --client <path>       Base Discord Phoenix AppImage (default: DISCORD_PHOENIX_APPIMAGE or auto-detect)
+  --client <path>       Optional base AppImage instead of the pinned stable client
   --out <path>          Output AppImage path (default: dist/NyaaCord-x86_64.AppImage)
   --comp <auto|gzip|zstd> SquashFS compression algorithm (default: auto, zstd when supported else gzip)
   --skip-cargo          Reuse existing target/release/libphoenix.so and target/release/nyaacord-updater
@@ -57,29 +58,6 @@ resolve_path() {
       /*) printf '%s\n' "$p" ;;
       *) printf '%s/%s\n' "$CALLER_PWD" "$p" ;;
    esac
-}
-
-discover_client() {
-   python3 - "$HOME/Applications" "$HOME/Downloads" "$CALLER_PWD" <<'PY'
-import os, sys, glob
-
-candidates = []
-patterns = ("discord-phoenix*.AppImage", "*[Dd]iscord*.AppImage")
-for base in sys.argv[1:]:
-    if not base or not os.path.isdir(base):
-        continue
-    for pat in patterns:
-        for path in glob.glob(os.path.join(base, pat)):
-            name = os.path.basename(path)
-            if name.lower().startswith("nyaacord"):
-                continue
-            if os.path.isfile(path):
-                candidates.append((os.path.getmtime(path), os.path.realpath(path)))
-
-if candidates:
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    print(candidates[0][1])
-PY
 }
 
 find_mksquashfs() {
@@ -252,14 +230,9 @@ if [ -z "$version" ]; then
 fi
 version=$(normalize_version "$version")
 
-if [ -z "$client" ]; then
-   client=$(discover_client)
+if [ -n "$client" ]; then
+   client=$(realpath "$client")
 fi
-if [ -z "$client" ] || [ ! -f "$client" ]; then
-   echo "Base Discord Phoenix AppImage not found. Pass --client <path> or set DISCORD_PHOENIX_APPIMAGE." >&2
-   exit 1
-fi
-client=$(realpath "$client")
 
 mksquashfs=$(find_mksquashfs) || {
    echo "mksquashfs not found. Install squashfs-tools or set MKSQUASHFS." >&2
@@ -278,13 +251,14 @@ esbuild=$(find_esbuild) || {
 
 if [ "$skip_cargo" = 0 ]; then
    echo "Building phoenix-loader and phoenix-updater (version $version)..."
-   (cd "$ROOT" && NYAACORD_VERSION="$version" cargo build --release -p phoenix-loader -p phoenix-updater)
+   python3 "$ROOT/scripts/desktop.py" linux --build "$version"
+   (cd "$ROOT" && NYAACORD_VERSION="$version" cargo build --locked --release -p phoenix-updater)
 fi
 
 loader_bin="$ROOT/target/release/libphoenix.so"
 updater_bin="$ROOT/target/release/nyaacord-updater"
-icon_src="$ROOT/web/plugins/nyaacord.png"
-gif_icon_src="$ROOT/web/plugins/nyaacord.gif"
+icon_src="$ROOT/assets/nyaacord.png"
+gif_icon_src="$ROOT/assets/nyaacord.gif"
 
 [ -f "$loader_bin" ] || { echo "Missing $loader_bin" >&2; exit 1; }
 [ -f "$updater_bin" ] || { echo "Missing $updater_bin" >&2; exit 1; }
@@ -294,23 +268,29 @@ gif_icon_src="$ROOT/web/plugins/nyaacord.gif"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-client_exec=$client
-if [ ! -x "$client_exec" ]; then
-   cp "$client" "$WORK/client.AppImage"
-   chmod +x "$WORK/client.AppImage"
-   client_exec="$WORK/client.AppImage"
+APPDIR="$WORK/squashfs-root"
+if [ -z "$client" ]; then
+   python3 "$ROOT/scripts/desktop.py" linux --unpack "$APPDIR/usr" --runtime "$WORK/runtime"
+else
+   client_exec=$client
+   if [ ! -x "$client_exec" ]; then
+      cp "$client" "$WORK/client.AppImage"
+      chmod +x "$WORK/client.AppImage"
+      client_exec="$WORK/client.AppImage"
+   fi
+
+   echo "Extracting base client from $client..."
+   offset=$("$client_exec" --appimage-offset)
+   case "$offset" in
+      ''|*[!0-9]*)
+         echo "Failed to read AppImage offset from $client" >&2
+         exit 1
+         ;;
+   esac
+
+   head -c "$offset" "$client_exec" > "$WORK/runtime"
+   (cd "$WORK" && "$client_exec" --appimage-extract >/dev/null)
 fi
-
-echo "Extracting base client from $client..."
-offset=$("$client_exec" --appimage-offset)
-case "$offset" in
-   ''|*[!0-9]*)
-      echo "Failed to read AppImage offset from $client" >&2
-      exit 1
-      ;;
-esac
-
-head -c "$offset" "$client_exec" > "$WORK/runtime"
 if [ "$comp" = "auto" ]; then
    if probe_zstd_support "$mksquashfs" "$WORK/runtime"; then
       comp="zstd"
@@ -323,9 +303,6 @@ elif [ "$comp" = "zstd" ]; then
       exit 1
    fi
 fi
-(cd "$WORK" && "$client_exec" --appimage-extract >/dev/null)
-
-APPDIR="$WORK/squashfs-root"
 if [ ! -x "$APPDIR/usr/bin/discord-phoenix" ]; then
    echo "Extracted AppImage does not contain usr/bin/discord-phoenix" >&2
    exit 1
@@ -373,6 +350,7 @@ with open(out_path, "w", encoding="utf-8") as fh:
 PY
 chmod 0644 "$APPDIR/usr/lib/nyaacord/libplm.plugins.so"
 
+install -m 0644 "$(dirname "$loader_bin")/Sunbird-LICENSE.txt" "$APPDIR/usr/share/nyaacord/"
 install -m 0755 "$loader_bin" "$APPDIR/usr/lib/nyaacord/libphoenix.so"
 install -m 0755 "$updater_bin" "$APPDIR/usr/bin/nyaacord-updater"
 printf '%s\n' "$version" > "$APPDIR/usr/lib/nyaacord/version"
@@ -531,6 +509,7 @@ if command -v desktop-file-validate >/dev/null 2>&1; then
    desktop-file-validate "$APPDIR/com.discord.libdiscord.desktop"
 fi
 
+rm -f "$APPDIR/AppRun"
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh
 set -eu
@@ -726,24 +705,22 @@ echo "Packing SquashFS ($comp)..."
 "$mksquashfs" "$APPDIR" "$WORK/fs.squashfs" -root-owned -noappend -comp "$comp" >/dev/null
 
 out_dir=$(dirname "$out")
-out_base=$(basename "$out")
 mkdir -p "$out_dir"
-cat "$WORK/runtime" "$WORK/fs.squashfs" > "$out.tmp"
-chmod +x "$out.tmp"
-mv -f "$out.tmp" "$out"
-
-(cd "$out_dir" && sha256sum "$out_base") > "$out_dir/SHA256SUMS.txt"
-
-"$updater_bin" verify --file "$out"
-built_version=$("$out" --version)
+stage=$(mktemp -d "$out_dir/.nyaacord-appimage.XXXXXX")
+trap 'rm -rf "$stage" "$WORK"' EXIT
+staged_out="$stage/NyaaCord.AppImage"
+cat "$WORK/runtime" "$WORK/fs.squashfs" > "$staged_out"
+chmod +x "$staged_out"
+"$updater_bin" verify --file "$staged_out"
+built_version=$("$staged_out" --version)
 if [ "$built_version" != "NyaaCord $version" ]; then
    echo "Built AppImage version check failed: got '$built_version', expected 'NyaaCord $version'" >&2
    exit 1
 fi
 
+sha256=$(python3 "$ROOT/scripts/publish-package.py" "$staged_out" "$out" --manifest)
 size_bytes=$(stat -c %s "$out")
 size_human=$(du -h "$out" | cut -f1)
-sha256=$(cut -d' ' -f1 "$out_dir/SHA256SUMS.txt")
 echo "Built $out"
 echo "Size: $size_human ($size_bytes bytes)"
 echo "SHA-256: $sha256"

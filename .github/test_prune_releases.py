@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 MODULE_PATH = Path(__file__).with_name("prune_releases.py")
@@ -21,7 +24,41 @@ SPEC.loader.exec_module(prune_mod)
 
 
 def make_appimage_bytes(tag: str) -> bytes:
-    return b"\x7fELF\x02\x01\x01\x00AI\x02" + f"nyaacord-{tag}".encode("utf-8")
+    head = bytearray(128)
+    head[:11] = b"\x7fELF\x02\x01\x01\x00AI\x02"
+    struct.pack_into("<H", head, 18, 62)
+    struct.pack_into("<Q", head, 40, 64)
+    struct.pack_into("<HH", head, 58, 64, 1)
+    block = bytearray(96) + tag.encode()
+    block[:4] = b"hsqs"
+    struct.pack_into("<H", block, 28, 4)
+    struct.pack_into("<Q", block, 40, len(block))
+    struct.pack_into("<QQ", block, 64, 96, 97)
+    return bytes(head + block)
+
+
+def windows_bytes(tag: str, stamp_tag: str | None = None, *, compression=zipfile.ZIP_STORED) -> bytes:
+    stamped = (stamp_tag or tag).encode()
+    row = f"Discord.exe\0{len(stamped)}\0{hashlib.sha256(stamped).hexdigest()}\n"
+    stamp = f"v1:{hashlib.sha256(row.encode()).hexdigest()}\n".encode()
+    dos = b"MZ" + bytes(58) + (64).to_bytes(4, "little")
+    pe = b"PE\0\0\x64\x86" + bytes(14) + b"\xf0\0\x02\0\x0b\x02" + bytes(238)
+    output = io.BytesIO()
+    output.write(dos + pe)
+    with zipfile.ZipFile(output, "w") as archive:
+        for name, contents in (
+            ("Discord.exe", tag.encode()),
+            ("nyaacord-client.stamp", stamp),
+        ):
+            archive.writestr(zipfile.ZipInfo(name), contents, compress_type=compression)
+    return output.getvalue()
+
+
+def checksum_bytes(tag: str, name: str, app: bytes) -> bytes:
+    packages = {name: app, prune_mod.WINDOWS_ASSET: windows_bytes(tag)}
+    return "".join(
+        f"{hashlib.sha256(data).hexdigest()}  {asset}\n" for asset, data in packages.items()
+    ).encode()
 
 
 def make_release(
@@ -37,7 +74,7 @@ def make_release(
     asset_name = appimage_asset or prune_mod.APPIMAGE_ASSET
     payload = app_bytes if app_bytes is not None else make_appimage_bytes(tag)
     app_sha = hashlib.sha256(payload).hexdigest()
-    sums_bytes = f"{app_sha}  {asset_name}\n".encode("utf-8")
+    sums_bytes = checksum_bytes(tag, asset_name, payload)
     sums_sha = hashlib.sha256(sums_bytes).hexdigest()
     assets = []
     if include_assets:
@@ -48,6 +85,14 @@ def make_release(
                 "size": len(payload),
                 "state": "uploaded",
                 "digest": f"sha256:{app_sha}",
+                "updated_at": "2026-11-26T18:00:00Z",
+            },
+            {
+                "id": release_id * 100 + 3,
+                "name": prune_mod.WINDOWS_ASSET,
+                "size": len(windows_bytes(tag)),
+                "state": "uploaded",
+                "digest": f"sha256:{hashlib.sha256(windows_bytes(tag)).hexdigest()}",
                 "updated_at": "2026-11-26T18:00:00Z",
             },
             {
@@ -88,13 +133,14 @@ class PruneFixture:
         self.downloaded = False
 
         payload = make_appimage_bytes(keep_tag)
-        sums = f"{hashlib.sha256(payload).hexdigest()}  {prune_mod.APPIMAGE_ASSET}\n".encode("utf-8")
+        sums = checksum_bytes(keep_tag, prune_mod.APPIMAGE_ASSET, payload)
         self.files = {
             prune_mod.APPIMAGE_ASSET: payload,
+            prune_mod.WINDOWS_ASSET: windows_bytes(keep_tag),
             prune_mod.CHECKSUMS_ASSET: sums,
         }
-        (self.dir / prune_mod.APPIMAGE_ASSET).write_bytes(payload)
-        (self.dir / prune_mod.CHECKSUMS_ASSET).write_bytes(sums)
+        for name, data in self.files.items():
+            (self.dir / name).write_bytes(data)
 
     def cleanup(self) -> None:
         self.temp.cleanup()
@@ -142,6 +188,109 @@ class PruneFixture:
 
 
 class PruneReleasesTests(unittest.TestCase):
+    def test_checksum_names_follow_the_updater_format(self) -> None:
+        digest = "a" * 64
+        name = prune_mod.APPIMAGE_ASSET
+        self.assertEqual(prune_mod.parse_sha256sums(f"{digest} *./{name}", name), digest)
+        with self.assertRaisesRegex(ValueError, "Checksum missing"):
+            prune_mod.parse_sha256sums(f"{digest} **{name}", name)
+
+    def test_keep_tag_must_be_readable_by_the_updater(self) -> None:
+        for bad_tag in ("v０.３.０", "v0.3.0.18446744073709551616"):
+            rows = [*sample_releases(), make_release(5, bad_tag)]
+            with self.subTest(tag=bad_tag), self.assertRaises(ValueError):
+                prune_mod.retention_plan(rows, bad_tag)
+
+    def test_truncated_squashfs_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / prune_mod.APPIMAGE_ASSET
+            image = make_appimage_bytes("v0.2.4")
+            path.write_bytes(image)
+            self.assertTrue(prune_mod.is_valid_appimage_header(path))
+            for cut in (11, 128, len(image) - 1):
+                path.write_bytes(image[:cut])
+                self.assertFalse(prune_mod.is_valid_appimage_header(path))
+
+    def test_appimage_header_supports_program_header_only_and_post_shdr_payloads(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / prune_mod.APPIMAGE_ASSET
+            block = bytearray(96) + b"v0.2.5"
+            block[:4] = b"hsqs"
+            struct.pack_into("<H", block, 28, 4)
+            struct.pack_into("<Q", block, 40, len(block))
+            struct.pack_into("<QQ", block, 64, 96, 97)
+
+            # Sectionless ELF runtime using only program headers (e.g. stripped runtime).
+            ph_only = bytearray(256)
+            ph_only[:11] = b"\x7fELF\x02\x01\x01\x00AI\x02"
+            struct.pack_into("<H", ph_only, 18, 62)
+            struct.pack_into("<Q", ph_only, 32, 64)
+            struct.pack_into("<HH", ph_only, 54, 56, 1)
+            struct.pack_into("<I", ph_only, 64, 1)  # PT_LOAD
+            struct.pack_into("<Q", ph_only, 64 + 8, 0)
+            struct.pack_into("<Q", ph_only, 64 + 32, 256)
+            path.write_bytes(bytes(ph_only + block))
+            self.assertTrue(prune_mod.is_valid_appimage_header(path))
+
+            # ELF where a non-NOBITS section extends past the section header table.
+            post_sh = bytearray(256)
+            post_sh[:11] = b"\x7fELF\x02\x01\x01\x00AI\x02"
+            struct.pack_into("<H", post_sh, 18, 62)
+            struct.pack_into("<Q", post_sh, 40, 64)
+            struct.pack_into("<HH", post_sh, 58, 64, 1)
+            struct.pack_into("<I", post_sh, 64 + 4, 1)  # SHT_PROGBITS
+            struct.pack_into("<QQ", post_sh, 64 + 24, 128, 128)
+            path.write_bytes(bytes(post_sh + block))
+            self.assertTrue(prune_mod.is_valid_appimage_header(path))
+
+    def test_windows_client_archive_must_be_readable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / prune_mod.WINDOWS_ASSET
+            archive = windows_bytes("unique payload")
+            path.write_bytes(archive)
+            self.assertTrue(prune_mod.is_bundled_windows_exe(path))
+            path.write_bytes(windows_bytes("unique payload", stamp_tag="earlier payload"))
+            self.assertFalse(prune_mod.is_bundled_windows_exe(path))
+            path.write_bytes(archive.replace(b"unique payload", b"edited payload"))
+            self.assertFalse(prune_mod.is_bundled_windows_exe(path))
+            path.write_bytes(windows_bytes("unique payload", compression=zipfile.ZIP_BZIP2))
+            self.assertFalse(prune_mod.is_bundled_windows_exe(path))
+
+            # Unsafe entry paths rejected by inject's enclosed_name must also fail pruning checks.
+            for bad_name in ("../escape.dll", "sub\\file.dll", "/abs.dll", "C:/drive.dll"):
+                dos = b"MZ" + bytes(58) + (64).to_bytes(4, "little")
+                pe = b"PE\0\0\x64\x86" + bytes(14) + b"\xf0\0\x02\0\x0b\x02" + bytes(238)
+                rows = sorted([
+                    ("Discord.exe", b"exe"),
+                    (bad_name, b"bad"),
+                ])
+                manifest = hashlib.sha256()
+                for name, data in rows:
+                    manifest.update(
+                        f"{name}\0{len(data)}\0{hashlib.sha256(data).hexdigest()}\n".encode("utf-8")
+                    )
+                stamp = f"v1:{manifest.hexdigest()}\r\n".encode("ascii")
+                out = io.BytesIO()
+                out.write(dos + pe)
+                with zipfile.ZipFile(out, "w") as zf:
+                    for name, data in rows:
+                        zf.writestr(zipfile.ZipInfo(name), data)
+                    zf.writestr(zipfile.ZipInfo("nyaacord-client.stamp"), stamp)
+                path.write_bytes(out.getvalue())
+                self.assertFalse(prune_mod.is_bundled_windows_exe(path), bad_name)
+
+    def test_kept_packages_must_fit_the_updater_download_limits(self) -> None:
+        for name, limit in prune_mod.MAX_PACKAGE_BYTES.items():
+            with self.subTest(name=name):
+                fixture = PruneFixture()
+                self.addCleanup(fixture.cleanup)
+                asset = next(a for a in fixture.rows[-1]["assets"] if a["name"] == name)
+                asset["size"] = limit + 1
+                with self.assertRaisesRegex(ValueError, "download limit"):
+                    prune_mod.prune_releases(execute=fixture.execute)
+                self.assertFalse(fixture.downloaded)
+                self.assertFalse(any("DELETE" in cmd for cmd in fixture.commands))
+
     def test_keeps_newest_drafts_prereleases_and_non_numeric_tags(self) -> None:
         rows = sample_releases()
         rows.extend(
@@ -227,6 +376,67 @@ class PruneReleasesTests(unittest.TestCase):
                     prune_mod.prune_releases("v0.2.0", fixture.dir, execute=fixture.execute)
                 self.assertEqual(sum("DELETE" in cmd for cmd in fixture.commands), 0)
 
+    def test_windows_package_required_before_pruning(self) -> None:
+        for fault in ("absent", "uploading", "corrupt", "missing_checksum", "different_local"):
+            with self.subTest(fault=fault):
+                fixture = PruneFixture()
+                self.addCleanup(fixture.cleanup)
+                assets = fixture.rows[-1]["assets"]
+                windows = next(asset for asset in assets if asset["name"] == prune_mod.WINDOWS_ASSET)
+                if fault == "absent":
+                    assets.remove(windows)
+                elif fault == "uploading":
+                    windows["state"] = "starter"
+                elif fault == "corrupt":
+                    fixture.files[prune_mod.WINDOWS_ASSET] = bytes(windows["size"])
+                elif fault == "missing_checksum":
+                    sums = fixture.files[prune_mod.CHECKSUMS_ASSET].splitlines(keepends=True)[0]
+                    fixture.files[prune_mod.CHECKSUMS_ASSET] = sums
+                    assets[-1].update(size=len(sums), digest=None)
+                    (fixture.dir / prune_mod.CHECKSUMS_ASSET).write_bytes(sums)
+                else:
+                    (fixture.dir / prune_mod.WINDOWS_ASSET).write_bytes(b"older build")
+                with self.assertRaises(ValueError):
+                    prune_mod.prune_releases(local_dir=fixture.dir, execute=fixture.execute)
+                self.assertFalse(any("DELETE" in cmd for cmd in fixture.commands))
+
+    def test_refuses_thin_windows_release_even_with_matching_checksum(self) -> None:
+        fixture = PruneFixture()
+        self.addCleanup(fixture.cleanup)
+        name = prune_mod.WINDOWS_ASSET
+        thin = fixture.files[name][:328]
+        fixture.files[name] = thin
+        thin_hash = hashlib.sha256(thin).hexdigest()
+        checksum = fixture.files[prune_mod.CHECKSUMS_ASSET].splitlines(keepends=True)[0]
+        checksum += f"{thin_hash}  {name}\n".encode()
+        fixture.files[prune_mod.CHECKSUMS_ASSET] = checksum
+        for asset in fixture.rows[-1]["assets"]:
+            data = fixture.files[asset["name"]]
+            asset.update(size=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
+        with self.assertRaisesRegex(ValueError, "invalid package"):
+            prune_mod.prune_releases(execute=fixture.execute)
+        self.assertFalse(any("DELETE" in cmd for cmd in fixture.commands))
+
+    def test_corrupt_deflated_windows_exe_and_missing_local_assets_raise_value_error(self) -> None:
+        fixture = PruneFixture()
+        self.addCleanup(fixture.cleanup)
+        pe_header = fixture.files[prune_mod.WINDOWS_ASSET][:328]
+        corrupt_exe = fixture.dir / "corrupt-deflated.exe"
+        with zipfile.ZipFile(corrupt_exe, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("Discord.exe", b"A" * 2048)
+            archive.writestr("nyaacord-client.stamp", b"v1:" + b"b" * 64 + b"\n")
+        raw = bytearray(pe_header + corrupt_exe.read_bytes())
+        # Flip bytes inside the deflated payload so zlib raises zlib.error during verification.
+        raw[360] ^= 0xFF
+        raw[361] ^= 0xFF
+        corrupt_exe.write_bytes(bytes(raw))
+        self.assertFalse(prune_mod.is_bundled_windows_exe(corrupt_exe))
+
+        (fixture.dir / prune_mod.WINDOWS_ASSET).unlink()
+        with self.assertRaisesRegex(ValueError, "Local verified assets missing"):
+            prune_mod.prune_releases("v0.2.0", fixture.dir, execute=fixture.execute)
+        self.assertFalse(any("DELETE" in cmd for cmd in fixture.commands))
+
     def test_stops_if_deletion_does_not_land(self) -> None:
         fixture = PruneFixture(fault="not_deleted")
         self.addCleanup(fixture.cleanup)
@@ -256,6 +466,7 @@ class PruneReleasesTests(unittest.TestCase):
     def test_prunes_legacy_v022_asset_only_on_older_releases(self) -> None:
         old = make_release(10, "v0.2.2", appimage_asset="Nyaacord-x86_64.AppImage")
         newest = make_release(11, "v0.2.2.1", appimage_asset="NyaaCord-x86_64.AppImage")
+        old["assets"] = [a for a in old["assets"] if a["name"] != prune_mod.WINDOWS_ASSET]
         fixture = PruneFixture(keep_tag=newest["tag_name"])
         self.addCleanup(fixture.cleanup)
         fixture.rows = [old, newest]

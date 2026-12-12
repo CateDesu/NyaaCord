@@ -44,7 +44,7 @@ impl EventId {
 pub struct GatewayEntry {
    pub name: String,
    /// All registry table slots holding this event's `{name_ptr, name_len,
-   /// handler}` record. Android has one slot per event; desktop builds can
+   /// handler}` record. Desktop builds can
    /// emit duplicate copies of the static domain table across codegen units.
    pub slots: Vec<usize>,
    pub handler: usize,
@@ -53,7 +53,7 @@ pub struct GatewayEntry {
 /// The target's gateway registry, walked from [`SEED`].
 ///
 /// The walk crosses either a flat `{name_ptr, name_len, handler}` table
-/// (Android) or `libdiscord`'s 40-byte per-domain descriptor table (Desktop),
+/// or `libdiscord`'s 40-byte per-domain descriptor table (Desktop),
 /// plus any separate [`DOMAIN_SEED`] slice (`READY_SUPPLEMENTAL`, etc.).
 #[derive(Clone, Default)]
 pub struct GatewayRegistry {
@@ -114,7 +114,7 @@ impl GatewayRegistry {
 }
 
 /// Finds the primary event table(s) containing [`SEED`]. Supports both a
-/// single flat table (Android) and one or more per-domain descriptor tables
+/// single flat table and one or more per-domain descriptor tables
 /// (Desktop `libdiscord`).
 fn locate_primary(image: &Image<'_>) -> Result<Vec<GatewayEntry>, Error> {
    let mut seeds = table_entries(image, SEED, GATEWAY_HANDLER_FIELD);

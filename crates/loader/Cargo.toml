@@ -19,13 +19,6 @@ serde_json      = { workspace = true }
 libc    = { workspace = true }
 misstep = { workspace = true }
 
-[target.'cfg(target_os = "android")'.dependencies]
-android_logger = { workspace = true }
-zip            = { workspace = true }
-
-[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
-phoenix-runtime-mobile = { workspace = true }
-
 [target.'cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
 phoenix-runtime-desktop = { workspace = true }
 

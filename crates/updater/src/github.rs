@@ -270,7 +270,11 @@ fn select_windows_asset(release: &GitHubRelease) -> Result<&GitHubAsset, Error> 
    let exes: Vec<&GitHubAsset> = release
       .assets
       .iter()
-      .filter(|a| a.name.len() > 4 && a.name[a.name.len() - 4..].eq_ignore_ascii_case(".exe"))
+      .filter(|a| {
+         std::path::Path::new(&a.name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+      })
       .collect();
 
    if let Some(arch) = exes.iter().copied().find(|a| {
@@ -290,11 +294,11 @@ fn select_windows_asset(release: &GitHubRelease) -> Result<&GitHubAsset, Error> 
 }
 
 fn parse_asset_digest(digest: &str) -> Option<String> {
-   let trimmed = digest.trim();
-   if trimmed.len() <= 7 || !trimmed[..7].eq_ignore_ascii_case("sha256:") {
+   let (algorithm, value) = digest.trim().split_once(':')?;
+   if !algorithm.eq_ignore_ascii_case("sha256") {
       return None;
    }
-   sha256::normalize_hex(&trimmed[7..])
+   sha256::normalize_hex(value)
 }
 
 fn parse_sha256sums(contents: &str, asset_name: &str) -> Option<String> {
@@ -478,6 +482,7 @@ mod tests {
    fn parses_sha256sums_formats() {
       let hash = "a".repeat(64);
       let upper = "B".repeat(64);
+      assert_eq!(parse_asset_digest("未指定形式"), None);
       let text =
          format!("# comment\n{hash}  NyaaCord-x86_64.AppImage\n{upper} *./other.AppImage\n");
       assert_eq!(
@@ -620,7 +625,11 @@ mod tests {
          tag_name: "v0.2.0".to_owned(),
          draft: false,
          html_url: "https://github.com/CateDesu/NyaaCord/releases/tag/v0.2.0".to_owned(),
-         assets: vec![mk("NyaaCord-arm64.exe"), mk("NyaaCord-win-x64.exe")],
+         assets: vec![
+            mk("変更履歴"),
+            mk("NyaaCord-arm64.exe"),
+            mk("NyaaCord-win-x64.exe"),
+         ],
       };
       assert_eq!(
          select_asset_for(&fallback, TargetPlatform::WindowsExe)
