@@ -289,14 +289,6 @@ fn resolve_composer(
    }
 }
 
-/// Installs the inline detour on `ChatComposer::render` and locates the gift
-/// button branch during `prepare()`. Logs a warning and leaves features
-/// inactive if locators fail.
-#[allow(dead_code, reason = "entry point kept alongside install_resolved")]
-pub fn install(image: &Image<'static>) {
-   install_resolved(image, None, None, None);
-}
-
 /// Installs composer hooks, reusing pre-resolved GPUI, Composer, and gift RVAs
 /// when supplied by `prepare()`.
 pub fn install_resolved(
@@ -542,7 +534,6 @@ pub fn sync_buttons(buttons: Vec<ComposerButtonMeta>) {
    modal::force_redraw();
 }
 
-/// Sorts composer buttons deterministically by `(priority, id)`.
 fn sort_buttons(buttons: &mut [ComposerButtonMeta]) {
    buttons.sort_by_key(|btn| (btn.priority, btn.id));
 }
@@ -555,11 +546,8 @@ fn mana_icon_name(icon: &str) -> Option<String> {
    if trimmed.is_empty() {
       return None;
    }
-   let stripped = trimmed
-      .strip_prefix("res://")
-      .unwrap_or(trimmed)
-      .strip_prefix("icons/")
-      .unwrap_or_else(|| trimmed.strip_prefix("res://").unwrap_or(trimmed));
+   let stripped = trimmed.strip_prefix("res://").unwrap_or(trimmed);
+   let stripped = stripped.strip_prefix("icons/").unwrap_or(stripped);
    let stripped = stripped.strip_suffix(".svg").unwrap_or(stripped);
    let body = stripped
       .strip_prefix("ic_mana_")
@@ -1178,7 +1166,6 @@ mod tests {
       );
       assert_eq!(prepared[1].bg_hsla, None);
 
-      // Gift toggle state remains intact independently of button snapshots.
       let before_gift = is_gift_hidden();
       set_gift_hidden(!before_gift);
       assert_eq!(is_gift_hidden(), !before_gift);

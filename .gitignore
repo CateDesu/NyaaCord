@@ -40,7 +40,6 @@
 !scripts/*.py
 !scripts/*.sh
 !scripts/desktop.patch
-
 !scripts/bundle-plugins.ts
 
 !assets/

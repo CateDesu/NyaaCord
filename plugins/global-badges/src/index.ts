@@ -217,7 +217,7 @@ phoenix.discord.onResponse(
     const noBadges = res.status === 404;
     if (!noBadges && (res.status < 200 || res.status >= 300)) return;
     const userId = matchUserId(res.path);
-    if (!userId || userId === "@me") return;
+    if (!userId) return;
     const extra = badgesFor(userId);
     if (!extra.length) return;
     const data = noBadges ? {} : res.json<Record<string, unknown>>();

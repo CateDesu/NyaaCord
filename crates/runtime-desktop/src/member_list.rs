@@ -438,7 +438,6 @@ mod tests {
       let check = OnceLock::new();
       let target = 0x1122_3344_5566_7788;
 
-      // Missing sites leaves state untouched.
       let mut calls = 0usize;
       install_with(&img, None, &installed, &check, target, |_| {
          calls += 1;
@@ -448,7 +447,6 @@ mod tests {
       assert!(check.get().is_none());
       assert!(!*installed.lock().unwrap());
 
-      // Failed first swap publishes CHECK before swapping and allows identical retry.
       install_with(&img, Some(sites), &installed, &check, target, |words| {
          calls += 1;
          assert_eq!(check.get(), Some(&sites.incomplete_check));
@@ -459,7 +457,6 @@ mod tests {
       assert_eq!(check.get(), Some(&sites.incomplete_check));
       assert!(!*installed.lock().unwrap());
 
-      // A different helper image is refused once CHECK is locked.
       let (other_img, other_sites) = fixture_image(0x2000_0000);
       install_with(
          &other_img,
@@ -475,7 +472,6 @@ mod tests {
       assert_eq!(calls, 1);
       assert!(!*installed.lock().unwrap());
 
-      // Retrying the same image applies the batch once and ignores later calls.
       let mut applied = Vec::new();
       install_with(&img, Some(sites), &installed, &check, target, |words| {
          calls += 1;

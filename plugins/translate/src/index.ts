@@ -159,7 +159,6 @@ type Translatable = Pick<Phoenix.GatewayMessage, "id" | "channel_id" | "guild_id
 // replaces the note instead of translating it too.
 const originals = new Map<string, string>();
 
-/// Shows `note` in small text under `message`'s own text.
 const showUnder = (message: Translatable, original: string, note: string) => {
   originals.delete(message.id);
   originals.set(message.id, original);
@@ -172,8 +171,6 @@ const showUnder = (message: Translatable, original: string, note: string) => {
   });
 };
 
-/// Translates `message` and shows the result under it. With `quiet`, a message
-/// already in the target language is left as it is.
 const translateMessage = async (message: Translatable, quiet: boolean) => {
   const original = originals.get(message.id) ?? message.content ?? "";
   if (!original.trim()) return;

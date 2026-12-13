@@ -4,7 +4,7 @@
 //! Discord's own requests carry, `onRequest` filters and hooks, the requests
 //! whose responses `onResponse` hooks wait for, and a plugin request's URL and
 //! headers. A platform reads Discord's requests and responses, hands them to
-//! [`observe_request`], [`watch_response`], [`track_response`] and
+//! [`record_session_refs`], [`watch_response`], [`track_response`] and
 //! [`take_response`], and sends plugin requests through [`crate::Platform`].
 
 use std::{
@@ -313,38 +313,6 @@ pub fn record_session_refs<'a>(
    drop(session);
 }
 
-/// Keeps the base and session headers of one of Discord's own API requests.
-/// Never logs them.
-fn record_session(url: &str, headers: &[(String, String)]) {
-   record_session_refs(
-      url,
-      headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
-   );
-}
-
-/// Keeps the session of one of Discord's own API requests and runs matching
-/// `phoenix.discord.onRequest` hooks on it, filtered here so other requests
-/// never enter `QuickJS`. Session headers never reach JS.
-#[must_use]
-pub fn observe_request(
-   method: &str,
-   url: &str,
-   headers: &[(String, String)],
-   body: &[u8],
-) -> RequestAction {
-   record_session(url, headers);
-   let Some(path) = api_path(url) else {
-      return RequestAction::Pass;
-   };
-   // The query can hold search terms, so the trace keeps the path only.
-   crate::remote::record_http(method, path.split('?').next().unwrap_or(path), body.len());
-   let matched = matching_request_hooks(method, path);
-   if matched.is_empty() {
-      return RequestAction::Pass;
-   }
-   crate::intercept_request(&matched, method, path, body)
-}
-
 /// The `onResponse` hooks waiting for the response to `method url`, if any.
 #[must_use]
 pub fn watch_response(method: &str, url: &str) -> Option<InFlight> {
@@ -432,19 +400,6 @@ pub fn run_response_hooks_shared(
          log::warn!("discord onResponse: {method} {path} timed out, delivering original");
          (status, ResponseBody::Unchanged)
       })
-}
-
-/// Runs `in_flight`'s `onResponse` hooks on `body` and returns the status and
-/// body to deliver, the originals when they take longer than 4 seconds. Blocks.
-#[must_use]
-pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
-   let shared = Arc::new(body);
-   let (new_status, outcome) = run_response_hooks_shared(in_flight, status, Arc::clone(&shared));
-   let final_body = match outcome {
-      ResponseBody::Replaced(new_body) => new_body,
-      ResponseBody::Unchanged => Arc::try_unwrap(shared).unwrap_or_else(|arc| (*arc).clone()),
-   };
-   (new_status, final_body)
 }
 
 /// Locates the `payload_json` part inside a multipart/form-data request body

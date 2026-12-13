@@ -1474,12 +1474,10 @@ mod tests {
       fs::write(&target, b"v2-current").expect("write target");
       fs::write(&prev, b"v1-backup").expect("write prev");
 
-      // Missing staged file fails the target rename and leaves backup intact.
       assert!(replace_appimage_with_backup(&staged, &target, true).is_err());
       assert_eq!(fs::read(&target).expect("target intact"), b"v2-current");
       assert_eq!(fs::read(&prev).expect("backup intact"), b"v1-backup");
 
-      // A symlink backup is rejected before touching target.
       fs::write(&staged, b"v3-staged").expect("write staged");
       fs::remove_file(&prev).expect("remove prev");
       std::os::unix::fs::symlink(&target, &prev).expect("create symlink prev");

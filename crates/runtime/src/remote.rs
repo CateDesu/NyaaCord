@@ -348,11 +348,6 @@ pub fn set_flag(on: bool) {
    drop(state);
 }
 
-pub fn set_enabled(on: bool) {
-   set_flag(on);
-   ensure_started();
-}
-
 fn bound() -> Option<SocketAddr> {
    let state = *shell();
    match state {

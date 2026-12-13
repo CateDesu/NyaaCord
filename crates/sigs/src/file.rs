@@ -45,19 +45,10 @@ pub enum Machine {
    X86_64,
 }
 
-/// A `PT_LOAD` segment's place in the file.
-#[derive(Clone, Copy, Debug)]
-struct FileLoad {
-   vaddr: usize,
-   offset: usize,
-   size: usize,
-}
-
 pub struct ElfFile<'a> {
    /// Segments at their link addresses with `R_*_RELATIVE` relocations applied.
    pub image: Image<'a>,
    pub machine: Machine,
-   loads: Vec<FileLoad>,
 }
 
 impl<'a> ElfFile<'a> {
@@ -89,10 +80,8 @@ impl<'a> ElfFile<'a> {
 
       let header = Elf::parse(data).map_err(parse)?;
       let endian = header.endian().map_err(parse)?;
-      // ARM32 keeps its `R_ARM_RELATIVE` addends in place, so only the RELA
-      // targets need writing back. `relative` is the matching reloc type.
       let (machine, pointer_width, relative) = match header.e_machine(endian) {
-         elf::EM_X86_64 => (Machine::X86_64, 8, Some(elf::R_X86_64_RELATIVE.0)),
+         elf::EM_X86_64 => (Machine::X86_64, 8, elf::R_X86_64_RELATIVE.0),
          other => {
             return Err(FileError::Machine {
                path: path.to_owned(),
@@ -110,7 +99,6 @@ impl<'a> ElfFile<'a> {
          pdata: None,
          pointer_width,
       };
-      let mut loads = Vec::new();
       for segment in header.program_headers(endian, data).map_err(parse)? {
          let bytes = segment.data(endian, data).map_err(|()| truncated())?;
          let vaddr = usize::try_from(segment.p_vaddr(endian).into()).map_err(address)?;
@@ -124,11 +112,6 @@ impl<'a> ElfFile<'a> {
                   executable: flags.0 & elf::PF_X.0 != 0,
                   writable: flags.0 & elf::PF_W.0 != 0,
                });
-               loads.push(FileLoad {
-                  vaddr,
-                  offset: usize::try_from(segment.p_offset(endian).into()).map_err(address)?,
-                  size: bytes.len(),
-               });
             },
             elf::PT_NOTE if image.build_id.is_none() => image.build_id = BuildId::from_notes(bytes),
             elf::PT_GNU_EH_FRAME => image.eh_frame_hdr = Some(vaddr),
@@ -136,27 +119,10 @@ impl<'a> ElfFile<'a> {
          }
       }
 
-      if let Some(relative) = relative {
-         let sections = header.sections(endian, data).map_err(parse)?;
-         apply_relocations(path, endian, data, &sections, relative, &mut image.segments)?;
-      }
+      let sections = header.sections(endian, data).map_err(parse)?;
+      apply_relocations(path, endian, data, &sections, relative, &mut image.segments)?;
 
-      Ok(Self {
-         image,
-         machine,
-         loads,
-      })
-   }
-
-   /// Where the byte at link address `vaddr` sits in the file, when it has file
-   /// backing.
-   #[must_use]
-   pub fn file_offset(&self, vaddr: usize) -> Option<usize> {
-      self
-         .loads
-         .iter()
-         .find(|load| (load.vaddr..load.vaddr + load.size).contains(&vaddr))
-         .map(|load| vaddr - load.vaddr + load.offset)
+      Ok(Self { image, machine })
    }
 }
 
@@ -288,8 +254,7 @@ impl<'a> BinaryFile<'a> {
    }
 }
 
-/// A segment as loaded. Only segments with `.bss` or relocations get copied,
-/// which keeps the 100 MB host library from doubling in the site's wasm.
+/// A segment as loaded, borrowing when no `.bss` or relocations require a copy.
 fn mapped(bytes: &[u8], size: u64) -> Result<Cow<'_, [u8]>, TryFromIntError> {
    let length = usize::try_from(size)?;
    if length == bytes.len() {

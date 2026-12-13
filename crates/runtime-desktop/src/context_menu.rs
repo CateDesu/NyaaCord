@@ -345,7 +345,6 @@ pub fn install(image: &Image<'static>) {
    );
 }
 
-#[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn build_context_menu_detour(
    sret: *mut RawMenuVec,
    input: *const c_void,

@@ -186,7 +186,6 @@ int main(int n, char **a) {
         self.assertFalse(self.entry.is_symlink())
         self.assertTrue(self.entry.is_file())
 
-        # A failing publish restores a dangling symlink at an earlier destination.
         launcher = self.home / "sunbird"
         launcher.unlink()
         launcher.symlink_to("/nonexistent/stale-launcher")

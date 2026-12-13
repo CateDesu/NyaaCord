@@ -10,10 +10,6 @@ const SEED: &str = "MESSAGE_CREATE";
 /// `RESUMED`, etc.) whose slice sits separately from the main registry or
 /// domain table.
 const DOMAIN_SEED: &str = "READY_SUPPLEMENTAL";
-const STRIDE: usize = 3 * size_of::<usize>();
-/// Stride of a `libdiscord` domain reducer descriptor:
-/// `{domain_name_ptr, domain_name_len, domain_id, slice_ptr, slice_len}`.
-const DOMAIN_STRIDE: usize = 5 * size_of::<usize>();
 const MAX_NAME: usize = 64;
 
 #[derive(Debug, flub::Error)]
@@ -303,7 +299,5 @@ fn table_entries(image: &Image<'_>, key: &str, field: usize) -> Vec<(usize, usiz
          out.push((slot, code));
       }
    }
-   // Keep compile-time constants referenced on 64-bit targets.
-   let _ = (STRIDE, DOMAIN_STRIDE);
    out
 }

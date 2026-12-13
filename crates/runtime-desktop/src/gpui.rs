@@ -2,8 +2,8 @@
 //!
 //! Resolves `Discord.exe`'s own compiled GPUI (`Div`, `StyleRefinement`,
 //! `AnyElement`, `SharedString`) and Mana (`Switch`, `Button`, `TextBlock`,
-//! `ActionRow`) builders from unique string anchors during [`crate::prepare`] —
-//! no hardcoded addresses and no webview overlay. All controls render natively
+//! `ActionRow`) builders from unique string anchors during [`crate::prepare`],
+//! with no hardcoded addresses or webview overlay. All controls render natively
 //! inside Discord's GPUI render tree with category tabs, rounded bordered
 //! cards, collapsible plugin settings dropdowns, and native select dropdowns.
 
@@ -264,10 +264,6 @@ unsafe impl Send for GpuiSymbols {}
 unsafe impl Sync for GpuiSymbols {}
 
 static SYMBOLS: OnceLock<GpuiSymbols> = OnceLock::new();
-
-// ---------------------------------------------------------------------------
-// Interactive UI state (tabs, filters, collapsible dropdowns, open selects)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -787,10 +783,6 @@ impl Style {
       }
    }
 }
-
-// ---------------------------------------------------------------------------
-// Native GPUI / Mana Layout & Styling Helpers
-// ---------------------------------------------------------------------------
 
 struct Builder {
    sym: &'static GpuiSymbols,
@@ -1374,10 +1366,6 @@ pub fn wrap_with_accessories(
    true
 }
 
-// ---------------------------------------------------------------------------
-// NyaaCord settings page
-// ---------------------------------------------------------------------------
-
 const DESKTOP_FULL: &[&str] = &[
    "silent-typing",
    "message-latency",
@@ -1430,7 +1418,6 @@ impl DesktopCompat {
          Self::Full => None,
          // Warm amber
          Self::Partial => Some(([0.10, 0.85, 0.52, 0.14], [0.11, 0.92, 0.72, 1.0])),
-         // Soft violet/purple — distinct from neutral buttons and red Remove
          // Soft sky blue
          Self::Unverified => Some(([0.58, 0.78, 0.60, 0.14], [0.58, 0.88, 0.80, 1.0])),
       }
@@ -1464,7 +1451,6 @@ pub fn render_sunbird_page(sret: *mut RawAnyElement) -> bool {
 
    let mut root = b.v_stack(16.0);
 
-   // 1. Header + Category Tab Bar
    let summary = format!(
       "v{} · {enabled_count}/{} plugins active · Ctrl+Shift+I for DevTools",
       update::app_version(),
@@ -1507,7 +1493,6 @@ pub fn render_sunbird_page(sret: *mut RawAnyElement) -> bool {
    root = b.push_div(root, tab_bar);
    root = b.push_div(root, b.divider());
 
-   // 2. Active Category Content
    match tab {
       Tab::Plugins => {
          root = render_plugins_tab(
@@ -1554,7 +1539,6 @@ fn render_plugins_tab(
    expanded: &HashSet<String>,
    open_select: Option<&(String, String)>,
 ) -> RawDiv {
-   // Filter pills + Reload All toolbar
    let filt_var = |f: PluginFilter| {
       if filter == f {
          BtnVariant::Primary
@@ -1754,7 +1738,6 @@ fn render_plugins_tab(
       };
       card = b.push_div(card, footer);
 
-      // Collapsible per-plugin settings dropdown drawer
       if has_settings && is_open {
          card = b.push_div(card, b.divider());
          let mut drawer = b.card(10.0, 12.0, 6.0, 0.14);
@@ -2096,7 +2079,6 @@ fn render_catalog_tab(
 }
 
 fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
-   // Card 1: Discord & Developer controls
    let mut dev_card = b.card(12.0, 16.0, 8.0, 0.20);
    dev_card = b.push_div(
       dev_card,
@@ -2136,7 +2118,6 @@ fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
    );
    root = b.push_div(root, dev_card);
 
-   // Card 2: Updates
    let mut upd_card = b.card(10.0, 16.0, 8.0, 0.20);
    for (idx, row) in updates_card_state().into_iter().enumerate() {
       if idx > 0 {

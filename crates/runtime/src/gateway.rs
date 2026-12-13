@@ -351,7 +351,6 @@ unsafe extern "C" fn detour(
       return result;
    };
    HANDLING.set(Some(handling));
-   let original_data = data;
    let before = if has_before {
       run_js(state, |engine| engine.before(id, name, data)).unwrap_or(Before::Keep)
    } else {
@@ -374,55 +373,12 @@ unsafe extern "C" fn detour(
          (call(&replaced), json.as_str())
       },
    };
-   if let (Before::Replace(json), "MESSAGE_CREATE" | "MESSAGE_UPDATE") = (&before, name) {
-      remember_original(original_data, json);
-   }
    if gateway.hooks.has_after(id.index()) {
       run_js(state, |engine| engine.after(id, name, data, result.is_ok()));
    }
    HANDLING.set(None);
    notify(&result, Some(data));
    result
-}
-
-#[derive(serde::Deserialize)]
-struct Posted<'a> {
-   #[serde(borrow)]
-   content: Option<std::borrow::Cow<'a, str>>,
-}
-
-/// Tells the platform a message's text from before and after the plugin
-/// hooks, when they changed it. Text a hook emptied is left out: the edit box
-/// is empty whenever nothing is typed, so restoring from `""` would refill it
-/// after every send.
-fn remember_original(before: &str, after: &str) {
-   if before == after {
-      return;
-   }
-   let Some(platform) = crate::platform() else {
-      return;
-   };
-   if !before.contains("\"content\"") || !after.contains("\"content\"") {
-      return;
-   }
-   let Ok(Posted {
-      content: Some(shown),
-   }) = serde_json::from_str::<Posted<'_>>(after)
-   else {
-      return;
-   };
-   if shown.trim().is_empty() {
-      return;
-   }
-   let Ok(Posted {
-      content: Some(original),
-   }) = serde_json::from_str::<Posted<'_>>(before)
-   else {
-      return;
-   };
-   if original != shown {
-      platform.rewritten(original.into_owned(), shown.into_owned());
-   }
 }
 
 /// # Safety

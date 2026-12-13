@@ -4,7 +4,7 @@
 //! Hooks Discord's window root render (`modal-layer-scrim` ->
 //! `WindowRoot::render`) and composes Discord's own
 //! `mana_html::hosted::modal::Modal`, `TextInput`, and `TextArea` natively on
-//! top of the active window — no Win32 popup windows and no `WebView2`
+//! top of the active window, with no Win32 popup windows or `WebView2`
 //! overlays.
 
 use std::{
@@ -48,10 +48,6 @@ const COL_COMMENT: u32 = 0xFF8B_949E;
 const COL_MUTED: u32 = 0xFF94_9BA4;
 const COL_ERROR: u32 = 0xFFFF_7B72;
 const COL_OK: u32 = 0xFF7E_E787;
-
-// ---------------------------------------------------------------------------
-// Public Modal Specs
-// ---------------------------------------------------------------------------
 
 /// A clickable action button inside a native GPUI page modal
 /// (`phoenix.ui.openPage`).
@@ -275,10 +271,6 @@ enum Snapshot {
    CodeEditor(CodeEditorModal),
    InstallUrl(InstallUrlModal),
 }
-
-// ---------------------------------------------------------------------------
-// ABI Mirrors & Resolved Discord Symbols
-// ---------------------------------------------------------------------------
 
 type RawModal = Scratch<{ layout::SCRATCH_CAP }>;
 type RawTextInput = Scratch<{ layout::SCRATCH_CAP }>;
@@ -525,10 +517,6 @@ fn lookup_modal_action(id: u64) -> Option<(u64, ModalAction)> {
    Some((current, actions.1.get(id)?.clone()))
 }
 
-// ---------------------------------------------------------------------------
-// Vtables for Modal on_close (3 args), Modal Buttons (4 args), & update_entity
-// ---------------------------------------------------------------------------
-
 static MODAL_CLOSE_VTBL: RcFnVtbl = RcFnVtbl {
    drop_in_place: ptr::null(),
    size: size_of::<u64>(),
@@ -729,8 +717,8 @@ unsafe extern "C" fn set_value_trampoline(
    });
 }
 
-/// `Modal::on_close` invokes `Fn::call(&self, window, cx)` — 3 arguments, no
-/// click event argument.
+/// `Modal::on_close` invokes `Fn::call(&self, window, cx)` with 3 arguments
+/// and no click event argument.
 unsafe extern "C" fn modal_close_callback(
    self_ptr: *const u64,
    _window: *mut c_void,
@@ -743,8 +731,8 @@ unsafe extern "C" fn modal_close_callback(
    }
 }
 
-/// Mana `Button::on_click` invokes `Fn::call(&self, event, window, app)` — 4
-/// arguments, giving us a live `*mut App` for reading native `FieldState`s.
+/// Mana `Button::on_click` invokes `Fn::call(&self, event, window, app)` with
+/// 4 arguments, giving us a live `*mut App` for reading native `FieldState`s.
 unsafe extern "C" fn modal_button_callback(
    self_ptr: *const u64,
    _event: *const c_void,
@@ -854,10 +842,6 @@ fn submit_install_url(app: *mut c_void, owner: u64) {
       );
    }
 }
-
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
 
 fn prepare_code_lines(text: &str, monospace: bool, do_highlight: bool) -> Vec<PreparedCodeLine> {
    let is_json = do_highlight && highlight::looks_like_json(text);
@@ -1206,10 +1190,6 @@ pub fn force_redraw() {
    Os::force_redraw(WINDOW_VAL_OFFSET.load(Ordering::Acquire));
 }
 
-// ---------------------------------------------------------------------------
-// Installation (`crate::prepare`)
-// ---------------------------------------------------------------------------
-
 /// Locates Discord's native `Modal`, `Div::id`, `TextInput`/`TextArea`, and
 /// window root render, then hooks `WindowRoot::render`.
 #[expect(clippy::too_many_lines, reason = "one symbol table per located group")]
@@ -1359,10 +1339,6 @@ fn install_settings_layer(image: &Image<'static>, pro: desktop::Prologue) {
       Err(err) => log::warn!("desktop modal: Settings layer hook failed: {err}"),
    }
 }
-
-// ---------------------------------------------------------------------------
-// Native FieldState Helpers (GPUI Main Thread Only)
-// ---------------------------------------------------------------------------
 
 /// Lazily initializes a single-line or multi-line `Entity<FieldState>` on the
 /// GPUI main thread and writes its static placeholder.
@@ -1544,10 +1520,6 @@ fn editor_widget(
       Some(any.assume_init())
    }
 }
-
-// ---------------------------------------------------------------------------
-// Workspace::render_overlays Detour & Native Modal Builder
-// ---------------------------------------------------------------------------
 
 unsafe extern "C" fn overlay_render_detour(
    sret: *mut RawVecAny,
@@ -2115,7 +2087,6 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    let mut body_div = body_opt?;
    let close_rc = gpui::alloc_rc_u64(modal_id)?;
 
-   // Build `mana_html::hosted::modal::Modal`.
    let at = &msym.layout;
    let title_ss = SharedString::from_str(&title);
    let mut m = RawModal::zeroed();
@@ -2145,8 +2116,6 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       any.assume_init()
    };
 
-   // Build full-window scrim overlay (`position: absolute; inset: 0; flex;
-   // center; bg rgba(0,0,0,0.68)`).
    let mut scrim = gpui::raw_div()?;
    gpui::style_div(&mut scrim, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);

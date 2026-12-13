@@ -290,7 +290,6 @@ dependencies = [
 name = "phoenix-runtime-desktop"
 version = "0.2.6"
 dependencies = [
- "flub",
  "libc",
  "log",
  "phoenix-hook",

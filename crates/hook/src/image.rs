@@ -584,8 +584,8 @@ pub fn cache_maps() -> MapsCacheGuard {
 }
 
 /// Clears the cached `/proc/self/maps` ranges.
-#[cfg(all(unix, not(target_vendor = "apple")))]
-pub fn clear_maps_cache() {
+#[cfg(all(test, unix, not(target_vendor = "apple")))]
+fn clear_maps_cache() {
    *MAPS_CACHE
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner) = None;

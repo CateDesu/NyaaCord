@@ -6578,7 +6578,7 @@ mod tests {
          refs: vec![(0x20u64 << 32) | 0x10, (0x40u64 << 32) | 0x30],
       };
       // Inverted (empty) range must not panic.
-      #[allow(clippy::reversed_empty_ranges, reason = "explicitly tests empty range")]
+      #[expect(clippy::reversed_empty_ranges, reason = "explicitly tests empty range")]
       let empty = 0x1050..=0x1010;
       assert_eq!(idx.range(empty), Vec::<(usize, usize)>::new());
       assert_eq!(idx.range(0x0..=0x0FFF), Vec::<(usize, usize)>::new());

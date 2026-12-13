@@ -128,11 +128,9 @@ const STANDARD_METHODS: [&str; 10] = [
    "OPTIONS", "GET", "POST", "PUT", "DELETE", "HEAD", "TRACE", "CONNECT", "PATCH", "QUERY",
 ];
 
-// ---------------------------------------------------------------------------
 // ABI mirror of Desktop Phoenix's `libdiscord/crates/http` transport types
 // (verified against Windows x86_64 `Discord.exe`). These are Rust layouts, so
 // the same rustc and crates lay them out alike on Linux x86_64.
-// ---------------------------------------------------------------------------
 
 #[repr(C)]
 struct RawVec {
@@ -326,10 +324,6 @@ struct Installed {
 
 static INSTALLED: OnceLock<Installed> = OnceLock::new();
 
-// ---------------------------------------------------------------------------
-// Allocator-isolated `bytes::Bytes` vtable for replaced request bodies.
-// ---------------------------------------------------------------------------
-
 static OWNED_BYTES_VTABLE: RawBytesVtable = RawBytesVtable {
    clone: owned_bytes_clone,
    to_vec: owned_bytes_to_vec,
@@ -425,10 +419,6 @@ unsafe fn replace_bytes(target: &mut RawBytes, replacement: RawBytes) {
    // SAFETY: the old handle and its vtable are live and this consumes it.
    unsafe { ((*old.vtable).drop)(old.data.into_inner(), old.ptr, old.len) };
 }
-
-// ---------------------------------------------------------------------------
-// Vtable installation & detours
-// ---------------------------------------------------------------------------
 
 /// Locates Desktop Phoenix's `ReqwestTransport` and `SendFuture` vtable slots
 /// and installs request/response interception.
@@ -1915,10 +1905,6 @@ unsafe fn replace_host_vec(
    vec.ptr = new_ptr;
    vec.len = new_len;
 }
-
-// ---------------------------------------------------------------------------
-// High-level session capture, hook dispatch & `phoenix.discord.*` transport
-// ---------------------------------------------------------------------------
 
 /// Extracts the channel id from a send-message API path such as
 /// `/channels/123456789/messages` (ignoring any query string).

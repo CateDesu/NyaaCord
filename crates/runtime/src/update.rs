@@ -1,6 +1,5 @@
 //! Tells the user when the site ships a newer loader or plugin bundles that
-//! differ from the installed ones. The site publishes both in `version.json`
-//! (`web/tools/bundle-plugins.ts`).
+//! differ from the installed ones. The site publishes both in `version.json`.
 //!
 //! Plugin updates download each changed `plugins/<name>.js`, verify its CRC-32
 //! against `version.json` and hot-reload it. A loader update is the platform's
@@ -20,12 +19,7 @@ use crate::Notice;
 pub const VERSION: &str = env!("PHOENIX_VERSION");
 /// This application build's release version (`NYAACORD_VERSION` in `build.rs`).
 pub const APP_VERSION: &str = env!("NYAACORD_VERSION");
-pub const SITE: &str = "https://sunbird.tools/";
 pub const ASSETS: &str = "https://assets.sunbird.tools/";
-
-/// Where `bundle-plugins.ts` reads the version from the loader the site ships.
-#[used]
-static MARKER: &str = concat!("phoenix-version:", env!("PHOENIX_VERSION"), ";");
 
 #[derive(serde::Deserialize)]
 struct Site {
@@ -552,8 +546,6 @@ pub fn apply() {
          crate::toast("NyaaCord is up to date");
          return;
       };
-      // The site's plugins are built against its loader and can call API this
-      // one lacks, so with a loader update they wait in `plugins.next/` for it.
       if let Some(version) = &update.loader
          && let Some(platform) = crate::platform()
       {
@@ -601,9 +593,6 @@ pub fn apply() {
          drop_resolved_plugins(&resolved_plugins);
       }
 
-      // A failed plugin used to go unreported whenever the loader update below
-      // still had to run, since only `update.loader.is_none()` printed it.
-      // The slot is released either way, and the failure keeps its line.
       if failed.is_empty() {
          drop(slot);
       } else {

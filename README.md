@@ -36,19 +36,19 @@ On Windows, download and run `NyaaCord-x86_64.exe`. It extracts itself and Disco
 **Windows executable (`NyaaCord-x86_64.exe`)**
 
 - Discord Phoenix Windows x86-64 stable 2.0.101321
-- Self-contained launcher, updater, and tray icon in one static-CRT executable
-- NyaaCord native runtime `phoenix.dll`
+- Self-contained launcher, updater, and app icon in one static-CRT executable
+- NyaaCord native runtime `phoenix.dll` with native plugin settings and one tray by default
 - Same 16 bundled default desktop plugins (`libplm.plugins.so`)
 
 The desktop packages use the same 16 TypeScript plugins in `plugins/*/src/index.ts`. Each plugin declares the permissions it needs in its banner. See the [desktop plugin API](https://github.com/sunbird-tools/sunbird/blob/635b57c973bbc1cc0122b0184b2c209019bac8d2/crates/runtime/phoenix.d.ts).
 
 Silent Typing hides your local typing dots and blocks outgoing typing requests. The request filter stays active if the local hook is unavailable.
 
-Favorite Media adds Discord’s favorite star to still images, inline videos and video posters. Turn it off in plugin settings to keep Discord’s default stars.
+Favorite Media adds Discord’s favorite star to still images, inline videos and video posters. Turn it off in **Settings → Sunbird → Plugins** to keep Discord’s default stars.
 
 ## Updates
 
-NyaaCord checks `CateDesu/NyaaCord` GitHub Releases automatically on startup and supports manual updates in **Settings → Sunbird → Updater** and on the command line.
+Installed Linux and Windows launchers check `CateDesu/NyaaCord` GitHub Releases automatically on startup, while the standalone AppImage checks on startup when `NYAACORD_AUTO_UPDATE=1` is set. Both platforms support manual updates in **Settings → Sunbird → Updater** and on the command line.
 
 ```sh
 ./NyaaCord-x86_64.AppImage --check-update
@@ -56,7 +56,7 @@ NyaaCord checks `CateDesu/NyaaCord` GitHub Releases automatically on startup and
 ./NyaaCord-x86_64.AppImage --rollback
 ```
 
-Updates replace the entire AppImage so the client, launcher, runtime, and default plugins always stay on the same version. Your Discord data, NyaaCord settings, and installed plugins stay untouched. Before replacing the AppImage, the updater saves a `.previous` backup and rolls back automatically if an update fails to start. Older superseded GitHub Releases are automatically pruned when a new stable release is published while keeping their git tags.
+Updates replace the whole package so the client, launcher, runtime, and default plugins always stay on the same version. Your Discord data, NyaaCord settings, and installed plugins stay untouched. Before replacing the package, the updater saves a `.previous` backup on both platforms. The installed Linux launcher also rolls back automatically if a new version exits early with an error after startup. Older superseded GitHub Releases are automatically pruned when a new stable release is published while keeping their git tags.
 
 The native settings tab keeps the **Sunbird** label.
 
@@ -97,7 +97,7 @@ Cross-compile the self-contained Windows x86-64 executable from Linux.
 ./scripts/build-windows.sh
 ```
 
-Output goes to `dist/NyaaCord-x86_64.exe` along with `dist/NyaaCord-x86_64.exe.sha256` and `dist/SHA256SUMS.txt`. Pass `--no-client` for a thin launcher-only build, or manage an existing install via CLI options (`--install-only`, `--check-update`, `--update`, `--rollback`, `--uninstall`).
+Output goes to `dist/NyaaCord-x86_64.exe` along with `dist/NyaaCord-x86_64.exe.sha256` and `dist/SHA256SUMS.txt`. Run `./scripts/build-windows.sh --no-client` for a thin launcher-only build. `NyaaCord-x86_64.exe` supports `--install-only`, `--check-update`, `--update`, `--rollback`, and `--uninstall`.
 
 Run these checks from the program root.
 

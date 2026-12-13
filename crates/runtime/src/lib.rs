@@ -385,14 +385,6 @@ pub fn set_remote_shell_flag(enabled: bool) {
    remote::set_flag(enabled);
 }
 
-/// Turns the localhost debug shell on or off and remembers the choice.
-pub fn set_remote_shell_enabled(enabled: bool) {
-   remote::set_enabled(enabled);
-   if let Some(engine) = engine() {
-      engine.save_choices();
-   }
-}
-
 /// Runs `code` in the plugin runtime's global scope, logs it, and returns its
 /// formatted result or error.
 pub fn evaluate_capture(code: &str) -> Result<String, String> {
@@ -845,7 +837,6 @@ pub fn start_hooked(
    let state = STATE.get().expect("STATE was set above");
 
    let first_run = !state.choices_path().exists();
-   platform.before_plugins(&state.home);
    let plugins = js::load_plugins(state, bundled)?;
    remote::ensure_started();
    platform.started(first_run, &plugins);

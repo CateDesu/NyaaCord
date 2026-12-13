@@ -1038,7 +1038,6 @@ mod tests {
          assert_eq!(fs::read(previous_path(&target)).expect("read prev"), v1);
       }
 
-      // Lock releases cleanly on drop and can be re-acquired.
       let _relock = UpdateLock::acquire(&dir).expect("re-acquire lock");
       let _ = fs::remove_dir_all(&dir);
    }

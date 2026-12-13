@@ -9,9 +9,7 @@ param(
    [string]$HotReload,
    [string]$Eval,
    [switch]$Logs,
-   [switch]$Ops,
    [switch]$Events,
-   [switch]$Tree,
    [switch]$Clear,
    [switch]$Sigscan,
    [Parameter(Position = 0)]
@@ -54,7 +52,6 @@ function Invoke-DebugPost([string]$Path, [string]$Body = "", [string]$ContentTyp
    Invoke-RestMethod -Uri "http://127.0.0.1:4242$Path" -Method Post -Body $Body -ContentType $ContentType -Headers (Get-DebugHeaders)
 }
 
-# Fast host unit tests
 if ($Test) {
    Push-Location $RepoRoot
    try {
@@ -66,7 +63,6 @@ if ($Test) {
    }
 }
 
-# Remote debug shell commands
 if ($Clear) {
    Invoke-DebugPost "/clear" | ConvertTo-Json -Depth 4
    exit 0
@@ -92,23 +88,12 @@ if ($Eval) {
    Invoke-DebugPost "/eval" $Eval
    exit 0
 }
-if ($Ops) {
-   $q = if ($Arg) { "?match=$([uri]::EscapeDataString($Arg))" } else { "" }
-   Invoke-DebugGet "/ops$q" | ConvertTo-Json -Depth 12
-   exit 0
-}
 if ($Events) {
    $q = if ($Arg) { "?match=$([uri]::EscapeDataString($Arg))" } else { "" }
    Invoke-DebugGet "/events$q" | ConvertTo-Json -Depth 12
    exit 0
 }
-if ($Tree) {
-   $p = if ($Arg) { "/tree/$Arg" } else { "/tree" }
-   Invoke-DebugGet $p | ConvertTo-Json -Depth 16
-   exit 0
-}
 
-# Sub-second plugin hot-reload via Remote Debug Shell
 if ($HotReload) {
    $entry = Join-Path $RepoRoot "plugins\$HotReload\src\index.ts"
    if (-not (Test-Path $entry)) { throw "Plugin entry not found: $entry" }
@@ -134,8 +119,6 @@ if ($HotReload) {
    exit 0
 }
 
-# Desktop Phoenix: build the loader and injector, copy plugins to its home and
-# restart Discord through the injector.
 if (-not $Desktop) { throw "Use -Desktop to build or select a command such as -Test." }
 Push-Location $RepoRoot
 try {

@@ -39,15 +39,6 @@ fn response_object_from_text<'js>(
    Ok(object)
 }
 
-/// `{status, ok, text(), json()}`, a subset of the web's `Response`.
-pub fn response_object<'js>(
-   ctx: &Ctx<'js>,
-   response: &fetch::Response,
-) -> rquickjs::Result<Object<'js>> {
-   let text = String::from_utf8_lossy(&response.body).into_owned();
-   response_object_from_text(ctx, response.status, text)
-}
-
 /// Moves an owned response body into `{status, ok, text(), json()}` without
 /// cloning valid UTF-8 bytes or duplicating storage between `text()` and `json()`.
 pub(super) fn response_object_owned<'js>(

@@ -127,7 +127,6 @@ const applyTargets = (targets: EmbedTarget[], entries: ReadonlyMap<string, Repla
   return changed;
 };
 
-// Rewrites YouTube embeds in place and reports whether any changed.
 const apply = async (embeds: Phoenix.Embed[] | undefined) => {
   if (!replaceTitles && !replaceThumbnails) return false;
   const targets: EmbedTarget[] = [];

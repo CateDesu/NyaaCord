@@ -67,7 +67,6 @@ pub fn install(image: &Image<'static>) {
    log::info!("desktop typing: hooked typing-start at {target:#x}");
 }
 
-/// Enables or disables local typing-start suppression.
 pub fn suppress(on: bool) {
    SUPPRESSED.store(on, Ordering::Release);
 }

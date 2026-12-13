@@ -185,7 +185,6 @@ fn compare_prerelease(a: &[PreIdent], b: &[PreIdent]) -> Ordering {
    }
 }
 
-/// Parses a release version tag.
 #[must_use]
 pub fn parse(raw: &str) -> Option<Version> {
    Version::parse(raw)
@@ -202,7 +201,6 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
    Version::parse(current).is_none_or(|cur| cand > cur)
 }
 
-/// Strips a leading `v` or `V` and surrounding whitespace.
 #[must_use]
 pub fn normalize(v: &str) -> String {
    let trimmed = v.trim();

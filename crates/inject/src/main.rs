@@ -248,7 +248,7 @@ fn parse_args<I>(iter: I) -> misstep::Result<CliOptions>
 where
    I: IntoIterator<Item = OsString>,
 {
-   let mut args = iter.into_iter().peekable();
+   let mut args = iter.into_iter();
    let mut quiet = false;
    let mut no_runtime = false;
    let mut target_exe: Option<PathBuf> = None;
@@ -1914,13 +1914,7 @@ fn open_validated_overlay(exe_path: &Path) -> misstep::Result<Option<ValidatedOv
 
 /// Validates a PE-overlay client archive without modifying `<home>` or
 /// decompressing the client files.
-#[cfg_attr(
-   not(test),
-   allow(
-      dead_code,
-      reason = "bundled client stamp validator used in tests"
-   )
-)]
+#[cfg(test)]
 fn validate_bundled_client_with(
    exe_path: &Path,
    expect_bundle: bool,
@@ -1928,10 +1922,7 @@ fn validate_bundled_client_with(
    Ok(open_validated_overlay_with(exe_path, expect_bundle)?.map(|overlay| overlay.stamp))
 }
 
-#[cfg_attr(
-   not(any(windows, test)),
-   allow(dead_code, reason = "client sync options used on Windows and in tests")
-)]
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct ClientSyncOptions {
    expect_bundle: bool,
@@ -2213,10 +2204,7 @@ fn begin_client_sync_with_overlay(
 }
 
 /// Validates `exe_path` once, acquires `UpdateLock`, and begins a client-sync transaction.
-#[cfg_attr(
-   not(test),
-   allow(dead_code, reason = "convenience wrapper used in tests")
-)]
+#[cfg(test)]
 fn begin_client_sync(
    exe_path: &Path,
    home: &Path,
@@ -3954,7 +3942,6 @@ mod tests {
       std::fs::create_dir_all(&root).expect("create root");
       let home = root.join("home");
 
-      // Valid thin PE32+ returns Ok(None) when not expecting a bundle, Err when expecting one.
       let thin_exe = root.join("thin.exe");
       std::fs::write(&thin_exe, build_fake_pe64(None, &[])).expect("write thin exe");
       assert_eq!(
@@ -3963,7 +3950,6 @@ mod tests {
       );
       assert!(sync_commit(&thin_exe, &home, true, false).is_err());
 
-      // Valid PE32+ with Authenticode certificate table only is treated as thin.
       let signed_thin = root.join("signed-thin.exe");
       std::fs::write(&signed_thin, build_fake_pe64(Some(&[0xAA_u8; 32]), &[]))
          .expect("write signed thin exe");
@@ -3972,14 +3958,12 @@ mod tests {
          None
       );
 
-      // Corrupt trailing overlay bytes must fail even when expect_bundle is false.
       let corrupt_exe = root.join("corrupt-overlay.exe");
       std::fs::write(&corrupt_exe, build_fake_pe64(None, b"not-a-valid-zip"))
          .expect("write corrupt overlay");
       assert!(sync_commit(&corrupt_exe, &home, false, false).is_err());
       assert!(sync_commit(&corrupt_exe, &home, true, false).is_err());
 
-      // ZIP overlay without nyaacord-client.stamp must fail.
       let missing_stamp = root.join("missing-stamp.exe");
       std::fs::write(
          &missing_stamp,
@@ -3988,7 +3972,6 @@ mod tests {
       .expect("write missing stamp bundle");
       assert!(sync_commit(&missing_stamp, &home, false, false).is_err());
 
-      // ZIP overlay with oversized (>128 B) or non-hex stamp must fail.
       let big_stamp = format!("v1:{}", "a".repeat(200));
       let oversized_exe = root.join("oversized-stamp.exe");
       std::fs::write(
@@ -4012,7 +3995,6 @@ mod tests {
       .expect("write bad stamp bundle");
       assert!(sync_commit(&bad_stamp_exe, &home, false, false).is_err());
 
-      // Mismatched manifest stamp (valid hex format, wrong digest) must fail.
       let wrong_stamp = format!("v1:{}\n", "f".repeat(64));
       let wrong_stamp_exe = root.join("wrong-stamp.exe");
       std::fs::write(
@@ -4034,7 +4016,6 @@ mod tests {
       std::fs::create_dir_all(&root).expect("create root");
       let home = root.join("home");
 
-      // Bundled PE with Deflate overlay extracts nested files and writes stamp.
       let exe_v1 = root.join("bundle-v1.exe");
       let (payload_v1, stamp_one) = build_pe_with_zip(&[
          (CLIENT_EXE_NAME, b"discord-bin-v1"),
@@ -4069,7 +4050,6 @@ mod tests {
          stamp_one
       );
 
-      // Matching stamp skips re-extraction, leaving marker file untouched.
       let marker = home.join("app").join("keep.marker");
       std::fs::write(&marker, b"kept").expect("write marker");
       let second = sync_commit(&exe_v1, &home, true, true)
@@ -4078,7 +4058,6 @@ mod tests {
       assert_eq!(second, extracted);
       assert!(marker.is_file());
 
-      // Changed stamp replaces the app directory cleanly.
       let exe_v2 = root.join("bundle-v2.exe");
       let (payload_v2, stamp_two) = build_pe_with_zip(&[(CLIENT_EXE_NAME, b"discord-bin-v2")]);
       std::fs::write(&exe_v2, payload_v2).expect("write v2 bundle");
@@ -4098,7 +4077,6 @@ mod tests {
          stamp_two
       );
 
-      // Zip-slip path is rejected before replacing anything.
       let evil_exe = root.join("evil.exe");
       let evil_stamp = format!("v1:{}\n", "e".repeat(64));
       let evil_payload = build_pe_with_raw_zip(&[
@@ -4133,7 +4111,6 @@ mod tests {
       std::fs::write(&good_exe, &good_bytes).expect("write good exe");
       sync_commit(&good_exe, &home, true, true).expect("initial sync");
 
-      // Corrupt one compressed byte inside ThirdPartyNotices.html while keeping headers and stamp valid.
       let mut tampered = good_bytes;
       let flip_offset = {
          let mut archive =
@@ -4149,9 +4126,7 @@ mod tests {
       let tampered_exe = root.join("tampered.exe");
       std::fs::write(&tampered_exe, &tampered).expect("write tampered exe");
 
-      // Even though app/client-stamp.txt matches, verify_payload_if_skipped rejects the corrupt stream.
       assert!(sync_commit(&tampered_exe, &home, true, true).is_err());
-      // Explicit-target skip path with verify_payload_if_skipped also rejects it.
       let skip_res = begin_client_sync(
          &tampered_exe,
          &home,
@@ -4180,7 +4155,6 @@ mod tests {
       let (bytes_v1, stamp_v1) = build_pe_with_zip(&[(CLIENT_EXE_NAME, b"discord-v1")]);
       std::fs::write(&exe_v1, bytes_v1).expect("write v1");
 
-      // Uncommitted fresh install removes the newly created app dir on drop.
       {
          let tx = begin_client_sync(
             &exe_v1,
@@ -4197,14 +4171,12 @@ mod tests {
       }
       assert!(!home.join(CLIENT_DIR_NAME).exists());
 
-      // Commit v1 cleanly.
       sync_commit(&exe_v1, &home, true, true).expect("commit v1");
       assert_eq!(
          std::fs::read(home.join(CLIENT_DIR_NAME).join(CLIENT_EXE_NAME)).expect("read v1"),
          b"discord-v1"
       );
 
-      // Begin v2, then simulate install_self failing by dropping tx without commit().
       let exe_v2 = root.join("v2.exe");
       let (bytes_v2, _) = build_pe_with_zip(&[(CLIENT_EXE_NAME, b"discord-v2")]);
       std::fs::write(&exe_v2, bytes_v2).expect("write v2");
@@ -4226,7 +4198,6 @@ mod tests {
          drop(tx);
       }
 
-      // app/Discord.exe and app/client-stamp.txt must be restored back to v1.
       assert_eq!(
          std::fs::read(home.join(CLIENT_DIR_NAME).join(CLIENT_EXE_NAME)).expect("restored v1"),
          b"discord-v1"
@@ -4289,7 +4260,6 @@ mod tests {
       let discord = home.join(CLIENT_DIR_NAME).join(CLIENT_EXE_NAME);
       let stamp_file = home.join(CLIENT_DIR_NAME).join(CLIENT_STAMP_FILE);
 
-      // Fresh install failure removes newly created launcher, plugins, and app dir.
       {
          let mut tx = begin_full_sync(&exe_v1, &home).expect("begin fresh v1");
          tx.copy_file(&exe_v1, &launcher)
@@ -4315,7 +4285,6 @@ mod tests {
       assert_eq!(std::fs::read(dll.join("keep")).unwrap(), b"user data");
       std::fs::remove_dir_all(&dll).unwrap();
 
-      // Commit complete v1 installation and snapshot all v1 digests.
       {
          let mut tx = begin_full_sync(&exe_v1, &home).expect("begin v1");
          tx.copy_file(&exe_v1, &launcher)
@@ -4334,7 +4303,6 @@ mod tests {
          .map(|path| phoenix_updater::sha256::sha256_file(path).expect("v1 sha"))
          .collect();
 
-      // Upgrade app, launcher, plugins, and version to v2, then fail on phoenix.dll.
       {
          let mut tx = begin_full_sync(&exe_v2, &home).expect("begin v2");
          tx.copy_file(&exe_v2, &launcher).expect("stage v2 launcher");
@@ -4356,7 +4324,6 @@ mod tests {
          );
       }
 
-      // Every v1 file and the bundled client must be restored identically with no leftovers.
       for (path, expected) in tracked.iter().zip(&v1_hashes) {
          let actual = phoenix_updater::sha256::sha256_file(path).expect("restored sha");
          assert_eq!(&actual, expected, "mismatch for {}", path.display());
@@ -4385,7 +4352,6 @@ mod tests {
       let saved_dll = home.join("phoenix.dll.saved.old");
       std::fs::write(&saved_dll, b"personal DLL").unwrap();
 
-      // Missing app dir recovers the sorted-last usable app.*.old backup.
       let old_a = home.join("app.1.1.0.old");
       let old_b = home.join("app.1.2.0.old");
       std::fs::create_dir_all(&old_a).expect("mkdir old_a");
@@ -4410,7 +4376,6 @@ mod tests {
       );
       assert_eq!(std::fs::read(&saved_dll).unwrap(), b"personal DLL");
 
-      // When app is unusable (exists without Discord.exe), a failed sync preserves app.*.old.
       let broken_app = home.join(CLIENT_DIR_NAME);
       std::fs::remove_dir_all(&broken_app).expect("remove app");
       std::fs::create_dir_all(&broken_app).expect("create empty broken app");
@@ -4438,7 +4403,6 @@ mod tests {
       let stamp = format!("v1:{}", "a".repeat(64));
       let stamp_line = format!("{stamp}\n");
 
-      // Thin PE32+ passes when not expecting a bundle and fails when expecting one.
       let thin = root.join("thin.exe");
       std::fs::write(&thin, build_fake_pe64(None, &[])).expect("write thin");
       assert_eq!(
@@ -4447,12 +4411,10 @@ mod tests {
       );
       assert!(validate_bundled_client_with(&thin, true).is_err());
 
-      // Corrupt trailing overlay fails.
       let corrupt = root.join("corrupt.exe");
       std::fs::write(&corrupt, build_fake_pe64(None, b"garbage")).expect("write corrupt");
       assert!(validate_bundled_client_with(&corrupt, false).is_err());
 
-      // Missing Discord.exe fails.
       let no_discord = root.join("no-discord.exe");
       std::fs::write(
          &no_discord,
@@ -4464,7 +4426,6 @@ mod tests {
       .expect("write no-discord");
       assert!(validate_bundled_client_with(&no_discord, true).is_err());
 
-      // Zip-slip path fails.
       let slip = root.join("slip.exe");
       std::fs::write(
          &slip,
@@ -4477,7 +4438,6 @@ mod tests {
       .expect("write slip");
       assert!(validate_bundled_client_with(&slip, true).is_err());
 
-      // Valid bundle returns the normalized stamp.
       let good = root.join("good.exe");
       let (good_bytes, good_stamp) = build_pe_with_zip(&[(CLIENT_EXE_NAME, b"discord")]);
       std::fs::write(&good, good_bytes).expect("write good");
@@ -4560,7 +4520,6 @@ mod tests {
          "unexpected error: {err}"
       );
 
-      // Unknown or unparseable installed version on a different binary fails closed.
       for bad_ver in [None, Some(""), Some("bad-ver")] {
          let mut called_handoff = false;
          let mut called_update = false;
@@ -4587,7 +4546,6 @@ mod tests {
          );
       }
 
-      // Successful handoff returns Ok(true) without calling auto_update.
       let handed = run_installed_action(
          "0.2.1",
          Some("0.2.2"),
@@ -4599,7 +4557,6 @@ mod tests {
       .expect("successful handoff");
       assert!(handed);
 
-      // Newer or equal running binary runs auto_update with the higher version.
       let mut checked_ver = String::new();
       let updated = run_installed_action(
          "0.2.2",
@@ -4619,7 +4576,6 @@ mod tests {
 
    #[test]
    fn plans_manual_update_and_force_decisions() {
-      // Non-force --update against a different existing target always compares the target's version.
       assert_eq!(
          plan_manual_update("0.2.1", true, false, Some("0.2.2"), false),
          ManualUpdatePrecheck::CheckVersion("0.2.2".to_owned())
@@ -4636,7 +4592,6 @@ mod tests {
          plan_manual_update("0.2.1", true, false, Some("0.2.1"), false),
          ManualUpdatePrecheck::CheckVersion("0.2.1".to_owned())
       );
-      // Missing or unparseable target version fails closed unless --force is set.
       assert_eq!(
          plan_manual_update("0.2.1", true, false, None, false),
          ManualUpdatePrecheck::UnknownTarget
@@ -4670,7 +4625,6 @@ mod tests {
          ManualUpdatePrecheck::CheckVersion("dev".to_owned())
       );
 
-      // Under UpdateLock, an already-current target skips replacement (preserving .previous) unless --force.
       assert_eq!(
          decide_locked_manual_update("0.2.1", true, false, Some("0.2.2"), "0.2.2", false),
          LockedUpdateAction::UpToDate("0.2.2".to_owned())
@@ -4717,7 +4671,6 @@ mod tests {
       let legacy = legacy_discord_exe_in(&local);
       let custom = root.join("custom").join("Discord.exe");
 
-      // Default resolution matches both standard install locations.
       assert_eq!(
          discord_match_paths(&bundled, &local, false),
          vec![bundled.clone(), legacy.clone()]
@@ -4731,7 +4684,6 @@ mod tests {
          vec![custom.clone()]
       );
 
-      // Explicit target overrides restrict matching to that exact executable only.
       assert_eq!(discord_match_paths(&bundled, &local, true), vec![bundled]);
       assert_eq!(discord_match_paths(&legacy, &local, true), vec![legacy]);
       assert_eq!(discord_match_paths(&custom, &local, true), vec![custom]);
@@ -4748,7 +4700,6 @@ mod tests {
       let bundled = root.join("bundled-Discord.exe");
       std::fs::write(&bundled, b"bundled").expect("write bundled");
 
-      // Override flag wins first.
       assert_eq!(
          resolve_discord_exe_with(
             Some(PathBuf::from("override.exe")),
@@ -4758,7 +4709,6 @@ mod tests {
          ),
          PathBuf::from("override.exe")
       );
-      // Env var beats bundled and installed.
       assert_eq!(
          resolve_discord_exe_with(
             None,
@@ -4768,12 +4718,10 @@ mod tests {
          ),
          PathBuf::from("env.exe")
       );
-      // Bundled exe wins when present and no overrides exist.
       assert_eq!(
          resolve_discord_exe_with(None, None, Some(bundled), &local),
          root.join("bundled-Discord.exe")
       );
-      // Empty env string falls back to installed bundled client.
       assert_eq!(
          resolve_discord_exe_with(None, Some(OsString::new()), None, &local),
          installed
@@ -4906,17 +4854,14 @@ mod tests {
          plugins_sha256: &plugins_v1_sha,
       };
 
-      // Initial install writes files and stamp without hashing missing files.
       let (changed, hashes) = run_asset_sync_with_counter(&home, &assets_v1);
       assert!(changed);
       assert_eq!(hashes, 0);
 
-      // Warm startup matches version.txt + size + mtime + stamp with zero file hashes.
       let (changed, hashes) = run_asset_sync_with_counter(&home, &assets_v1);
       assert!(!changed);
       assert_eq!(hashes, 0);
 
-      // Missing phoenix.dll is replaced immediately without hashing.
       let dll_path = home.join("phoenix.dll");
       std::fs::remove_file(&dll_path).expect("remove dll");
       let (changed, hashes) = run_asset_sync_with_counter(&home, &assets_v1);
@@ -4924,14 +4869,12 @@ mod tests {
       assert_eq!(hashes, 0);
       assert_eq!(std::fs::read(&dll_path).expect("restored dll"), dll_v1);
 
-      // Size-mismatched phoenix.dll is replaced immediately without hashing.
       std::fs::write(&dll_path, b"short").expect("write wrong-size dll");
       let (changed, hashes) = run_asset_sync_with_counter(&home, &assets_v1);
       assert!(changed);
       assert_eq!(hashes, 0);
       assert_eq!(std::fs::read(&dll_path).expect("replaced dll"), dll_v1);
 
-      // Same-size tampered phoenix.dll with drifted mtime triggers hash check and replacement.
       let tampered = b"TAMPERED-dll-payload!!";
       assert_eq!(tampered.len(), dll_v1.len());
       std::fs::write(&dll_path, tampered).expect("write tampered dll");
@@ -4988,12 +4931,10 @@ mod tests {
       assert_eq!(hashes, 2);
       assert_eq!(std::fs::read(home.join("phoenix.dll")).expect("dll v2"), dll_v2);
 
-      // Subsequent launch hits the warm fast path with zero hashes.
       let (changed, hashes) = run_asset_sync_with_counter(&home, &assets_v2);
       assert!(!changed);
       assert_eq!(hashes, 0);
 
-      // Uncommitted upgrade transaction rolls back both phoenix.dll and .assets-stamp.json.
       let dll_v3 = b"phoenix-dll-payload-v3";
       let dll_v3_sha = sha256_bytes(dll_v3);
       let assets_v3 = EmbeddedAssets {

@@ -99,9 +99,6 @@ impl<L: Log> Log for Tee<L> {
          }
          lines.push_back(line);
       }
-      if let Some(platform) = crate::platform() {
-         platform.logged(record.target());
-      }
    }
 
    fn flush(&self) {

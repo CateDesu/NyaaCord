@@ -841,7 +841,6 @@ struct.pack_into("<I", data, checksum_off, new_checksum)
 with open(path, "wb") as fh:
     fh.write(data)
 
-# Read back from disk and verify metadata, certificate clearing, and checksum.
 verify = open(path, "rb").read()
 v_cs_off, v_dd_off, v_num_dd, v_sections, _ = parse_pe_layout(verify)
 if v_num_dd > 4:

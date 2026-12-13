@@ -80,21 +80,12 @@ pub trait Platform: Sync {
    ) {
    }
 
-   /// A plugin hook changed the text of a message from `original` to `shown`.
-   fn rewritten(&self, _original: String, _shown: String) {}
-
-   /// Runs before the plugins load, with phoenix's home directory.
-   fn before_plugins(&self, _home: &Path) {}
-
    /// Runs once the plugins loaded. `first_run` is true when the user had no
    /// saved choices yet.
    fn started(&self, first_run: bool, plugins: &[String]);
 
    /// Redraws the settings pages, after what they show changed.
    fn refresh(&self);
-
-   /// A line was logged by the module `target`.
-   fn logged(&self, _target: &str) {}
 
    fn toast(&self, message: &str);
 

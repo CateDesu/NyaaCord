@@ -13,7 +13,7 @@
 //! 4. After calling the original renderer, if any plugin returned accessory
 //!    lines or a tint for `message_id`, wrap the rendered `AnyElement` in a
 //!    native GPUI `Div` with colored text lines underneath and an optional
-//!    tinted left accent bar — without ever modifying `message.content`.
+//!    tinted left accent bar, without ever modifying `message.content`.
 
 use std::{
    collections::{HashMap, HashSet},
@@ -491,19 +491,11 @@ const fn argb_to_rgba(argb: u32) -> u32 {
    ((argb & 0x00FF_FFFF) << 8) | a
 }
 
-// ---------------------------------------------------------------------------
-// GPUI Repaint Trigger
-// ---------------------------------------------------------------------------
-
 /// Requests an immediate GPUI re-render on all visible Discord windows so
 /// updated message accessories appear right away.
 pub fn invalidate_discord_windows() {
    crate::modal::force_redraw();
 }
-
-// ---------------------------------------------------------------------------
-// Anchor Locator & Inline Hook
-// ---------------------------------------------------------------------------
 
 /// Locates and hooks Discord's GPUI `MessageRow::render` during
 /// [`crate::prepare`].
@@ -639,7 +631,6 @@ unsafe extern "C" fn build_body_detour(
    }
 }
 
-#[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn render_row_detour(
    sret: *mut RawAnyElement,
    row: *const c_void,
@@ -695,10 +686,6 @@ unsafe extern "C" fn render_row_detour(
    });
    out
 }
-
-// ---------------------------------------------------------------------------
-// Same-Client Optimistic Delete Hook
-// ---------------------------------------------------------------------------
 
 /// Locates and hooks Desktop Phoenix's same-client optimistic message delete
 /// (`Store::delete_message`), so deleting a message from this client respects

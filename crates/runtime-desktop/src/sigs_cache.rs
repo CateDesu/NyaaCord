@@ -42,7 +42,6 @@ pub fn default_cache_path() -> PathBuf {
    cache_path(&default_home())
 }
 
-/// Cache file path inside `home`.
 #[must_use]
 pub fn cache_path(home: &Path) -> PathBuf {
    home.join("sigs-cache.bin")
@@ -1907,23 +1906,19 @@ mod tests {
       let img = synthetic_image(base, id);
       let blob = capture(&img, &synthetic_sigs(base)).expect("capture");
 
-      // Truncated at various lengths.
       assert!(decode(&img, &[]).is_none());
       assert!(decode(&img, &blob[..HEADER_LEN - 1]).is_none());
       assert!(decode(&img, &blob[..blob.len() - 1]).is_none());
 
-      // Flipped payload byte breaks integrity hash.
       let mut corrupted = blob.clone();
       let last = corrupted.len() - 1;
       corrupted[last] ^= 0x01;
       assert!(decode(&img, &corrupted).is_none());
 
-      // Schema version mismatch.
       let mut wrong_ver = blob;
       wrong_ver[8..12].copy_from_slice(&(SIGS_CACHE_SCHEMA_VERSION + 1).to_le_bytes());
       assert!(decode(&img, &wrong_ver).is_none());
 
-      // Missing file returns None.
       let missing = temp_cache_file("does-not-exist");
       assert!(load(&img, &missing).is_none());
    }

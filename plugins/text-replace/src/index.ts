@@ -6,7 +6,6 @@
 const KEY = "rules";
 
 interface Rule {
-   find: string;
    replace: string;
    regex: RegExp | null;
    error: string | null;
@@ -24,10 +23,10 @@ function compile(find: string, replace: string): Rule {
    const source = form ? form[1] : escape(find);
    const flags = form ? form[2] : "g";
    try {
-      return { find, replace, regex: new RegExp(source, flags), error: null };
+      return { replace, regex: new RegExp(source, flags), error: null };
    } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      return { find, replace, regex: null, error: message };
+      return { replace, regex: null, error: message };
    }
 }
 

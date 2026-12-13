@@ -310,8 +310,7 @@ fn take_pending<'js>(shared: &RefCell<Option<Pending<'js>>>) -> Option<Pending<'
 }
 
 /// Chains matching `onResponse` hooks sequentially, supporting both synchronous
-/// and Promise-returning handlers without blocking Phoenix's `wasm-guest`
-/// thread.
+/// and Promise-returning handlers without blocking Discord's HTTP threads.
 fn run_response_chain<'js>(ctx: &Ctx<'js>, mut pending: Pending<'js>) {
    while !pending.remaining.is_empty() {
       let hook_id = pending.remaining.remove(0);

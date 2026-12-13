@@ -507,8 +507,6 @@ const rewriteRequest = (req: Phoenix.InterceptedRequest): Phoenix.RequestHookRes
 phoenix.discord.onRequest({ method: "POST", pathPrefix: "/channels/", pathSuffix: "/messages" }, rewriteRequest);
 phoenix.discord.onRequest({ method: "PATCH", pathPrefix: "/channels/", pathIncludes: "/messages/" }, rewriteRequest);
 
-// --- Incoming rendering: turn fake Nitro emojis, stickers, and GIFs into real ones ---
-
 const CODE_SPLIT = /(```[\s\S]*?```|`[^`\n]+`)/g;
 // `[label](url)` or a bare url (not inside `<...>`, `(...)` or `[...]`) to a CDN asset.
 const cdnLinks = (path: string, exts: string) => {

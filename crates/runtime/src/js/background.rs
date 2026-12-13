@@ -411,15 +411,6 @@ fn schedule_in_pool<'js>(
    Ok(promise)
 }
 
-/// Runs network or general blocking `work` on the bounded background pool and
-/// returns a promise it settles.
-pub fn in_background<'js>(
-   ctx: &Ctx<'js>,
-   work: impl FnOnce() -> Settlement + Send + 'static,
-) -> rquickjs::Result<rquickjs::Promise<'js>> {
-   schedule_in_pool(ctx, None, network_pool(), work)
-}
-
 /// Drops the job's JS continuation if its plugin unloads before it finishes.
 pub fn in_background_for<'js>(
    ctx: &Ctx<'js>,
