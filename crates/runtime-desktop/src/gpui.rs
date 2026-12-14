@@ -485,6 +485,42 @@ unsafe fn switch_callback(
    });
 }
 
+fn confirm_removal(name: &str) {
+   use crate::modal::ChoiceOption;
+
+   let choice = crate::modal::ask(
+      format!("Remove the installed copy of {name}?"),
+      None,
+      vec![
+         ChoiceOption {
+            label: "Cancel".to_owned(),
+            danger: false,
+         },
+         ChoiceOption {
+            label: "Remove".to_owned(),
+            danger: true,
+         },
+      ],
+      Duration::from_secs(600),
+   );
+   if choice != 1 {
+      return;
+   }
+   let result = match phoenix_runtime::uninstall(name) {
+      Ok(phoenix_runtime::Removed::Restored) => format!("Restored bundled {name}"),
+      Ok(phoenix_runtime::Removed::Removed) => format!("Removed {name}"),
+      Err(err) => {
+         log::warn!("nyaacord settings: uninstall {name}: {err}");
+         phoenix_ui_desktop::toast(&format!("Could not remove {name}: {err}"));
+         return;
+      },
+   };
+   invalidate_plugins_cache();
+   log::info!("nyaacord settings: {result}");
+   phoenix_ui_desktop::toast(&result);
+   crate::modal::force_redraw();
+}
+
 #[expect(clippy::too_many_lines, reason = "one arm per callback kind")]
 unsafe extern "C" fn button_callback(
    self_ptr: *const u64,
@@ -593,23 +629,8 @@ unsafe extern "C" fn button_callback(
                }
             });
          },
-         Action::UninstallPlugin(name) => match phoenix_runtime::uninstall(&name) {
-            Ok(phoenix_runtime::Removed::Restored) => {
-               invalidate_plugins_cache();
-               log::info!("nyaacord settings: restored bundled {name}");
-               phoenix_ui_desktop::toast(&format!("Restored bundled {name}"));
-               crate::modal::force_redraw();
-            },
-            Ok(phoenix_runtime::Removed::Removed) => {
-               invalidate_plugins_cache();
-               log::info!("nyaacord settings: removed {name}");
-               phoenix_ui_desktop::toast(&format!("Removed {name}"));
-               crate::modal::force_redraw();
-            },
-            Err(err) => {
-               log::warn!("nyaacord settings: uninstall {name}: {err}");
-               phoenix_ui_desktop::toast(&format!("Remove failed: {err}"));
-            },
+         Action::UninstallPlugin(name) => {
+            std::thread::spawn(move || confirm_removal(&name));
          },
          Action::PressButton { plugin, key } => {
             phoenix_runtime::press(&plugin, &key);
@@ -1719,7 +1740,7 @@ fn render_plugins_tab(
             BtnSize::Small,
             Action::UninstallPlugin(plugin.name.clone()),
          );
-      } else if !plugin.enabled && plugin.installed {
+      } else if plugin.installed {
          buttons = b.push_button(
             buttons,
             &format!("sunbird-remove-{}", plugin.name),

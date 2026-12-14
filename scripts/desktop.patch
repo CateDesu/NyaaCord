@@ -2503,3 +2503,174 @@
 +      );
 +   }
 +}
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -712,7 +712,6 @@
+ /// Runs a pressed button's or element's action. `window` and `app` are the
+ /// live GPUI handles from the callback; actions that do not open a page or
+ /// touch GPUI pass null for both.
+-#[expect(clippy::too_many_lines, reason = "one arm per action")]
+ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
+    let _ = std::panic::catch_unwind(move || {
+       match action {
+@@ -796,11 +795,7 @@
+                }
+             });
+          },
+-         Action::UninstallPlugin(name) => {
+-            if let Err(err) = phoenix_runtime::uninstall(&name) {
+-               log::warn!("sunbird settings: uninstall {name}: {err}");
+-            }
+-         },
++         Action::UninstallPlugin(name) => plugin_page::confirm_removal(name),
+          Action::ImportThemeFile => themes::import_file(),
+          Action::ImportThemeUrl => themes::import_url(),
+          Action::DeleteTheme(file) => themes::delete(file),
+--- a/crates/runtime-desktop/src/gpui/plugins.rs
++++ b/crates/runtime-desktop/src/gpui/plugins.rs
+@@ -170,6 +170,16 @@
+    if let Some(icon) = b.icon_button(svg, fallback, Action::OpenPlugin(plugin.name.clone())) {
+       controls = b.push_div(controls, icon);
+    }
++   if plugin.installed {
++      controls = b.push_button(
++         controls,
++         &format!("sunbird-plugin-remove-{}", plugin.name),
++         "Remove",
++         BtnVariant::Critical,
++         BtnSize::Small,
++         Action::UninstallPlugin(plugin.name.clone()),
++      );
++   }
+    // A plugin this platform cannot run has nothing to switch.
+    if plugin.state.supported() {
+       controls = b.push_div(
+--- a/crates/runtime-desktop/src/gpui/plugin_page.rs
++++ b/crates/runtime-desktop/src/gpui/plugin_page.rs
+@@ -177,7 +177,6 @@
+    about.join("\n")
+ }
+ 
+-/// Edit Code, then Reload while the plugin runs, or Remove while it is off.
+ fn page_actions(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalButton> {
+    let mut actions = Vec::new();
+    // A wasm plugin has no JS source to edit.
+@@ -199,28 +198,66 @@
+          refresh(&owned);
+       }));
+    }
+-   if !plugin.state.is_on() && plugin.installed {
++   if plugin.installed {
+       let owned = plugin.name.clone();
+       actions.push(ModalButton {
+          label:    "Remove".to_owned(),
+          danger:   true,
+          primary:  false,
+-         on_press: Arc::new(move || {
+-            // Removing a plugin does not touch the GPUI window or app context.
+-            run(
+-               Action::UninstallPlugin(owned.clone()),
+-               ptr::null_mut(),
+-               ptr::null_mut(),
+-            );
+-            if let Some(id) = page_id(&owned) {
+-               crate::modal::close_page(id);
+-            }
+-         }),
++         on_press: Arc::new(move || confirm_removal(owned.clone())),
+       });
+    }
+    actions
+ }
+ 
++pub(super) fn confirm_removal(name: String) {
++   use crate::modal::ChoiceOption;
++
++   let page = page_id(&name);
++   std::thread::spawn(move || {
++      let message = if phoenix_runtime::bundled(&name).is_some() {
++         "This deletes the installed copy and restores the bundled plugin."
++      } else {
++         "This deletes the installed plugin file."
++      };
++      let choice = crate::modal::ask(
++         format!("Remove {name}?"),
++         Some(ModalSection::Text {
++            title: None,
++            text:  message.to_owned(),
++         }),
++         vec![
++            ChoiceOption {
++               label:  "Cancel".to_owned(),
++               danger: false,
++            },
++            ChoiceOption {
++               label:  "Remove".to_owned(),
++               danger: true,
++            },
++         ],
++         std::time::Duration::from_secs(600),
++      );
++      if choice != 1 {
++         return;
++      }
++      let result = match phoenix_runtime::uninstall(&name) {
++         Ok(phoenix_runtime::Uninstalled::Removed) => format!("Removed {name}"),
++         Ok(phoenix_runtime::Uninstalled::RestoredBundled) => format!("Restored bundled {name}"),
++         Err(err) => {
++            log::warn!("sunbird settings: uninstall {name}: {err}");
++            phoenix_ui_desktop::toast(&format!("Could not remove {name}: {err}"));
++            return;
++         },
++      };
++      if let Some(id) = page {
++         crate::modal::close_page(id);
++      }
++      crate::settings::refresh();
++      phoenix_ui_desktop::toast(&result);
++   });
++}
++
+ /// One setting on a plugin's modal. Each change shows the page again.
+ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSection {
+    let title = |shown: Option<&str>| {
+@@ -428,3 +465,39 @@
+       options,
+    }
+ }
++
++#[cfg(test)]
++mod tests {
++   use phoenix_runtime::{PluginInfo, PluginState};
++
++   #[test]
++   fn remove_is_available_only_for_installed_copies_in_every_state() {
++      for state in [
++         PluginState::On,
++         PluginState::Off,
++         PluginState::Failed("error".to_owned()),
++         PluginState::Unsupported { requested: true },
++      ] {
++         let mut plugin = PluginInfo {
++            name: "example".to_owned(),
++            state,
++            installed: true,
++            header: phoenix_runtime::Header::default(),
++            settings: Vec::new(),
++            permissions: Vec::new(),
++         };
++         for installed in [true, false] {
++            plugin.installed = installed;
++            let actions = super::page_actions(&plugin);
++            assert_eq!(
++               actions.iter().any(|a| a.label == "Remove" && a.danger),
++               installed
++            );
++            assert_eq!(
++               actions.iter().any(|a| a.label == "Reload"),
++               installed && plugin.state.is_on()
++            );
++         }
++      }
++   }
++}

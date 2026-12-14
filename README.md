@@ -46,6 +46,8 @@ Silent Typing hides your local typing dots and blocks outgoing typing requests. 
 
 Favorite Media adds Discord’s favorite star to still images, inline videos and video posters. Turn it off in **Settings → Sunbird → Plugins** to keep Discord’s default stars.
 
+To uninstall a plugin you added, open **Settings → Sunbird → Plugins**, select **Remove** on its card and confirm. You can leave it enabled. If you replaced a bundled plugin, removing your copy restores the bundled version.
+
 ## Updates
 
 Installed Linux and Windows launchers check `CateDesu/NyaaCord` GitHub Releases automatically on startup, while the standalone AppImage checks on startup when `NYAACORD_AUTO_UPDATE=1` is set. Both platforms support manual updates in **Settings → Sunbird → Updater** and on the command line.
