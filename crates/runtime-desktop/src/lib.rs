@@ -337,7 +337,7 @@ impl Platform for Desktop {
       });
       phoenix_ui_desktop::notify(
          "NyaaCord ready",
-         Some("Open Sunbird in User Settings for plugins, or press Ctrl+Shift+I for DevTools"),
+         Some("Open Plugins in User Settings, or press Ctrl+Shift+I for NyaaCord DevTools"),
       );
       phoenix_runtime::update::check();
    }
@@ -362,7 +362,7 @@ impl Platform for Desktop {
                parts.push(format!("plugins: {}", update.plugins.join(", ")));
             }
             let body = if parts.is_empty() {
-               "Open Settings -> Sunbird".to_owned()
+               "Open Settings -> Plugins".to_owned()
             } else {
                parts.join(" · ")
             };

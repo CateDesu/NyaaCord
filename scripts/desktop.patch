@@ -108,6 +108,19 @@
  pub const SITE: &str = "https://sunbird.tools/";
  /// The stable channel's assets. Every channel's URL is built from this by
  /// [`Channel::assets`]; use [`assets`] for the running install's.
+@@ -384,10 +386,10 @@
+             .map_err(|e| e.to_string());
+       }
+       if self.registry.names.contains(name) {
+-         return Err(format!("{name} is incompatible with this Sunbird build"));
++         return Err(format!("{name} is incompatible with this NyaaCord build"));
+       }
+       if outdated(&self.loader) {
+-         return Err(format!("update Sunbird to {} first", self.loader));
++         return Err(format!("update NyaaCord to {} first", self.loader));
+       }
+       if let Some(&crc) = self.wasm_plugins.get(name) {
+          download_component(name, Some(crc)).map(crate::Code::Wasm)
 @@ -671,6 +673,9 @@
  /// Asks the site what this install lacks, and remembers it for [`found`].
  /// `None` means up to date.
@@ -118,6 +131,15 @@
     let site = Site::fetch()?;
     let kept = crate::platform()
        .and_then(<dyn crate::Platform>::discord_build)
+@@ -812,7 +817,7 @@
+          let newer = min.as_deref().is_some_and(outdated);
+          if newer {
+             log::info!(
+-               "{name}'s update needs Sunbird {min:?}, held back on this development build"
++               "{name}'s update needs NyaaCord {min:?}, held back on this development build"
+             );
+          }
+          newer
 @@ -964,8 +969,8 @@
              let (line, toast) = loader_updates().development_note().map_or_else(
                 || {
@@ -138,6 +160,24 @@
           return;
        };
        // The site's plugins are built against its loader and can call API this
+@@ -1020,7 +1025,7 @@
+             return;
+          }
+          let msg = format!(
+-            "Sunbird {version} is available, {}.",
++            "NyaaCord {version} is available, {}.",
+             platform.loader_update_hint()
+          );
+          slot.finish(Some(msg.clone()));
+@@ -1167,7 +1172,7 @@
+       && let Some(min) = crate::Header::from(source.as_str()).min_sunbird
+       && outdated(&min)
+    {
+-      return Err(format!("needs Sunbird {min}, update Sunbird first"));
++      return Err(format!("needs NyaaCord {min}, update NyaaCord first"));
+    }
+    let adds = vet(name, &fetched)?;
+    if !adds.is_empty() && !allow(&adds) {
 --- /dev/null
 +++ b/crates/runtime/src/update/package.rs
 @@ -0,0 +1,65 @@
@@ -231,6 +271,15 @@
           developer_mode:     false,
           channel:            Channel::Stable,
        }
+@@ -196,7 +196,7 @@
+ pub fn save_or_report() {
+    if let Err(err) = save() {
+       log::warn!("launcher.conf: {err}");
+-      phoenix_ui_desktop::toast(&format!("Could not save Sunbird's startup settings: {err}"));
++      phoenix_ui_desktop::toast(&format!("Could not save NyaaCord's startup settings: {err}"));
+    }
+ }
+ 
 @@ -212,11 +212,11 @@
        assert_eq!(LauncherConfig::parse(""), LauncherConfig::default());
        let defaults = LauncherConfig::default();
@@ -247,6 +296,115 @@
        );
 --- a/crates/runtime-desktop/src/recovery.rs
 +++ b/crates/runtime-desktop/src/recovery.rs
+@@ -31,7 +31,7 @@
+ 
+ use crate::managed;
+ 
+-const TITLE: &str = "Sunbird - Patch Error";
++const TITLE: &str = "NyaaCord - Patch Error";
+ 
+ static RUNNING: AtomicBool = AtomicBool::new(false);
+ 
+@@ -65,16 +65,16 @@
+       alert(
+          TITLE,
+          &format!(
+-            "Sunbird {VERSION} could not patch this Discord build:\n\n{failed}\n\nThis is a \
+-             development build{from}, which Sunbird does not update. Build a newer one, or start \
+-             Discord through the installed Sunbird launcher."
++            "NyaaCord {VERSION} could not patch this Discord build:\n\n{failed}\n\nThis is a \
++             development build{from}, which NyaaCord does not update. Build a newer one, or start \
++             Discord through the installed NyaaCord launcher."
+          ),
+       );
+       return;
+    }
+    let asked = format!(
+-      "Sunbird {VERSION} could not patch this Discord build:\n\n{failed}\n\nDiscord most likely \
+-       updated before Sunbird did. Check for a Sunbird update and install it now?"
++      "NyaaCord {VERSION} could not patch this Discord build:\n\n{failed}\n\nDiscord most likely \
++       updated before NyaaCord did. Check for a NyaaCord update and install it now?"
+    );
+    if !confirm(TITLE, &asked) {
+       log::info!("recovery: update declined");
+@@ -86,7 +86,7 @@
+          alert(
+             TITLE,
+             &format!(
+-               "The update check failed: {err}\n\nTry again later from the Sunbird tray menu."
++               "The update check failed: {err}\n\nTry again later from the NyaaCord tray menu."
+             ),
+          );
+          return;
+@@ -97,8 +97,8 @@
+       alert(
+          TITLE,
+          &format!(
+-            "Sunbird {VERSION} is already the latest release. Discord likely updated before a \
+-             Sunbird build for it shipped.\n\nUntil one does, start Sunbird in access-gate-only \
++            "NyaaCord {VERSION} is already the latest release. Discord likely updated before a \
++             NyaaCord build for it shipped.\n\nUntil one does, start NyaaCord in access-gate-only \
+              mode (--gate-only) to use Discord without plugins, or wait for an update."
+          ),
+       );
+@@ -108,7 +108,7 @@
+       log::error!("recovery: {err}");
+       alert(
+          TITLE,
+-         &format!("Installing Sunbird {version} failed: {err}"),
++         &format!("Installing NyaaCord {version} failed: {err}"),
+       );
+       return;
+    }
+@@ -122,13 +122,13 @@
+    // An old Windows launcher ignores `--wait-pid` and would find this
+    // Discord still running.
+    refresh_launcher();
+-   log::info!("recovery: installed Sunbird {version}, restarting");
++   log::info!("recovery: installed NyaaCord {version}, restarting");
+    if let Err(err) = restart() {
+       alert(
+          TITLE,
+          &format!(
+-            "Sunbird updated to {version}, but Discord could not be restarted ({err}). Quit \
+-             Discord and open Sunbird again."
++            "NyaaCord updated to {version}, but Discord could not be restarted ({err}). Quit \
++             Discord and open NyaaCord again."
+          ),
+       );
+    }
+@@ -137,7 +137,7 @@
+ /// Spawns the launcher to start Discord again once this process exits, then
+ /// exits. Returns only when it could not.
+ pub fn restart() -> Result<(), String> {
+-   let launcher = phoenix_ui_desktop::launcher().ok_or("the Sunbird launcher is not installed")?;
++   let launcher = phoenix_ui_desktop::launcher().ok_or("the NyaaCord launcher is not installed")?;
+    spawn_after_exit(&launcher, std::process::id())
+       .map_err(|err| format!("{}: {err}", launcher.display()))?;
+    std::process::exit(0);
+@@ -206,7 +206,7 @@
+    let home = loader
+       .parent()
+       .ok_or("the loader path has no parent directory")?;
+-   let launcher = phoenix_ui_desktop::launcher().ok_or("the Sunbird launcher is not installed")?;
++   let launcher = phoenix_ui_desktop::launcher().ok_or("the NyaaCord launcher is not installed")?;
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    replace_launcher(home, &launcher, expected)
+ }
+@@ -356,11 +356,11 @@
+       return Err(match managed::loader() {
+          managed::Loader::Development(Some(path)) => {
+             format!(
+-               "{} was not installed by the Sunbird launcher, so it is left alone",
++               "{} was not installed by the NyaaCord launcher, so it is left alone",
+                path.display()
+             )
+          },
+-         _ => "this loader was not installed by the Sunbird launcher".to_owned(),
++         _ => "this loader was not installed by the NyaaCord launcher".to_owned(),
+       });
+    };
+    let stamp = dest.with_file_name(managed::STAMP);
 @@ -375,7 +375,7 @@
  /// Whether the running loader is one a launcher installed, so an in-app
  /// update can replace it.
@@ -258,6 +416,15 @@
  #[cfg(all(windows, target_arch = "x86_64"))]
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
+@@ -429,7 +429,7 @@
+ 
+    pub(crate) const fn title(self) -> &'static str {
+       match self {
+-         Self::General => "Sunbird",
++         Self::General => "NyaaCord",
+          Self::Plugins => "Plugins",
+          Self::Themes => "Themes",
+          Self::Catalog => "Plugin Catalog",
 @@ -490,7 +490,7 @@
  
  /// The release this build belongs to. `update::VERSION` is the build stamp
@@ -267,9 +434,121 @@
  
  /// The catalog's plugins by desktop support.
  #[derive(Clone, Copy, PartialEq, Eq)]
+@@ -638,7 +638,7 @@
+             } else {
+                crate::config::update(|config| config.developer_mode = false);
+                std::thread::spawn(crate::config::save_or_report);
+-               log::info!("sunbird developer mode disabled");
++               log::info!("NyaaCord developer mode disabled");
+             }
+             crate::settings::refresh();
+          },
+@@ -712,7 +712,6 @@
+ /// Runs a pressed button's or element's action. `window` and `app` are the
+ /// live GPUI handles from the callback; actions that do not open a page or
+ /// touch GPUI pass null for both.
+-#[expect(clippy::too_many_lines, reason = "one arm per action")]
+ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
+    let _ = std::panic::catch_unwind(move || {
+       match action {
+@@ -743,7 +742,7 @@
+          Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
+          Action::JoinServer => {
+             if let Err(err) = phoenix_ui_desktop::open_url(general::SERVER_INVITE) {
+-               log::warn!("sunbird: open invite: {err}");
++               log::warn!("NyaaCord: open invite: {err}");
+             }
+          },
+          Action::ChannelStep(ChannelStep::Download) => crate::channel_gate::download(),
+@@ -764,7 +763,7 @@
+          Action::AddRepository => open_add_repository(),
+          Action::RemoveRepository(url) => {
+             if let Err(err) = phoenix_runtime::repos::remove(&url) {
+-               log::warn!("sunbird settings: remove repository {url}: {err}");
++               log::warn!("NyaaCord settings: remove repository {url}: {err}");
+                phoenix_ui_desktop::toast(&format!("Could not remove repository: {err}"));
+             }
+          },
+@@ -785,22 +784,18 @@
+                };
+                match phoenix_runtime::install_file(&file_name, bytes) {
+                   Ok(installed) => {
+-                     log::info!("sunbird settings: {installed} from {file_name}");
++                     log::info!("NyaaCord settings: {installed} from {file_name}");
+                      phoenix_ui_desktop::toast(&installed.to_string());
+                      crate::settings::refresh();
+                   },
+                   Err(err) => {
+-                     log::warn!("sunbird settings: install file {file_name}: {err}");
++                     log::warn!("NyaaCord settings: install file {file_name}: {err}");
+                      phoenix_ui_desktop::toast(&format!("Install failed: {err}"));
+                   },
+                }
+             });
+          },
+-         Action::UninstallPlugin(name) => {
+-            if let Err(err) = phoenix_runtime::uninstall(&name) {
+-               log::warn!("sunbird settings: uninstall {name}: {err}");
+-            }
+-         },
++         Action::UninstallPlugin(name) => plugin_page::confirm_removal(name),
+          Action::ImportThemeFile => themes::import_file(),
+          Action::ImportThemeUrl => themes::import_url(),
+          Action::DeleteTheme(file) => themes::delete(file),
+@@ -829,7 +824,7 @@
+                phoenix_ui_desktop::toast(&format!("Added repository {label}"));
+             },
+             Err(err) => {
+-               log::warn!("sunbird settings: add repository: {err}");
++               log::warn!("NyaaCord settings: add repository: {err}");
+                phoenix_ui_desktop::toast(&format!("Could not add repository: {err}"));
+             },
+          }
+@@ -853,11 +848,11 @@
+ ) {
+    match result {
+       Ok(installed) => {
+-         log::info!("sunbird settings: {installed}");
++         log::info!("NyaaCord settings: {installed}");
+          phoenix_ui_desktop::toast(&installed.to_string());
+       },
+       Err(err) => {
+-         log::warn!("sunbird settings: install {name}: {err}");
++         log::warn!("NyaaCord settings: install {name}: {err}");
+          phoenix_ui_desktop::toast(&format!("Install failed: {err}"));
+       },
+    }
+@@ -2164,7 +2159,7 @@
+    let found = match located {
+       Ok(found) => found,
+       Err(err) => {
+-         log::warn!("desktop gpui: {err}, selects stay Sunbird's");
++         log::warn!("desktop gpui: {err}, selects stay NyaaCord's");
+          return;
+       },
+    };
+@@ -2779,6 +2774,12 @@
+    use super::matches_query;
+ 
+    #[test]
++   fn settings_use_the_packaged_name_and_support_server() {
++      assert_eq!(super::Tab::General.title(), "NyaaCord");
++      assert_eq!(super::general::SERVER_INVITE, "https://discord.com/invite/TQJrbZcgKF");
++   }
++
++   #[test]
+    fn staged_update_covers_only_the_same_release_and_plugin_contents() {
+       let mut update = phoenix_runtime::update::Update {
+          loader:      Some("1".to_owned()),
 --- a/crates/runtime-desktop/src/gpui/general.rs
 +++ b/crates/runtime-desktop/src/gpui/general.rs
-@@ -36,6 +36,9 @@
+@@ -31,11 +31,14 @@
+    register_action,
+ };
+ 
+-pub(super) const SERVER_INVITE: &str = "https://discord.gg/HuJbSbZctZ";
++pub(super) const SERVER_INVITE: &str = "https://discord.com/invite/TQJrbZcgKF";
+ 
  pub(super) fn render_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
     root = heading(b, root, "Developer");
     root = b.push_div(root, developer_card(b));
@@ -279,6 +558,46 @@
     root = heading(b, root, "Startup");
     root = b.push_div(root, startup_card(b));
     root
+@@ -131,8 +134,8 @@
+       start_card,
+       b.switch_row(
+          "sunbird-auto-start",
+-         "Start Sunbird on login",
+-         Some("Open Discord with Sunbird when you sign in to your computer."),
++         "Start NyaaCord on login",
++         Some("Open Discord with NyaaCord when you sign in to your computer."),
+          config.auto_start,
+          Action::SetStartupSetting(|config, on| config.auto_start = on),
+       ),
+@@ -145,7 +148,7 @@
+          b.switch_row(
+             "sunbird-start-minimized",
+             "Start minimized on login",
+-            Some("Open Discord in the system tray when Sunbird starts at Windows sign-in."),
++            Some("Open Discord in the system tray when NyaaCord starts at Windows sign-in."),
+             config.start_minimized,
+             Action::SetStartupSetting(|config, on| config.start_minimized = on),
+          ),
+@@ -156,8 +159,8 @@
+       start_card,
+       b.switch_row(
+          "sunbird-auto-update",
+-         "Auto-update Sunbird on launch",
+-         Some("Download the newest Sunbird loader each time the launcher starts Discord."),
++         "Auto-update NyaaCord on launch",
++         Some("Download the newest NyaaCord loader each time the launcher starts Discord."),
+          config.auto_update,
+          Action::SetStartupSetting(|config, on| config.auto_update = on),
+       ),
+@@ -176,7 +179,7 @@
+             "Patch Health",
+             &format!(
+                "Some features did not hook on this Discord build and are off: {names}. The rest \
+-                of Sunbird works."
++                of NyaaCord works."
+             ),
+          ),
+       );
 @@ -193,7 +196,7 @@
        card,
        b.action_row(
@@ -298,15 +617,80 @@
     card = b.push_div(b.push_div(card, b.divider()), channel_row(b));
     #[cfg(any(windows, target_os = "linux"))]
     {
-@@ -668,7 +674,7 @@
+@@ -234,8 +240,8 @@
+    let desc = match (&gate, chosen, active) {
+       (Gate::Checking, ..) => "Checking which Discord build Prerelease needs...".to_owned(),
+       (_, Channel::Stable, Channel::Stable) => {
+-         "Get Sunbird builds from the prerelease branch before they reach a release. They can \
+-          break: if one won't start, run Sunbird's installer or launcher with --channel stable."
++         "Get NyaaCord builds from the prerelease branch before they reach a release. They can \
++          break: if one won't start, run NyaaCord's installer or launcher with --channel stable."
+             .to_owned()
+       },
+       (_, Channel::Prerelease, Channel::Prerelease) => {
+@@ -284,7 +290,7 @@
+          "sunbird-channel-restart",
+          "Restart Needed",
+          &format!(
+-            "The launcher fetches Sunbird from {} when it starts Discord again.",
++            "The launcher fetches NyaaCord from {} when it starts Discord again.",
+             chosen.label()
+          ),
+          "Restart Discord",
+@@ -362,13 +368,13 @@
+    let page_id = Arc::new(OnceLock::<u64>::new());
+    let close_id = Arc::clone(&page_id);
+    let id = crate::modal::open_page(PageModalSpec {
+-      title:    "Enable Sunbird Developer Mode?".to_owned(),
++      title:    "Enable NyaaCord Developer Mode?".to_owned(),
+       sections: vec![
+          ModalSection::Text {
+             title: Some("No support while enabled".to_owned()),
+             text:  "Developer Mode unlocks unsupported tools such as installing unverified or \
+                     older Discord builds from manifests. Builds installed this way can break \
+-                    Sunbird patches or crash Discord.\n\nYou will not receive support while \
++                    NyaaCord patches or crash Discord.\n\nYou will not receive support while \
+                     Developer Mode is enabled."
+                .to_owned(),
+          },
+@@ -382,7 +388,7 @@
+                }
+                crate::config::update(|config| config.developer_mode = true);
+                std::thread::spawn(crate::config::save_or_report);
+-               log::warn!("sunbird developer mode enabled");
++               log::warn!("NyaaCord developer mode enabled");
+                crate::settings::refresh();
+             }),
+          }]),
+@@ -441,7 +447,7 @@
+             b.action_row(
+                "sunbird-discord-manifest-loading",
+                "Discord Manifest Builds",
+-               "Fetching live Discord manifests (canary, development, ptb, stable) and Sunbird's \
++               "Fetching live Discord manifests (canary, development, ptb, stable) and NyaaCord's \
+                 pinned build...",
+                "Loading...",
+                BtnVariant::Secondary,
+@@ -644,7 +650,7 @@
+ fn server_row(b: &Builder) -> RawDiv {
+    b.action_row(
+       "sunbird-join-server",
+-      "Sunbird Discord Server",
++      "NyaaCord Support Server",
+       "Get help, report bugs, and follow new releases.",
+       "Join Server",
+       BtnVariant::Secondary,
+@@ -668,8 +674,8 @@
           && crate::update_is_staged(&found)
        {
           return (
 -            format!("Sunbird {version} is ready. Restart to apply it."),
+-            "Restart Sunbird",
 +            format!("NyaaCord {version} is ready. Restart to apply it."),
-             "Restart Sunbird",
++            "Restart NyaaCord",
              BtnVariant::Primary,
              Action::RestartSunbird,
+          );
 @@ -681,7 +687,7 @@
           return (
              status.unwrap_or_else(|| {
@@ -338,11 +722,11 @@
           }
           return (
 -            format!("Sunbird {version} is available — restart Sunbird to update."),
-+            format!("NyaaCord {version} is available — restart Sunbird to update."),
++            format!("Restart NyaaCord to update to {version}."),
              "Check for Updates",
              BtnVariant::Secondary,
              Action::CheckUpdates,
-@@ -739,8 +745,8 @@
+@@ -739,11 +745,11 @@
           development_note().map_or_else(
              || {
                 format!(
@@ -352,15 +736,18 @@
 +                  env!("NYAACORD_DISCORD_VERSION")
                 )
              },
-             |note| format!("{note}. Sunbird {RELEASE} (build {}).", update::VERSION),
+-            |note| format!("{note}. Sunbird {RELEASE} (build {}).", update::VERSION),
++            |note| format!("{note}. NyaaCord {RELEASE} (build {}).", update::VERSION),
+          )
+       }),
+       "Check for Updates",
 @@ -755,5 +761,5 @@
  /// The update page's line for a development build, which never takes the
  /// site's loader.
  fn development_note() -> Option<String> {
 -   crate::managed::loader().updates().development_note()
--}
 +   None
-+}
+ }
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
 @@ -31,6 +31,8 @@
@@ -1936,15 +2323,15 @@
  mod markup;
  mod members;
  mod message;
-@@ -509,6 +512,8 @@
-    feature("folder_icons", || folder_icons::install(&image, &ix));
+@@ -510,6 +513,8 @@
     feature("server_list", || server_list::install(&image, &ix));
     feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
-+   #[cfg(x86_desktop)]
-+   feature("typing", || typing::install(&image, &ix));
     #[cfg(x86_desktop)]
++   feature("typing", || typing::install(&image, &ix));
++   #[cfg(x86_desktop)]
     feature("favorite_media", || favorite_media::install(&image, &ix));
     feature("icons", || icons::install(&image, &ix));
+    feature("composer", || composer::install(&ix));
 @@ -641,7 +646,7 @@
     // Without a runtime `started` never runs, so the offer to update is made
     // here.
@@ -1954,8 +2341,14 @@
     }
     started
  }
-@@ -1324,13 +1329,15 @@
-       if std::env::var_os("SUNBIRD_DEVTOOLS").is_some() {
+@@ -1321,36 +1326,47 @@
+       // it only listens once DevTools is opened, and only for holders of this
+       // start's token. `SUNBIRD_DEVTOOLS` starts it at launch, for `dev.ps1`.
+       remote::require_token(&state.plugins_dir().with_file_name("debug-shell-token"));
+-      if std::env::var_os("SUNBIRD_DEVTOOLS").is_some() {
++      if std::env::var_os("NYAACORD_DEVTOOLS").is_some()
++         || std::env::var_os("SUNBIRD_DEVTOOLS").is_some()
++      {
           start_shell();
        }
 -      phoenix_ui_desktop::start_tray(phoenix_ui_desktop::TrayConfig {
@@ -1965,7 +2358,9 @@
 -         on_check_updates: Some(Arc::new(phoenix_runtime::update::check_now)),
 -         on_safe_restart:  Some(Arc::new(safe_mode::restart_without_plugins)),
 -      });
-+      if std::env::var_os("SUNBIRD_TRAY").is_some() {
++      if std::env::var_os("NYAACORD_TRAY").is_some()
++         || std::env::var_os("SUNBIRD_TRAY").is_some()
++      {
 +         phoenix_ui_desktop::start_tray(phoenix_ui_desktop::TrayConfig {
 +            devtools_url:     Arc::new(start_shell),
 +            plugins_dir:      state.plugins_dir(),
@@ -1977,8 +2372,24 @@
        if let Some(reason) = safe_mode::reason() {
           let why = match reason {
              safe_mode::Reason::Asked => "You restarted without plugins.",
-@@ -1351,6 +1358,11 @@
-             phoenix_ui_desktop::notify("Sunbird ready", Some(&ready_body));
+             safe_mode::Reason::Unclean => "Discord crashed or froze twice in a row.",
+          };
+          phoenix_ui_desktop::notify(
+-            "Sunbird safe mode",
++            "NyaaCord safe mode",
+             Some(&format!(
+                "{why} Plugins are off for this start. Restart Discord to load them again."
+             )),
+          );
+       } else {
+          let ready_body = format!(
+-            "Open User Settings -> Sunbird, or press {} for DevTools",
++            "Open User Settings -> NyaaCord, or press {} for DevTools",
+             phoenix_ui_desktop::DEVTOOLS_SHORTCUT
+          );
+          if phoenix_runtime::first_time("ready-notice", &ready_body) {
+-            phoenix_ui_desktop::notify("Sunbird ready", Some(&ready_body));
++            phoenix_ui_desktop::notify("NyaaCord ready", Some(&ready_body));
           }
        }
 +      // The launcher owns the client, startup, shortcuts and whole package updates.
@@ -1989,7 +2400,7 @@
        std::thread::spawn(discord_version::check);
        match phoenix_ui_desktop::claim_links() {
           Ok(()) | Err(phoenix_ui_desktop::Error::Unsupported) => {},
-@@ -1370,7 +1382,7 @@
+@@ -1370,7 +1386,7 @@
           });
        }
        if !health::snapshot().critical_failures().is_empty() {
@@ -1998,7 +2409,42 @@
        } else if !config.onboarded {
           onboarding::start();
        }
-@@ -1463,6 +1475,9 @@
+@@ -1430,29 +1446,29 @@
+                   && !loader_is_installed(version)
+                {
+                   parts.push(format!(
+-                     "Sunbird {version} did not apply: {}",
++                     "NyaaCord {version} did not apply: {}",
+                      why.describe()
+                   ));
+                } else {
+                   let hint = if loader_is_installed(version) {
+                      "restart to apply"
+                   } else if recovery::installs_loader() {
+-                     "apply in Sunbird Settings"
++                     "apply in NyaaCord Settings"
+                   } else {
+                      "restart to update"
+                   };
+-                  parts.push(format!("Sunbird {version} ({hint})"));
++                  parts.push(format!("NyaaCord {version} ({hint})"));
+                }
+             }
+             if !update.plugins.is_empty() {
+                parts.push(format!("plugins: {}", update.plugins.join(", ")));
+             }
+             let body = if parts.is_empty() {
+-               "Open Settings -> Sunbird".to_owned()
++               "Open Settings -> NyaaCord".to_owned()
+             } else {
+                parts.join(" · ")
+             };
+-            phoenix_ui_desktop::notify("Sunbird update available", Some(&body));
++            phoenix_ui_desktop::notify("NyaaCord update available", Some(&body));
+          },
+          Notice::PluginsUpdated(names) if !names.is_empty() => {
+             let body = format!("Reloaded: {}", names.join(", "));
+@@ -1463,6 +1479,9 @@
     }
  
     fn loader_updates(&self) -> phoenix_runtime::update::LoaderUpdates {
@@ -2008,16 +2454,80 @@
        managed::loader().updates()
     }
  
-@@ -1997,6 +2012,9 @@
+@@ -1623,7 +1642,7 @@
+          ("Patches", patches),
+       ];
+       if config::load().developer_mode {
+-         info.push(("Sunbird developer mode", "on".to_owned()));
++         info.push(("NyaaCord developer mode", "on".to_owned()));
+       }
+       info
+    }
+@@ -1649,7 +1668,7 @@
+             }
+          })
+          .collect();
+-      let title = title.unwrap_or("Sunbird").to_owned();
++      let title = title.unwrap_or("NyaaCord").to_owned();
+       let picked = modal::ask(title, body, items, Duration::from_secs(600));
+       Ok(u32::try_from(picked).ok())
+    }
+@@ -1935,7 +1954,7 @@
+          },
+       );
+    }
+-   let title = request.title.unwrap_or_else(|| "Sunbird".to_owned());
++   let title = request.title.unwrap_or_else(|| "NyaaCord".to_owned());
+    let index = modal::ask(title, content, options, Duration::from_secs(120));
+    remote::ok_json(&DialogAnswer { index })
+ }
+@@ -1978,12 +1997,12 @@
+ }
+ 
+ fn restart_after_update() {
+-   let Some(slot) = phoenix_runtime::update::begin("Restarting Sunbird...") else {
++   let Some(slot) = phoenix_runtime::update::begin("Restarting NyaaCord...") else {
+       return;
+    };
+    std::thread::spawn(move || {
+       if let Err(err) = recovery::restart() {
+-         let msg = format!("Couldn't restart Sunbird: {err}");
++         let msg = format!("Couldn't restart NyaaCord: {err}");
+          slot.finish(Some(msg.clone()));
+          phoenix_ui_desktop::toast(&msg);
+       }
+@@ -1997,7 +2016,10 @@
  ) -> Result<String, String> {
     use phoenix_runtime::update;
  
+-   let ready = format!("Updated to Sunbird {version}. Restart Sunbird to apply.");
 +   if option_env!("NYAACORD_VERSION").is_some() {
 +      return update::apply_package(slot, version);
 +   }
-    let ready = format!("Updated to Sunbird {version}. Restart Sunbird to apply.");
++   let ready = format!("Updated to NyaaCord {version}. Restart NyaaCord to apply.");
     if update_is_staged(update) {
        return Ok(ready);
+    }
+@@ -2006,7 +2028,7 @@
+       // restart installs together with it.
+       #[cfg(any(windows, target_os = "linux"))]
+       discord_update::stage_for_loader(&|step| slot.step(step))?;
+-      slot.step(format!("Downloading Sunbird {version}..."));
++      slot.step(format!("Downloading NyaaCord {version}..."));
+       recovery::install_loader(version, update)?;
+       *INSTALLED_UPDATE
+          .lock()
+@@ -2038,8 +2060,8 @@
+       ready
+    } else {
+       format!(
+-         "Updated loader to Sunbird {version}, but failed to stage {} plugin(s) ({}). Restart \
+-          Sunbird to apply.",
++         "Updated loader to NyaaCord {version}, but failed to stage {} plugin(s) ({}). Restart \
++          NyaaCord to apply.",
+          failed_plugins.len(),
+          failed_plugins.join("; ")
+       )
 --- a/crates/runtime-desktop/src/holds.rs
 +++ b/crates/runtime-desktop/src/holds.rs
 @@ -42,6 +42,7 @@
@@ -2066,6 +2576,15 @@
     crate::titlebar::enable(held.iter().any(|entry| entry.hold == Hold::NativeTitlebar));
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -1136,7 +1136,7 @@
+    let page_id = NEXT_PAGE.fetch_add(1, Ordering::Relaxed);
+    let title = options
+       .get::<_, Option<String>>("title")?
+-      .unwrap_or_else(|| "Sunbird".to_owned());
++      .unwrap_or_else(|| "NyaaCord".to_owned());
+    let sections_js = options.get::<_, Option<Array<'js>>>("sections")?;
+ 
+    let mut sections = Vec::new();
 @@ -2478,6 +2478,13 @@
  ) -> rquickjs::Result<()> {
     let name = plugin.to_owned();
@@ -2088,6 +2607,24 @@
        ("unlockAvatarViewer", Hold::AvatarViewer),
        ("unlockStreamQuality", Hold::StreamQuality),
     ] {
+@@ -2801,7 +2809,7 @@
+       ));
+    }
+    let body = message.map(|text| ModalSection::Text { title: None, text });
+-   let title = title.unwrap_or_else(|| "Sunbird".to_owned());
++   let title = title.unwrap_or_else(|| "NyaaCord".to_owned());
+    in_background(ctx, plugin, move || answer(title, body, items))
+ }
+ 
+@@ -2826,7 +2834,7 @@
+       monospace,
+       highlight,
+    };
+-   let title = title.unwrap_or_else(|| "Sunbird".to_owned());
++   let title = title.unwrap_or_else(|| "NyaaCord".to_owned());
+    in_background(ctx, plugin, move || answer(title, Some(body), items))
+ }
+ 
 --- a/crates/runtime-desktop/src/located.rs
 +++ b/crates/runtime-desktop/src/located.rs
 @@ -379,6 +379,10 @@
@@ -2503,29 +3040,6 @@
 +      );
 +   }
 +}
---- a/crates/runtime-desktop/src/gpui.rs
-+++ b/crates/runtime-desktop/src/gpui.rs
-@@ -712,7 +712,6 @@
- /// Runs a pressed button's or element's action. `window` and `app` are the
- /// live GPUI handles from the callback; actions that do not open a page or
- /// touch GPUI pass null for both.
--#[expect(clippy::too_many_lines, reason = "one arm per action")]
- fn run(action: Action, window: *mut c_void, app: *mut c_void) {
-    let _ = std::panic::catch_unwind(move || {
-       match action {
-@@ -796,11 +795,7 @@
-                }
-             });
-          },
--         Action::UninstallPlugin(name) => {
--            if let Err(err) = phoenix_runtime::uninstall(&name) {
--               log::warn!("sunbird settings: uninstall {name}: {err}");
--            }
--         },
-+         Action::UninstallPlugin(name) => plugin_page::confirm_removal(name),
-          Action::ImportThemeFile => themes::import_file(),
-          Action::ImportThemeUrl => themes::import_url(),
-          Action::DeleteTheme(file) => themes::delete(file),
 --- a/crates/runtime-desktop/src/gpui/plugins.rs
 +++ b/crates/runtime-desktop/src/gpui/plugins.rs
 @@ -170,6 +170,16 @@
@@ -2618,7 +3132,7 @@
 +         Ok(phoenix_runtime::Uninstalled::Removed) => format!("Removed {name}"),
 +         Ok(phoenix_runtime::Uninstalled::RestoredBundled) => format!("Restored bundled {name}"),
 +         Err(err) => {
-+            log::warn!("sunbird settings: uninstall {name}: {err}");
++            log::warn!("NyaaCord settings: uninstall {name}: {err}");
 +            phoenix_ui_desktop::toast(&format!("Could not remove {name}: {err}"));
 +            return;
 +         },
@@ -2674,3 +3188,716 @@
 +      }
 +   }
 +}
+--- a/crates/runtime-desktop/src/backdrop.rs
++++ b/crates/runtime-desktop/src/backdrop.rs
+@@ -134,3 +134,3 @@
+    let shown = notices::show(notices::Notice {
+-      source: "Sunbird".to_owned(),
++      source: "NyaaCord".to_owned(),
+       title: "Theme shader isn't drawing".to_owned(),
+--- a/crates/runtime-desktop/src/builtins.rs
++++ b/crates/runtime-desktop/src/builtins.rs
+@@ -102,3 +102,3 @@
+ const KEY: &str = "SUNBIRD_PLUGIN_COMMAND";
+-const SECTION: &str = "Sunbird";
++const SECTION: &str = "NyaaCord";
+ /// No app has it, and the list looks nothing up by it.
+@@ -1928,3 +1928,3 @@
+       if matches!(split, Ok(false) | Err(_)) {
+-         log::warn!("built-in commands: the Sunbird section is not listed");
++         log::warn!("built-in commands: the NyaaCord section is not listed");
+       }
+--- a/crates/runtime-desktop/src/channel_gate.rs
++++ b/crates/runtime-desktop/src/channel_gate.rs
+@@ -47,4 +47,2 @@
+ const WARNED: &str = "discord-prerelease.warned";
+-const INSTALL_DISCORD: &str = "curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh \
+-                               | sh -s -- --channel prerelease";
+ /// Discord's warning yellow.
+@@ -107,3 +105,3 @@
+          return Verdict::Refuse(format!(
+-            "Couldn't check which Discord build {label} needs ({err}). Sunbird stays on Stable; \
++            "Couldn't check which Discord build {label} needs ({err}). NyaaCord stays on Stable; \
+              try again when you're online."
+@@ -137,3 +135,3 @@
+       return Verdict::Refuse(format!(
+-         "Sunbird can't read which Discord build is installed, so it can't check it against \
++         "NyaaCord can't read which Discord build is installed, so it can't check it against \
+           Discord {}, which {label} needs.",
+@@ -162,7 +160,3 @@
+       Updater::Unmanaged => {
+-         format!(
+-            "Prerelease needs Discord {version}, and Sunbird can only update a Discord that \
+-             install-discord.sh installed. Update this one to {version} first, or install it \
+-             with `{INSTALL_DISCORD}`."
+-         )
++         format!("Prerelease needs Discord {version}. Update NyaaCord first.")
+       },
+@@ -370,3 +364,3 @@
+       "Stable is tested with Discord {pin}, older than the installed {installed}, so some \
+-       features may be off until Stable catches up. Sunbird never downgrades Discord."
++       features may be off until Stable catches up. NyaaCord never downgrades Discord."
+    )
+@@ -382,3 +376,3 @@
+       format!(
+-         "Discord {installed} is installed. Sunbird stays on Stable until Discord {} is \
++         "Discord {installed} is installed. NyaaCord stays on Stable until Discord {} is \
+           downloaded and checked, and the next restart installs both.",
+@@ -455,3 +449,3 @@
+                Gate::Note(format!(
+-                  "Discord {version} is downloaded. Restart Discord to install it with Sunbird {}.",
++                  "Discord {version} is downloaded. Restart Discord to install it with NyaaCord {}.",
+                   channel.label()
+@@ -470,3 +464,3 @@
+          Gate::Refused(format!(
+-            "Discord {version} didn't download: {err}. Sunbird stays on Stable."
++            "Discord {version} didn't download: {err}. NyaaCord stays on Stable."
+          ))
+@@ -587,3 +581,3 @@
+       actions,
+-      ..Notice::plain("Sunbird", title, Some(body))
++      ..Notice::plain("NyaaCord", title, Some(body))
+    }
+@@ -597,3 +591,3 @@
+       let body = format!(
+-         "{} Open User Settings -> Sunbird -> Updater.",
++         "{} Open User Settings -> NyaaCord -> Updater.",
+          body.unwrap_or_default()
+@@ -609,3 +603,3 @@
+       return sticky(
+-         &format!("Sunbird Prerelease needs Discord {}", pin.version),
++         &format!("NyaaCord Prerelease needs Discord {}", pin.version),
+          "It's downloaded. Restart Discord to install it, or switch back to Stable.",
+@@ -616,3 +610,3 @@
+       return sticky(
+-         &format!("Sunbird Prerelease needs Discord {}", pin.version),
++         &format!("NyaaCord Prerelease needs Discord {}", pin.version),
+          &format!(
+@@ -630,3 +624,3 @@
+       &format!(
+-         "Sunbird Prerelease needs Discord {} ({:.0} MB)",
++         "NyaaCord Prerelease needs Discord {} ({:.0} MB)",
+          pin.version,
+@@ -652,3 +646,3 @@
+       &format!("Discord {installed} isn't tested with this prerelease"),
+-      &format!("Some features may be off. Sunbird Prerelease is tested with Discord {pin}.{patches}"),
++      &format!("Some features may be off. NyaaCord Prerelease is tested with Discord {pin}.{patches}"),
+       Vec::new(),
+@@ -712,3 +706,3 @@
+       ..sticky(
+-         &format!("Sunbird switches to {} when Discord restarts", channel.label()),
++         &format!("NyaaCord switches to {} when Discord restarts", channel.label()),
+          &format!("The launcher brings the {} loader.", channel.label()),
+@@ -783,3 +777,3 @@
+          to_prerelease(Some("0.1.0.2498"), Ok(&pins), Updater::Unmanaged),
+-         Verdict::Refuse(why) if why.contains("--channel prerelease")
++         Verdict::Refuse(why) if why == "Prerelease needs Discord 2.0.100825. Update NyaaCord first."
+       ));
+--- a/crates/runtime-desktop/src/commands.rs
++++ b/crates/runtime-desktop/src/commands.rs
+@@ -102,3 +102,3 @@
+          description: phoenix_runtime::debug::DESCRIPTION.to_owned(),
+-         plugin:      "Sunbird".to_owned(),
++         plugin:      "NyaaCord".to_owned(),
+          parameters:  Vec::new(),
+--- a/crates/runtime-desktop/src/discord_pins.rs
++++ b/crates/runtime-desktop/src/discord_pins.rs
+@@ -39,3 +39,3 @@
+ /// This Sunbird's release.
+-pub const SUNBIRD: &str = env!("CARGO_PKG_VERSION");
++pub const NYAACORD: &str = env!("NYAACORD_VERSION");
+ /// Points the pins at a server on this machine for testing, as `SUNBIRD_SITE`
+@@ -147,3 +147,3 @@
+          Some(installed) if self.is_tested(installed) => {
+-            format!("Discord {installed} is installed, a build Sunbird {SUNBIRD} is tested with.")
++            format!("Discord {installed} is installed, a build NyaaCord {NYAACORD} is tested with.")
+          },
+@@ -151,6 +151,6 @@
+             let kept = phoenix_runtime::update::kept_loader().map_or_else(String::new, |kept| {
+-               format!(" Sunbird runs its {} loader on it.", kept.release)
++               format!(" NyaaCord runs its {} loader on it.", kept.release)
+             });
+             format!(
+-               "Discord {installed} is installed. Sunbird {SUNBIRD} is tested with {list}, so \
++               "Discord {installed} is installed. NyaaCord {NYAACORD} is tested with {list}, so \
+                 some features may be off.{kept}"
+@@ -158,3 +158,3 @@
+          },
+-         None => format!("Sunbird {SUNBIRD} is tested with Discord {list}."),
++         None => format!("NyaaCord {NYAACORD} is tested with Discord {list}."),
+       }
+@@ -307,3 +307,3 @@
+          pins.summary(Some("0.1.0.2498")),
+-         format!("Discord 0.1.0.2498 is installed, a build Sunbird {SUNBIRD} is tested with.")
++         format!("Discord 0.1.0.2498 is installed, a build NyaaCord {NYAACORD} is tested with.")
+       );
+@@ -316,3 +316,3 @@
+          pins.summary(None),
+-         format!("Sunbird {SUNBIRD} is tested with Discord 2.0.100825 and 0.1.0.2498.")
++         format!("NyaaCord {NYAACORD} is tested with Discord 2.0.100825 and 0.1.0.2498.")
+       );
+--- a/crates/runtime-desktop/src/discord_prompt.rs
++++ b/crates/runtime-desktop/src/discord_prompt.rs
+@@ -21,3 +21,3 @@
+    discord_pins::{
+-      SUNBIRD,
++      NYAACORD,
+       once_per_pin,
+@@ -45,3 +45,3 @@
+ const PROMPTED: &str = "discord-update.asked";
+-const WHERE: &str = "User Settings -> Sunbird -> Updater";
++const WHERE: &str = "User Settings -> NyaaCord -> Updater";
+ /// How long a start's dialog waits for Discord's window to draw.
+@@ -118,3 +118,3 @@
+    log::info!(
+-      "discord update: downloading Discord {} for Sunbird",
++      "discord update: downloading Discord {} for NyaaCord",
+       distro.version
+@@ -130,5 +130,5 @@
+ pub fn offer(distro: &Distro) {
+-   let title = format!("Discord update for Sunbird {SUNBIRD}");
++   let title = format!("Discord update for NyaaCord {NYAACORD}");
+    let body = format!(
+-      "Discord {} is ready to download ({:.0} MB). Sunbird is tested with this build, and the \
++      "Discord {} is ready to download ({:.0} MB). NyaaCord is tested with this build, and the \
+        next restart installs it.",
+@@ -169,3 +169,3 @@
+                if phoenix_runtime::update::found().is_some_and(|found| found.loader.is_some()) {
+-                  "Restart Discord to install it with the Sunbird update. Later installs both the \
++                  "Restart Discord to install it with the NyaaCord update. Later installs both the \
+                    next time Discord starts."
+@@ -198,3 +198,3 @@
+       duration: None,
+-      ..Notice::plain("Sunbird", title, Some(body))
++      ..Notice::plain("NyaaCord", title, Some(body))
+    };
+--- a/crates/runtime-desktop/src/discord_update.rs
++++ b/crates/runtime-desktop/src/discord_update.rs
+@@ -627,3 +627,3 @@
+    Ok(Some(ManifestEntry {
+-      label:   format!("Pinned {} (Sunbird supported)", distro.version),
++      label:   format!("Pinned {} (NyaaCord supported)", distro.version),
+       channel: "pinned".to_owned(),
+@@ -854,3 +854,3 @@
+    let root = managed_root()
+-      .ok_or("Sunbird can only update a Discord installed with install-discord.sh")?;
++      .ok_or("NyaaCord can only update a Discord installed with install-discord.sh")?;
+    let mut dir = root.into_os_string();
+@@ -1034,3 +1034,3 @@
+          (
+-            "Checking for the Discord build Sunbird supports...".to_owned(),
++            "Checking for the Discord build NyaaCord supports...".to_owned(),
+             None,
+@@ -1044,5 +1044,3 @@
+             format!(
+-               "{summary} Sunbird updates Discord when it was installed with `curl -fsSL \
+-                https://assets.sunbird.tools/plugins/install-discord.sh | sh`. An AppImage \
+-                can't be updated in place."
++               "{summary} Update NyaaCord to install the bundled Discord version."
+             )
+@@ -1057,3 +1055,3 @@
+             format!(
+-               "{summary} Discord's own updater picks this install's builds, so Sunbird can't \
++               "{summary} Discord's own updater picks this install's builds, so NyaaCord can't \
+                 keep it on one it has tested."
+--- a/crates/runtime-desktop/src/discord_version.rs
++++ b/crates/runtime-desktop/src/discord_version.rs
+@@ -70,3 +70,3 @@
+    }
+-   let body = format!("Running {installed}, Sunbird is tested with {supported}. {advice}");
++   let body = format!("Running {installed}, NyaaCord is tested with {supported}. {advice}");
+    let actions = actions(prerelease, installable.as_ref(), supported);
+@@ -74,3 +74,3 @@
+    let notice = Notice {
+-      source: "Sunbird".to_owned(),
++      source: "NyaaCord".to_owned(),
+       title: title.to_owned(),
+@@ -100,6 +100,6 @@
+          (
+-            "Discord is newer than Sunbird Stable supports",
++            "Discord is newer than NyaaCord Stable supports",
+             if installable {
+                format!(
+-                  "Sunbird Prerelease is tested with this build. Switch to it, or install \
++                  "NyaaCord Prerelease is tested with this build. Switch to it, or install \
+                    Discord {supported} to stay on Stable."
+@@ -107,3 +107,3 @@
+             } else {
+-               "Sunbird Prerelease is tested with this build. Switch to it to keep every \
++               "NyaaCord Prerelease is tested with this build. Switch to it to keep every \
+                 feature on."
+@@ -115,3 +115,3 @@
+          (
+-            "Discord is older than Sunbird supports",
++            "Discord is older than NyaaCord supports",
+             if installable {
+@@ -125,3 +125,3 @@
+          (
+-            "Discord is newer than Sunbird supports",
++            "Discord is newer than NyaaCord supports",
+             if installable {
+@@ -138,3 +138,3 @@
+          (
+-            "Discord is not a build Sunbird supports",
++            "Discord is not a build NyaaCord supports",
+             "Some features may not work.".to_owned(),
+--- a/crates/runtime-desktop/src/elements/mod.rs
++++ b/crates/runtime-desktop/src/elements/mod.rs
+@@ -332,3 +332,3 @@
+       let _ = std::thread::Builder::new().spawn(move || {
+-         let notice = notices::Notice::plain("Sunbird", "Element rules are off", Some(&body));
++         let notice = notices::Notice::plain("NyaaCord", "Element rules are off", Some(&body));
+          notices::show_when_ready(notice, Duration::from_secs(30));
+--- a/crates/runtime-desktop/src/fetch/curl.rs
++++ b/crates/runtime-desktop/src/fetch/curl.rs
+@@ -297,3 +297,3 @@
+       set_long(CURLOPT_LOW_SPEED_TIME, c_long::from(TIMEOUT_MS / 1000)),
+-      set_ptr(CURLOPT_USERAGENT, c"Sunbird".as_ptr().cast()),
++      set_ptr(CURLOPT_USERAGENT, c"NyaaCord".as_ptr().cast()),
+       set_ptr(CURLOPT_HTTPHEADER, headers.1.cast_const()),
+--- a/crates/runtime-desktop/src/fetch/winhttp.rs
++++ b/crates/runtime-desktop/src/fetch/winhttp.rs
+@@ -248,3 +248,3 @@
+ 
+-   let agent = wide("Sunbird");
++   let agent = wide("NyaaCord");
+    // SAFETY: WinHTTP session lifecycle managed by RAII `Handle`.
+--- a/crates/runtime-desktop/src/gpui/catalog.rs
++++ b/crates/runtime-desktop/src/gpui/catalog.rs
+@@ -137,3 +137,3 @@
+                "Fetching catalog...",
+-               "Loading official plugins from assets.sunbird.tools.",
++               "Loading the plugin catalog...",
+             ),
+@@ -170,3 +170,3 @@
+          "Plugin Repositories",
+-         "Sunbird does not review plugins from these. Install only from people you trust.",
++         "NyaaCord does not review plugins from these. Install only from people you trust.",
+       ),
+--- a/crates/runtime-desktop/src/gpui/page.rs
++++ b/crates/runtime-desktop/src/gpui/page.rs
+@@ -99,3 +99,3 @@
+    match (
+-      b.text_line_weighted("Sunbird", b.theme.text, 24.0, Some(600.0)),
++      b.text_line_weighted("NyaaCord", b.theme.text, 24.0, Some(600.0)),
+       b.text_line(&counts, b.theme.muted, 14.0),
+@@ -106,3 +106,3 @@
+       },
+-      _ => names = b.push_div(names, b.text_block("Sunbird", &counts)),
++      _ => names = b.push_div(names, b.text_block("NyaaCord", &counts)),
+    }
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -883,3 +883,3 @@
+          let Some(home) = state.home.clone() else {
+-            return Err("sunbird home directory is not initialized".to_owned());
++            return Err("NyaaCord home directory is not initialized".to_owned());
+          };
+@@ -966,3 +966,3 @@
+       if state.home.is_none() {
+-         return Err("sunbird home directory is not initialized".to_owned());
++         return Err("NyaaCord home directory is not initialized".to_owned());
+       }
+--- a/crates/runtime-desktop/src/managed.rs
++++ b/crates/runtime-desktop/src/managed.rs
+@@ -238,3 +238,3 @@
+             format!(
+-               "Sunbird's launcher replaced it with {by} when Discord restarted, the loader the \
++               "NyaaCord's launcher replaced it with {by} when Discord restarted, the loader the \
+                 site lists for the {} channel and this Discord build (auto update is on in \
+@@ -249,3 +249,3 @@
+             format!(
+-               "Sunbird's launcher replaced it with {by} when Discord restarted. Auto update is \
++               "NyaaCord's launcher replaced it with {by} when Discord restarted. Auto update is \
+                 off in launcher.conf, so the launcher only does that when the channel there \
+@@ -257,3 +257,3 @@
+                "it is installed, but Discord started with {running}. Quit Discord from the tray \
+-                and open Sunbird again"
++                and open NyaaCord again"
+             )
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -4547,3 +4547,3 @@
+                   Some(
+-                     "Paste an https:// URL pointing to a Sunbird .js or .wasm plugin.".to_owned(),
++                     "Paste an https:// URL pointing to a NyaaCord .js or .wasm plugin.".to_owned(),
+                   ),
+--- a/crates/runtime-desktop/src/notices.rs
++++ b/crates/runtime-desktop/src/notices.rs
+@@ -147,3 +147,3 @@
+    phoenix_ui_desktop::show_in_app(|title, body| {
+-      show(Notice::plain("Sunbird", title, body)).is_some()
++      show(Notice::plain("NyaaCord", title, body)).is_some()
+    });
+--- a/crates/runtime-desktop/src/onboarding.rs
++++ b/crates/runtime-desktop/src/onboarding.rs
+@@ -92,3 +92,3 @@
+    PageModalSpec {
+-      title:    "Welcome to Sunbird".to_owned(),
++      title:    "Welcome to NyaaCord".to_owned(),
+       sections: vec![
+@@ -96,4 +96,4 @@
+             title: None,
+-            text:  "Sunbird is running inside Discord. Choose how it starts; you can change this \
+-                    any time in User Settings -> Sunbird -> General."
++            text:  "NyaaCord is running inside Discord. Choose how it starts; you can change this \
++                    any time in User Settings -> NyaaCord -> General."
+                .to_owned(),
+@@ -102,4 +102,4 @@
+             "sunbird-onboard-auto-start",
+-            "Start Sunbird on login",
+-            "Open Discord with Sunbird when you sign in to your computer.",
++            "Start NyaaCord on login",
++            "Open Discord with NyaaCord when you sign in to your computer.",
+             config.auto_start,
+@@ -109,4 +109,4 @@
+             "sunbird-onboard-auto-update",
+-            "Auto-update Sunbird on launch",
+-            "Download the newest Sunbird loader each time the launcher starts Discord.",
++            "Auto-update NyaaCord on launch",
++            "Download the newest NyaaCord loader each time the launcher starts Discord.",
+             config.auto_update,
+--- a/crates/runtime-desktop/src/os.rs
++++ b/crates/runtime-desktop/src/os.rs
+@@ -901,3 +901,3 @@
+             Ok(Relaunch::Helper(_)) => redirect_relaunch_helper(image),
+-            Err(err) => log::warn!("relaunch: {err}, an update restarts without Sunbird"),
++            Err(err) => log::warn!("relaunch: {err}, an update restarts without NyaaCord"),
+          }
+@@ -979,3 +979,3 @@
+       match unsafe { image.write_code(at, &script) } {
+-         Ok(()) => log::info!("relaunch: Discord's updater restarts through Sunbird"),
++         Ok(()) => log::info!("relaunch: Discord's updater restarts through NyaaCord"),
+          Err(err) => log::warn!("relaunch: {err}"),
+@@ -988,3 +988,3 @@
+       if std::env::var_os("SUNBIRD").is_none() {
+-         log::warn!("relaunch: no SUNBIRD launcher, an update restarts without Sunbird");
++         log::warn!("relaunch: no NyaaCord launcher, an update restarts without NyaaCord");
+          return;
+@@ -1004,3 +1004,3 @@
+       if header == 0 || start.is_null() {
+-         log::warn!("relaunch: Discord has no __got, an update restarts without Sunbird");
++         log::warn!("relaunch: Discord has no __got, an update restarts without NyaaCord");
+          return;
+@@ -1017,3 +1017,3 @@
+          log::warn!(
+-            "relaunch: Discord doesn't import posix_spawnp, an update restarts without Sunbird"
++            "relaunch: Discord doesn't import posix_spawnp, an update restarts without NyaaCord"
+          );
+@@ -1024,3 +1024,3 @@
+       match unsafe { image.swap_words(&slots) } {
+-         Ok(_) => log::info!("relaunch: Discord's relaunch helper restarts through Sunbird"),
++         Ok(_) => log::info!("relaunch: Discord's relaunch helper restarts through NyaaCord"),
+          Err(err) => log::warn!("relaunch: {err}"),
+@@ -1047,3 +1047,3 @@
+       {
+-         log::info!("relaunch: Discord restarts through Sunbird's launcher");
++         log::info!("relaunch: Discord restarts through NyaaCord's launcher");
+          let shell = c"/bin/sh";
+--- a/crates/runtime-desktop/src/restart.rs
++++ b/crates/runtime-desktop/src/restart.rs
+@@ -191,3 +191,3 @@
+    let Some(launcher) = started.or_else(phoenix_ui_desktop::launcher) else {
+-      log::warn!("Discord relaunch: no Sunbird launcher, Discord restarts without it");
++      log::warn!("Discord relaunch: no NyaaCord launcher, Discord restarts without it");
+       return None;
+--- a/crates/runtime-desktop/src/settings.rs
++++ b/crates/runtime-desktop/src/settings.rs
+@@ -78,4 +78,4 @@
+ /// The Sunbird category's key and label in the sidebar.
+-const SECTION_KEY: &CStr = c"SUNBIRD_SETTINGS_SECTION";
+-const SECTION_TEXT: &CStr = c"Sunbird Settings";
++const SECTION_KEY: &CStr = c"NYAACORD_SETTINGS_SECTION";
++const SECTION_TEXT: &CStr = c"NyaaCord Settings";
+ 
+@@ -306,3 +306,3 @@
+       log::info!(
+-         "desktop settings: Sunbird has its own entry, page {} stays Phoenix",
++         "desktop settings: NyaaCord has its own entry, page {} stays Phoenix",
+          phoenix_page()
+@@ -321,7 +321,6 @@
+ 
+-/// Falls back to page 24 as Sunbird: its `Phoenix` name and the `PHOENIX` that
+-/// ends its id replaced in place.
++/// The fallback row has seven bytes. The page heading shows the full name.
+ fn relabel(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+-   const NAME: &[u8] = b"Sunbird";
+-   const SUFFIX: &[u8] = b"SUNBIRD";
++   const NAME: &[u8] = b"Plugins";
++   const SUFFIX: &[u8] = b"PLUGINS";
+    const _: () = assert!(NAME.len() == b"Phoenix".len());
+@@ -335,4 +334,4 @@
+    // SAFETY: exact-length string patches from `prepare`, before Discord's
+-   // threads run. The id holds the suffix, so it becomes `DESKTOP_SUNBIRD`,
+-   // `DESKTOP_SUNBIRD_DEV` or `SUNBIRD`.
++   // threads run. The id holds the suffix, so it becomes `DESKTOP_PLUGINS`,
++   // `DESKTOP_PLUGINS_DEV` or `PLUGINS`.
+    let written = unsafe {
+@@ -345,3 +344,3 @@
+          let _ = MODE.set(Mode::TakeOver);
+-         log::info!("desktop settings: page {} is Sunbird", phoenix_page());
++         log::info!("desktop settings: page {} is Plugins", phoenix_page());
+       },
+@@ -547,5 +546,5 @@
+    if !hook_unselect(image, ix, &rows) {
+-      log::warn!("desktop settings: the active page stays selected beside Sunbird");
++      log::warn!("desktop settings: the active page stays selected beside NyaaCord");
+    } else if !hook_title(image, ix, page_offset) {
+-      log::warn!("desktop settings: the active page's title stays beside Sunbird");
++      log::warn!("desktop settings: the active page's title stays beside NyaaCord");
+    }
+@@ -558,3 +557,3 @@
+    if found(ix.hookable(select)).is_none() {
+-      log::warn!("desktop settings: page 24's own row stays under Sunbird");
++      log::warn!("desktop settings: page 24's own row stays under NyaaCord");
+       return;
+--- a/crates/runtime-desktop/src/views.rs
++++ b/crates/runtime-desktop/src/views.rs
+@@ -201,3 +201,3 @@
+    let image = &phoenix_runtime::state()
+-      .ok_or("Sunbird has not started")?
++      .ok_or("NyaaCord has not started")?
+       .image;
+--- a/crates/runtime/src/debug.rs
++++ b/crates/runtime/src/debug.rs
+@@ -10,5 +10,5 @@
+ pub const COMMAND: &str = "debug";
+-pub const DESCRIPTION: &str = "Send Sunbird's recent log and this device's details here";
++pub const DESCRIPTION: &str = "Send NyaaCord's recent log and this device's details here";
+ 
+-const FILE: &str = "sunbird-debug.txt";
++const FILE: &str = "nyaacord-debug.txt";
+ const BOUNDARY: &str = "sunbird-debug-report-boundary";
+@@ -42,3 +42,3 @@
+    let mut summary = format!(
+-      "**Sunbird debug report**\nSunbird {}",
++      "**NyaaCord debug report**\nNyaaCord {}",
+       crate::update::VERSION
+@@ -64,3 +64,3 @@
+ 
+-   let mut file = format!("Sunbird {}\n", crate::update::VERSION);
++   let mut file = format!("NyaaCord {}\n", crate::update::VERSION);
+    for (key, value) in &about {
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -527,3 +527,3 @@
+                return Err(Error::Js(format!(
+-                  "needs Sunbird {min}, update Sunbird first"
++                  "needs NyaaCord {min}, update NyaaCord first"
+                )));
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -189,3 +189,3 @@
+    Fetch(#[from] fetch::FetchError),
+-   #[error("update Sunbird to {version} first, the site's plugins need it")]
++   #[error("update NyaaCord to {version} first, the site's plugins need it")]
+    LoaderOutdated { version: String },
+--- a/crates/runtime/src/native.rs
++++ b/crates/runtime/src/native.rs
+@@ -460,3 +460,3 @@
+          "{opening} Native code can do anything Discord can: read your messages and token, act as \
+-          you, and run programs on this device. Sunbird cannot check or limit it. Allow it only \
++          you, and run programs on this device. NyaaCord cannot check or limit it. Allow it only \
+           if you trust whoever made {plugin}."
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -837,3 +837,3 @@
+    fn loader_update_hint(&self) -> &'static str {
+-      "restart Sunbird to update"
++      "restart NyaaCord to update"
+    }
+--- a/crates/runtime/src/repos.rs
++++ b/crates/runtime/src/repos.rs
+@@ -57,3 +57,3 @@
+    Fetch(String),
+-   #[error("{0} lists no plugins Sunbird can install")]
++   #[error("{0} lists no plugins NyaaCord can install")]
+    Empty(String),
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -126,3 +126,3 @@
+    Manifest { name: String },
+-   #[error("{name}: needs Sunbird {min} or newer")]
++   #[error("{name}: needs NyaaCord {min} or newer")]
+    TooOld { name: String, min: String },
+@@ -130,3 +130,3 @@
+    /// grows, so the plugin was built for a newer Sunbird.
+-   #[error("{name}: needs a newer Sunbird ({detail})")]
++   #[error("{name}: needs a newer NyaaCord ({detail})")]
+    Outdated { name: String, detail: String },
+--- a/crates/sigs/src/locate/abi.rs
++++ b/crates/sigs/src/locate/abi.rs
+@@ -61,3 +61,3 @@
+          return Err(format!(
+-            "{name} {func:#x} never writes the return slot Sunbird passes it"
++            "{name} {func:#x} never writes the return slot NyaaCord passes it"
+          ));
+@@ -73,3 +73,3 @@
+             return Err(format!(
+-               "{name} {func:#x} reads through its argument {index} at {at:#x}, where Sunbird \
++               "{name} {func:#x} reads through its argument {index} at {at:#x}, where NyaaCord \
+                 passes a length"
+--- a/crates/themes/src/import.rs
++++ b/crates/themes/src/import.rs
+@@ -32,3 +32,3 @@
+    Invalid { reason: String },
+-   #[error("the theme sets no colors Sunbird can apply")]
++   #[error("the theme sets no colors NyaaCord can apply")]
+    NoTokens,
+--- a/crates/ui-desktop/src/dashboard.html
++++ b/crates/ui-desktop/src/dashboard.html
+@@ -5,3 +5,3 @@
+ <meta name="viewport" content="width=device-width, initial-scale=1" />
+-<title>Sunbird DevTools</title>
++<title>NyaaCord DevTools</title>
+ <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='14' fill='%23f59e0b'/><circle cx='16' cy='16' r='5' fill='%23fff3b0'/></svg>" />
+@@ -359,3 +359,3 @@
+ <header>
+-  <div class="brand">Sunbird DevTools</div>
++  <div class="brand">NyaaCord DevTools</div>
+   <div class="levels" id="tabs" role="group" aria-label="Panels">
+--- a/crates/ui-desktop/src/lib.rs
++++ b/crates/ui-desktop/src/lib.rs
+@@ -141,3 +141,3 @@
+             if copy(&url).is_ok() {
+-               Os::notify("Sunbird", &format!("Copied {url}"));
++               Os::notify("NyaaCord", &format!("Copied {url}"));
+             }
+@@ -358,4 +358,4 @@
+    pub const PLUGIN: Self = Self {
+-      title:      "Install Sunbird Plugin (.js, .wasm)",
+-      label:      "Sunbird Plugins",
++      title:      "Install NyaaCord Plugin (.js, .wasm)",
++      label:      "NyaaCord Plugins",
+       extensions: &["js", "wasm"],
+@@ -363,3 +363,3 @@
+    pub const THEME: Self = Self {
+-      title:      "Import Sunbird Theme (.css, .json)",
++      title:      "Import NyaaCord Theme (.css, .json)",
+       label:      "Themes",
+@@ -513,3 +513,3 @@
+    if !in_app(message, None) {
+-      Os::notify("Sunbird", message);
++      Os::notify("NyaaCord", message);
+    }
+@@ -529,3 +529,3 @@
+          if !in_app(title, None) {
+-            Os::notify("Sunbird", title);
++            Os::notify("NyaaCord", title);
+          }
+@@ -557,3 +557,3 @@
+    fn dashboard_html_is_embedded() {
+-      assert!(DASHBOARD_HTML.contains("<title>Sunbird"));
++      assert!(DASHBOARD_HTML.contains("<title>NyaaCord"));
+       assert!(DASHBOARD_HTML.contains("/eval"));
+--- a/crates/ui-desktop/src/linux.rs
++++ b/crates/ui-desktop/src/linux.rs
+@@ -100,3 +100,3 @@
+       {
+-         log::info!("notifications: notify-send has no buttons or ids, Sunbird's pages show them");
++         log::info!("notifications: notify-send has no buttons or ids, NyaaCord's pages show them");
+          return NotifyCaps::default();
+@@ -136,3 +136,3 @@
+    let mut send = Command::new("notify-send");
+-   send.args(["--app-name=Sunbird", "--print-id"]).args(flags);
++   send.args(["--app-name=NyaaCord", "--print-id"]).args(flags);
+    if let Some(id) = replace(tag) {
+@@ -233,4 +233,4 @@
+     from gi.repository import AppIndicator3 as AI
+-tray = AI.Indicator.new("sunbird", sys.argv[1], AI.IndicatorCategory.APPLICATION_STATUS)
+-tray.set_title("Sunbird")
++tray = AI.Indicator.new("nyaacord", sys.argv[1], AI.IndicatorCategory.APPLICATION_STATUS)
++tray.set_title("NyaaCord")
+ menu = Gtk.Menu()
+@@ -326,3 +326,3 @@
+          let _ = dialog("notify-send", &[
+-            "--app-name=Sunbird",
++            "--app-name=NyaaCord",
+             "--urgency=critical",
+@@ -368,3 +368,3 @@
+       let launcher = Self::launcher()
+-         .ok_or_else(|| platform("the Sunbird launcher is not installed".to_owned()))?;
++         .ok_or_else(|| platform("the NyaaCord launcher is not installed".to_owned()))?;
+       // `sunbird-linux.sh` refuses homes with spaces or quotes, so the path
+@@ -372,4 +372,4 @@
+       let text = format!(
+-         "[Desktop Entry]\nType=Application\nName=Sunbird\nComment=Discord with \
+-          Sunbird\nExec=\"{}\"\nIcon=discord\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
++         "[Desktop Entry]\nType=Application\nName=NyaaCord\nComment=Discord with \
++          NyaaCord\nExec=\"{}\"\nIcon=discord\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+          launcher.display()
+@@ -436,3 +436,3 @@
+       let mut send = Command::new("notify-send");
+-      send.args(["--app-name=Sunbird", "--", title, body]);
++      send.args(["--app-name=NyaaCord", "--", title, body]);
+       if let Err(err) = spawn_reaped(&mut send) {
+@@ -458,3 +458,3 @@
+          if let Err(err) = start_indicator() {
+-            log::info!("tray: {err}, press Ctrl+Shift+X in Discord for Sunbird DevTools");
++            log::info!("tray: {err}, press Ctrl+Shift+X in Discord for NyaaCord DevTools");
+          }
+@@ -464,28 +464,7 @@
+ 
+-/// Sunbird's tray icon, written beside the launcher in
+-/// `$XDG_DATA_HOME/sunbird`. Its file name is what the tray host looks up:
+-/// Plasma draws Discord's app icon for anything named `com.discord.libdiscord`,
+-/// whatever the file holds.
+-const TRAY_ICON: &[u8] = include_bytes!("tools.sunbird.Sunbird.png");
+-
+-/// Sunbird's own icon, else Discord's from its `AppImage` or package, else
+-/// Discord's icon name.
+ fn icon() -> String {
+-   if let Some(dir) = data_home().map(|data| data.join("sunbird")) {
+-      let png = dir.join("tools.sunbird.Sunbird.png");
+-      let current = std::fs::read(&png).is_ok_and(|bytes| bytes == TRAY_ICON);
+-      let written = if current {
+-         Ok(())
+-      } else {
+-         std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&png, TRAY_ICON))
+-      };
+-      match written {
+-         Ok(()) => return png.to_string_lossy().into_owned(),
+-         Err(err) => {
+-            log::warn!(
+-               "tray: writing {}: {err}, using Discord's icon",
+-               png.display()
+-            );
+-         },
+-      }
++   if let Ok(icon) = env::var("NYAACORD_ICON")
++      && std::path::Path::new(&icon).is_file()
++   {
++      return icon;
+    }
+@@ -544,3 +523,3 @@
+                "tray: needs python3 with GTK 3 and AppIndicator bindings; press Ctrl+Shift+X in \
+-                Discord for Sunbird DevTools"
++                Discord for NyaaCord DevTools"
+             );
+--- a/crates/ui-desktop/src/windows.rs
++++ b/crates/ui-desktop/src/windows.rs
+@@ -384,3 +384,3 @@
+             } else if dist <= 12.5 {
+-               0xFFF5_9E0B // Sunbird amber
++               0xFFF5_9E0B // NyaaCord amber
+             } else if dist <= 14.5 {
+@@ -447,3 +447,3 @@
+    nid.h_icon = icon;
+-   fill_wide(&mut nid.sz_tip, "Sunbird — Click for DevTools");
++   fill_wide(&mut nid.sz_tip, "NyaaCord — Click for DevTools");
+    // SAFETY: `hwnd` and `icon` are live Win32 handles on the tray thread.
+@@ -468,3 +468,3 @@
+    let class_name = wide("SunbirdTrayWindow");
+-   let title = wide("Sunbird");
++   let title = wide("NyaaCord");
+    let taskbar_msg_name = wide("TaskbarCreated");
+@@ -1166,3 +1166,3 @@
+       Error::Platform {
+-         message: "the Sunbird launcher is not installed".to_owned(),
++         message: "the NyaaCord launcher is not installed".to_owned(),
+       }
+@@ -1527,3 +1527,3 @@
+       let registered = *REGISTERED.get_or_init(|| {
+-         super::write_value(APP_KEY, "DisplayName", Some("Sunbird"))
++         super::write_value(APP_KEY, "DisplayName", Some("NyaaCord"))
+             .inspect_err(|err| log::info!("toast: {err}"))

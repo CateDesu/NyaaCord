@@ -154,7 +154,7 @@ fn shared_session(url: &str) -> Result<*mut c_void, FetchError> {
    if !existing.is_null() {
       return Ok(existing);
    }
-   let agent = wide("Sunbird");
+   let agent = wide("NyaaCord");
    // SAFETY: `agent` is NUL-terminated UTF-16 and `WinHttpOpen` session handles
    // are thread-safe for concurrent `WinHttpConnect` calls for process lifetime.
    let session = unsafe {

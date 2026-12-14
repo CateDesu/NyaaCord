@@ -880,7 +880,7 @@ managed_helpers_current() {
 
 usage() {
    cat <<'USAGE'
-Usage: sunbird [options] [-- Discord arguments]
+Usage: NyaaCord [options] [-- Discord arguments]
 
 Options:
   --check-update        Check GitHub Releases for a newer NyaaCord version
@@ -1183,4 +1183,4 @@ for obsolete in "$home"/sunbird.png "$home"/sunbird-*.png "$legacy_entry"; do
 done
 refresh_desktop_cache "$data/applications"
 
-echo "NyaaCord is installed. Open \"NyaaCord\" from your app menu or run $home/sunbird."
+echo "NyaaCord is installed. Open \"NyaaCord\" from your app menu."

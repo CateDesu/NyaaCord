@@ -1,4 +1,4 @@
-//! Injects a native GPUI **Sunbird** tab directly into Desktop Phoenix's User
+//! Injects a native GPUI **Plugins** tab directly into Desktop Phoenix's User
 //! Settings sidebar and renders native Mana GPUI settings controls when
 //! selected.
 //!
@@ -6,8 +6,8 @@
 //! via an APC queued by `DllMain` on Windows or the constructor on Linux before
 //! Discord initializes:
 //! 1. Relabel settings page `24` (`Other -> Phoenix`, right above `Log Out`) to
-//!    `Sunbird` by replacing the unique 22-byte `.rdata` string
-//!    `PhoenixDESKTOP_PHOENIX` in-place with `SunbirdDESKTOP_SUNBIRD`.
+//!    `Plugins` by replacing the unique 22-byte `.rdata` string
+//!    `PhoenixDESKTOP_PHOENIX` in-place with `PluginsDESKTOP_PLUGINS`.
 //! 2. Unconditionally show page `24` in `is_page_visible` by tightening the
 //!    `cmp r8d, 0xf` range guard (`pages 9..=24`) to `0x0e` (`pages 9..=23`),
 //!    so page `24` falls through to `return true`.
@@ -36,7 +36,7 @@ use crate::gpui::{
    RawAnyElement,
 };
 
-const SUNBIRD_PAGE: u8 = 24;
+const PLUGINS_PAGE: u8 = 24;
 
 type SectionFn = unsafe extern "C" fn(
    sret: *mut RawAnyElement,
@@ -61,8 +61,8 @@ pub fn install(image: &Image<'static>) {
 }
 
 fn patch_sidebar_label(image: &Image<'static>) {
-   const NEW_NAME: &[u8] = b"Sunbird";
-   const NEW_ID: &[u8] = b"SUNBIRD";
+   const NEW_NAME: &[u8] = b"Plugins";
+   const NEW_ID: &[u8] = b"PLUGINS";
    const _: () = assert!(NEW_NAME.len() == b"Phoenix".len());
    const _: () = assert!(NEW_ID.len() == b"PHOENIX".len());
 
@@ -80,7 +80,7 @@ fn patch_sidebar_label(image: &Image<'static>) {
       return;
    }
    match unsafe { image.write_code(label.id, NEW_ID) } {
-      Ok(()) => log::info!("desktop settings: relabeled page 24 to Sunbird"),
+      Ok(()) => log::info!("desktop settings: relabeled page 24 to Plugins"),
       Err(err) => log::warn!("desktop settings: relabel id failed: {err}"),
    }
 }
@@ -150,7 +150,7 @@ unsafe extern "C" fn section_detour(
       // SAFETY: `host_state` is Discord's live `&mut HostState` for this render
       // call.
       let page = unsafe { *host_state.cast::<u8>().add(offset) };
-      if page == SUNBIRD_PAGE {
+      if page == PLUGINS_PAGE {
          let rendered =
             std::panic::catch_unwind(|| gpui::render_sunbird_page(sret)).unwrap_or(false);
          if rendered {

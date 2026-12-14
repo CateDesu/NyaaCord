@@ -1996,7 +1996,7 @@ fn render_catalog_tab(
       b.action_row(
          "sunbird-catalog-refresh",
          "Official Plugin Catalog",
-         "Install plugins directly from assets.sunbird.tools.",
+         "Browse and install plugins.",
          "Refresh",
          BtnVariant::Secondary,
          BtnSize::Small,
@@ -2013,7 +2013,7 @@ fn render_catalog_tab(
             box_div,
             b.text_block(
                "Fetching catalog...",
-               "Loading official plugins from assets.sunbird.tools.",
+               "Loading the plugin catalog...",
             ),
          );
          root = b.push_div(root, box_div);
@@ -2024,7 +2024,7 @@ fn render_catalog_tab(
             box_div,
             b.text_block(
                "Fetching catalog...",
-               "Loading official plugins from assets.sunbird.tools.",
+               "Loading the plugin catalog...",
             ),
          );
          root = b.push_div(root, box_div);

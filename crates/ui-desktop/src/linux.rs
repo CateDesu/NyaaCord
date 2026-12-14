@@ -29,7 +29,7 @@ try:
 except (ValueError, ImportError):
     gi.require_version("AppIndicator3", "0.1")
     from gi.repository import AppIndicator3 as AI
-tray = AI.Indicator.new("sunbird", sys.argv[1], AI.IndicatorCategory.APPLICATION_STATUS)
+tray = AI.Indicator.new("nyaacord", sys.argv[1], AI.IndicatorCategory.APPLICATION_STATUS)
 tray.set_title("NyaaCord")
 menu = Gtk.Menu()
 for at, label in enumerate(sys.argv[2:]):
@@ -152,7 +152,10 @@ impl DesktopHost for Host {
    fn start_tray() {
       static STARTED: Once = Once::new();
       // Phoenix already has a Linux tray icon.
-      if !env::var("SUNBIRD_TRAY").is_ok_and(|value| value == "1") {
+      if !env::var("NYAACORD_TRAY")
+         .or_else(|_| env::var("SUNBIRD_TRAY"))
+         .is_ok_and(|value| value == "1")
+      {
          return;
       }
       STARTED.call_once(|| {
