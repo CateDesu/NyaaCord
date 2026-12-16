@@ -1,5 +1,5 @@
 // @description Prevents Discord from sending typing indicators
-// @version 2.2.0
+// @version 2.2.1
 // @author mantikafasi
 // @permissions discord-write messages
 
@@ -71,6 +71,7 @@ if (stored !== enabled) {
 syncHooks(enabled);
 
 button = phoenix.ui.addComposerButton({
+  placement: "start",
   icon: ICON,
   label: buttonLabel(enabled),
   tooltip: buttonLabel(enabled),

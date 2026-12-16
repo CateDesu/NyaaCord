@@ -20,7 +20,9 @@ for (const local of [true, false]) {
       settings: { define: ({ enabled }) => ({ enabled: enabled.default }) },
       ui: { addComposerButton(options) {
         button = options;
-        return Object.assign(() => {}, { update() {} });
+        return Object.assign(() => { button = null; }, {
+          update(patch) { Object.assign(button, patch); },
+        });
       } },
       discord: { onRequest(filter, callback) {
         assert.deepEqual({ ...filter }, { method: "POST", pathPrefix: "/channels/", pathSuffix: "/typing" });
@@ -31,16 +33,25 @@ for (const local of [true, false]) {
     };
 
     runInNewContext(source, { phoenix });
+    assert.equal(button.placement, "start");
+    assert.equal(button.label, "Silent Typing: On");
     assert.equal(holds, Number(local));
     assert.equal(handlers.size, 1);
     assert.equal([...handlers][0](), false);
     button.onPress();
+    assert.equal(button.placement, "start");
+    assert.equal(button.label, "Silent Typing: Off");
+    assert.equal(button.tint, null);
     assert.equal(holds, 0);
     assert.equal(handlers.size, 0);
     button.onPress();
+    assert.equal(button.placement, "start");
+    assert.equal(button.label, "Silent Typing: On");
+    assert.equal(button.tint, 0xff5865f2);
     assert.equal(holds, Number(local));
     assert.equal(handlers.size, 1);
     unload();
+    assert.equal(button, null);
     assert.equal(holds, 0);
     assert.equal(handlers.size, 0);
   });

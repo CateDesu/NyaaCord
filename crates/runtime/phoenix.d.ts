@@ -1323,8 +1323,8 @@ declare namespace Phoenix {
     favoriteMedia?(): Remover;
     /// In the chat header, left of search.
     addHeaderButton(options: ButtonOptions): ButtonRemover;
-    /// In the message box, left of the emoji button.
-    addComposerButton(options: ButtonOptions): ButtonRemover;
+    /// Before emoji by default. On desktop, `placement: "start"` puts the button before GIF.
+    addComposerButton(options: ButtonOptions & { placement?: "start" }): ButtonRemover;
     /// A line under each message's content, or after its timestamp with `placement: "header"`.
     /// It runs once per message and place, and the result is kept until `update`.
     addMessageAccessory(options: {
