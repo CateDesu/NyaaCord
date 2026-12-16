@@ -416,104 +416,174 @@
  #[cfg(all(windows, target_arch = "x86_64"))]
 --- a/crates/runtime-desktop/src/composer.rs
 +++ b/crates/runtime-desktop/src/composer.rs
-@@ -192,16 +192,20 @@
+@@ -120,6 +120,7 @@
+    use std::{
+       cell::Cell,
+       ffi::c_void,
++      mem::MaybeUninit,
+       panic::{
+          self,
+          AssertUnwindSafe,
+@@ -151,9 +152,7 @@
+          RawAnyElement,
+          RawDiv,
+          RcFnVtbl,
+-         W_FULL,
+          build_raw_button,
+-         flex,
+          gpui_px,
+          gpui_rems,
+          h_row,
+@@ -190,7 +189,7 @@
+    /// Where a plugin button goes.
+    #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum Place {
-       /// The chat bar, ahead of the emoji button.
-       Composer,
+-      /// The chat bar, ahead of the emoji button.
 +      /// The chat bar, just before the GIF picker.
-+      ComposerStart,
+       Composer,
        /// The account row at the foot of the channel list, ahead of Mute.
        Account,
+@@ -206,7 +205,8 @@
+       }
     }
  
-    static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
-+   static START_BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
-    static ACCOUNT: Mutex<Vec<Button>> = Mutex::new(Vec::new());
+-   type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> RawAnyElement;
++   type Gift = MaybeUninit<RawAnyElement>;
++   type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> Gift;
  
-    fn list(place: Place) -> &'static Mutex<Vec<Button>> {
-       match place {
-          Place::Composer => &BUTTONS,
-+         Place::ComposerStart => &START_BUTTONS,
-          Place::Account => &ACCOUNT,
-       }
-    }
-@@ -219,7 +223,7 @@
-       }
-       drop(buttons);
-       match place {
--         Place::Composer => invalidate_composers(),
-+         Place::Composer | Place::ComposerStart => invalidate_composers(),
-          Place::Account => accessories::invalidate_discord_windows(),
-       }
-    }
-@@ -238,7 +242,8 @@
+    static ORIG: OnceLock<RenderFn> = OnceLock::new();
  
-    /// Stops drawing the buttons `ids`, wherever they are.
-    pub fn remove(ids: &[u64]) {
--      let [composer_changed, account_changed] = [Place::Composer, Place::Account].map(|place| {
-+      let rows = [Place::ComposerStart, Place::Composer, Place::Account];
-+      let [start_changed, composer_changed, account_changed] = rows.map(|place| {
-          let mut buttons = list(place).lock().unwrap_or_else(PoisonError::into_inner);
-          let before = buttons.len();
-          buttons.retain(|button| !ids.contains(&button.id));
-@@ -246,7 +251,7 @@
-       });
-       if account_changed {
-          accessories::invalidate_discord_windows();
--      } else if composer_changed {
-+      } else if composer_changed || start_changed {
-          invalidate_composers();
-       }
+@@ -268,7 +268,7 @@
+       };
+       // SAFETY: runs from `prepare` before Discord's threads, and `detour` has
+       // the render's signature on every desktop, five arguments and an
+-      // `AnyElement` returned through the return slot.
++      // `Option<AnyElement>` returned through the return slot.
+       let Some(orig) = (unsafe {
+          crate::hook::<RenderFn>(
+             image,
+@@ -281,13 +281,6 @@
+       };
+       let _ = ORIG.set(orig);
+       log::info!("composer buttons: hooked the button row @ {func:#x}");
+-      let emoji =
+-         crate::located::get("composer::composer_emoji", || composer::composer_emoji(ix, func));
+-      match emoji {
+-         Ok(Some(emoji)) => install_emoji(image, emoji),
+-         Ok(None) => {},
+-         Err(err) => log::warn!("composer buttons: {err}, plugin buttons stay off"),
+-      }
+       install_ids(image);
+       #[cfg(any(x86_desktop, arm64_desktop))]
+       if ids_hooked() {
+@@ -296,43 +289,6 @@
+       install_tooltips(ix);
     }
-@@ -356,6 +361,7 @@
+ 
+-   static ORIG_EMOJI: OnceLock<RenderFn> = OnceLock::new();
+-
+-   /// Hooks the emoji button's own render, where the bar names its wrapper
+-   /// once the button is a component of its own.
+-   fn install_emoji(image: &Image<'static>, func: usize) {
+-      // SAFETY: runs from `prepare` before Discord's threads, and the emoji
+-      // button's render has the bar's signature.
+-      if let Some(orig) = unsafe {
+-         crate::hook::<RenderFn>(
+-            image,
+-            func,
+-            emoji_detour as *const () as usize,
+-            "composer buttons: emoji button hook failed",
+-         )
+-      } {
+-         let _ = ORIG_EMOJI.set(orig);
+-         log::info!("composer buttons: hooked the emoji button @ {func:#x}");
+-      }
+-   }
+-
+-   unsafe extern "C" fn emoji_detour(
+-      a0: usize,
+-      a1: usize,
+-      a2: usize,
+-      a3: usize,
+-      a4: usize,
+-   ) -> RawAnyElement {
+-      let orig = *ORIG_EMOJI
+-         .get()
+-         .expect("the detour only runs once ORIG_EMOJI is set");
+-      let in_bar = IN_BAR.replace(true);
+-      // SAFETY: forwards every argument to the render.
+-      let out = unsafe { orig(a0, a1, a2, a3, a4) };
+-      IN_BAR.set(in_bar);
+-      out
+-   }
+-
+    type DivIdFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *const u8, usize) -> *mut RawDiv;
+ 
+    static ORIG_ID: OnceLock<DivIdFn> = OnceLock::new();
+@@ -342,27 +298,19 @@
+       static IN_BAR: Cell<bool> = const { Cell::new(false) };
+    }
+ 
+-   /// The emoji button's wrapper, which the plugin buttons join.
+-   const ANCHOR: &[u8] = b"emoji-tooltip";
+    /// The account row's microphone button and its menu chevron, which the
+    /// account buttons go ahead of.
+    const ACCOUNT_ANCHOR: &[u8] = b"account-input-pair";
+    /// The account row's buttons are 2rem boxes around 1.25rem icons.
+    const ACCOUNT_PAD_REMS: f32 = 0.375;
+    const ACCOUNT_GAP_REMS: f32 = 0.5;
+-   /// The chat bar's icons sit 2.5rem apart, so they follow Discord's zoom:
+-   /// 1.25rem boxes with 1.25rem between ours, and less before the emoji
+-   /// button, whose element is wider than its icon.
     pub const ICON_REMS: f32 = 1.25;
     const GAP_REMS: f32 = 1.25;
-    const EMOJI_GAP_REMS: f32 = 0.875;
+-   const EMOJI_GAP_REMS: f32 = 0.875;
+-   /// The bar puts less before the emoji button's wrapper than between its
+-   /// other buttons, measured 0.375rem short.
+-   const LEAD_REMS: f32 = 0.375;
 +   const GIFT_GAP_REMS: f32 = 0.5;
-    /// The bar puts less before the emoji button's wrapper than between its
-    /// other buttons, measured 0.375rem short.
-    const LEAD_REMS: f32 = 0.375;
-@@ -432,14 +438,32 @@
+    /// `CursorStyle::PointingHand`.
+    const CURSOR_POINTING_HAND: u8 = 5;
+ 
+-   /// Hooks `Div::id`, where the chat bar names the emoji button's wrapper.
++   /// Hooks `Div::id` for the input field, hidden rows and account controls.
+    /// arm64 returns the div through `x8`, which `hook_sret` adapts.
+    fn install_ids(image: &Image<'static>) {
+       let addr = crate::modal::DIV_ID.load(Ordering::Acquire);
+@@ -416,9 +364,7 @@
+       if in_box && id == b"autocomplete-listbox" {
+          super::input::LIST_DRAWN.set(true);
+       }
+-      if in_bar && id == ANCHOR {
+-         let _ = panic::catch_unwind(AssertUnwindSafe(|| join(out)));
+-      } else if in_panel && crate::user_panel::is_anchor(id) {
++      if in_panel && crate::user_panel::is_anchor(id) {
+          crate::user_panel::join(out);
+       } else if in_panel && id == ACCOUNT_ANCHOR {
+          let _ = panic::catch_unwind(AssertUnwindSafe(|| join_account(out)));
+@@ -432,40 +378,20 @@
        ORIG_ID.get().is_some()
     }
  
-+   fn composer_row(place: Place) -> Option<RawDiv> {
-+      let buttons = list(place).lock().unwrap_or_else(PoisonError::into_inner);
-+      if buttons.is_empty() {
-+         return None;
-+      }
-+      let mut row = h_row(0.0, false)?;
-+      style_div(&mut row, |s| s.lengths(&s.at.gap, gpui_rems(GAP_REMS)));
-+      for button in buttons.iter() {
-+         if let Some(cell) = icon_button(button, 0.0) {
-+            row = push_cell(row, cell, button, "sunbird-composer");
-+         }
-+      }
-+      drop(buttons);
-+      Some(row)
-+   }
-+
-    /// Lays the emoji button's wrapper out as a row and puts the plugin buttons
-    /// in it, ahead of the emoji button Discord adds next.
-    fn join(wrapper: *mut RawDiv) {
-       const ALIGN_CENTER: u8 = 4;
--      let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
--      if buttons.is_empty() {
+-   /// Lays the emoji button's wrapper out as a row and puts the plugin buttons
+-   /// in it, ahead of the emoji button Discord adds next.
+-   fn join(wrapper: *mut RawDiv) {
+-      const ALIGN_CENTER: u8 = 4;
++   fn composer_row() -> Option<RawDiv> {
+       let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
+       if buttons.is_empty() {
 -         return;
 -      }
-+      let Some(mut ours) = composer_row(Place::Composer) else {
-+         return;
-+      };
-+      style_div(&mut ours, |s| {
-+         s.length(s.at.padding[3], gpui_rems(LEAD_REMS));
-+      });
-       // SAFETY: `wrapper` holds the div `Div::id` just returned, and gets back
-       // the div it becomes.
-       let div = unsafe { ptr::read(wrapper) };
-@@ -450,19 +474,6 @@
-          s.lengths(&s.at.gap, gpui_rems(EMOJI_GAP_REMS));
-          s.set(s.at.align_items, ALIGN_CENTER);
-       });
+-      // SAFETY: `wrapper` holds the div `Div::id` just returned, and gets back
+-      // the div it becomes.
+-      let div = unsafe { ptr::read(wrapper) };
+-      let Some(mut div) = flex(div) else {
+-         return;
+-      };
+-      style_div(&mut div, |s| {
+-         s.lengths(&s.at.gap, gpui_rems(EMOJI_GAP_REMS));
+-         s.set(s.at.align_items, ALIGN_CENTER);
+-      });
 -      let Some(mut ours) = h_row(0.0, false) else {
 -         return;
 -      };
@@ -521,25 +591,51 @@
 -         s.lengths(&s.at.gap, gpui_rems(GAP_REMS));
 -         s.length(s.at.padding[3], gpui_rems(LEAD_REMS));
 -      });
--      for button in buttons.iter() {
--         if let Some(cell) = icon_button(button, 0.0) {
++         return None;
++      }
++      let mut row = h_row(0.0, false)?;
++      style_div(&mut row, |s| s.lengths(&s.at.gap, gpui_rems(GAP_REMS)));
+       for button in buttons.iter() {
+          if let Some(cell) = icon_button(button, 0.0) {
 -            ours = push_cell(ours, cell, button, "sunbird-composer");
--         }
--      }
--      drop(buttons);
-       div = push_div(div, ours);
-       // SAFETY: as above.
-       unsafe { ptr::write(wrapper, div) };
-@@ -737,7 +748,7 @@
++            row = push_cell(row, cell, button, "sunbird-composer");
+          }
+       }
+       drop(buttons);
+-      div = push_div(div, ours);
+-      // SAFETY: as above.
+-      unsafe { ptr::write(wrapper, div) };
++      Some(row)
+    }
+ 
+    /// Puts the account buttons first in the microphone pair, so they sit
+@@ -713,9 +639,8 @@
+       a2: usize,
+       a3: usize,
+       a4: usize,
+-   ) -> RawAnyElement {
++   ) -> Gift {
+       let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
+-      // The emoji button's wrapper is named while the bar renders.
+       let in_bar = IN_BAR.replace(true);
+       #[cfg(any(x86_desktop, arm64_desktop))]
+       let previous_field = super::input::FIELD_DRAWN.replace(false);
+@@ -737,7 +662,13 @@
        }
        #[cfg(any(x86_desktop, target_os = "macos"))]
        super::input::LIST_DRAWN.set(previous_list);
 -      let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(&raw mut out)));
-+      let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(&mut out)));
++      let _ = panic::catch_unwind(AssertUnwindSafe(|| {
++         // SAFETY: the render just returned this optional Gift element.
++         let gift = unsafe { gift_element(&mut out) };
++         if let Some(row) = decorate(gift) {
++            write_any(row, out.as_mut_ptr());
++         }
++      }));
        out
     }
  
-@@ -756,13 +767,23 @@
+@@ -756,20 +687,33 @@
        }
     }
  
@@ -550,30 +646,55 @@
 -      if ORIG_ID.get().is_some() {
 -         return;
 -      }
-+   fn decorate(sret: &mut RawAnyElement) {
-+      if ids_hooked() {
-+         // This render returns the optional Gift slot. GIF follows it even
-+         // when Discord leaves Gift empty.
-+         let Some(actions) = composer_row(Place::ComposerStart) else {
-+            return;
-+         };
-+         let Some(mut row) = h_row(0.0, false) else {
-+            return;
-+         };
-+         style_div(&mut row, |s| s.lengths(&s.at.gap, gpui_rems(GIFT_GAP_REMS)));
-+         if push_any(&mut row, sret) {
-+            write_any(push_div(row, actions), sret);
-+         }
-+         return;
-+      }
-+      // Without Div::id all composer buttons share the original fallback row.
++   unsafe fn gift_element(slot: &mut Gift) -> Option<&mut RawAnyElement> {
++      // SAFETY: Discord writes only a zero first word for None. A nonzero
++      // word means it initialized the whole element.
++      unsafe { (slot.as_ptr().cast::<usize>().read() != 0).then(|| slot.assume_init_mut()) }
++   }
++
++   fn decorate(gift: Option<&mut RawAnyElement>) -> Option<RawDiv> {
++      let actions = if ids_hooked() {
++         composer_row()?
++      } else {
++         text_buttons()?
++      };
++      // The GIF picker follows this slot even when Gift is hidden.
++      let Some(gift) = gift else {
++         return Some(actions);
++      };
++      let mut row = h_row(0.0, false)?;
++      style_div(&mut row, |s| s.lengths(&s.at.gap, gpui_rems(GIFT_GAP_REMS)));
++      push_any(&mut row, gift).then(|| push_div(row, actions))
++   }
++
++   fn text_buttons() -> Option<RawDiv> {
        let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
        if buttons.is_empty() {
-          return;
-@@ -799,15 +820,9 @@
-          style.length(style.at.min_size[0], gpui_px(0.0));
-          style.float(style.at.flex_shrink, 1.0);
-       });
+-         return;
+-      }
+-      let Some(mut row) = h_row(4.0, false) else {
+-         return;
+-      };
++         return None;
++      }
++      let mut row = h_row(4.0, false)?;
+       for button in buttons.iter() {
+          let variant = if button.tint.is_some() {
+             BtnVariant::Primary
+@@ -789,25 +733,7 @@
+          }
+       }
+       drop(buttons);
+-      let Some(mut bar) = raw_div() else {
+-         return;
+-      };
+-      // The bar fills its parent, so it shrinks to the width the buttons leave.
+-      style_div(&mut row, |style| style.length(style.at.size[0], W_FULL));
+-      style_div(&mut bar, |style| {
+-         style.length(style.at.size[0], W_FULL);
+-         style.length(style.at.min_size[0], gpui_px(0.0));
+-         style.float(style.at.flex_shrink, 1.0);
+-      });
 -      // SAFETY: moves the rendered element out of `sret`, which gets it back or
 -      // the row holding it.
 -      let mut orig = unsafe { ptr::read(sret) };
@@ -583,12 +704,28 @@
 -         return;
 -      }
 -      write_any(push_div(row, bar), sret);
-+      if push_any(&mut bar, sret) {
-+         write_any(push_div(row, bar), sret);
-+      }
++      Some(row)
     }
  
     static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
+@@ -853,4 +779,17 @@
+          tx
+       })
+    }
++
++   #[test]
++   fn hidden_gift_has_only_a_zero_word() {
++      let mut hidden = Gift::uninit();
++      let mut shown = Gift::zeroed();
++      // SAFETY: model both return layouts without passing them to GPUI.
++      unsafe {
++         hidden.as_mut_ptr().cast::<usize>().write(0);
++         shown.as_mut_ptr().cast::<usize>().write(1);
++         assert!(gift_element(&mut hidden).is_none());
++         assert!(gift_element(&mut shown).is_some());
++      }
++   }
+ }
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
 @@ -531,7 +531,7 @@
@@ -1322,25 +1459,6 @@
        ("unlockAvatarViewer", Hold::AvatarViewer),
        ("unlockStreamQuality", Hold::StreamQuality),
     ] {
-@@ -2721,12 +2729,12 @@
-    ui.set(
-       "addComposerButton",
-       Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
--         add_composer_button(
--            &ctx,
--            &composer_owner,
--            &options,
--            composer::buttons::Place::Composer,
--         )
-+         use composer::buttons;
-+         let place = match options.get::<_, Option<String>>("placement")?.as_deref() {
-+            Some("start") if buttons::ids_hooked() => buttons::Place::ComposerStart,
-+            _ => buttons::Place::Composer,
-+         };
-+         add_composer_button(&ctx, &composer_owner, &options, place)
-       })?,
-    )?;
-    let account_owner = plugin.to_owned();
 @@ -2801,7 +2809,7 @@
        ));
     }
@@ -2096,9 +2214,9 @@
 -    /// source, drawn in the bar's icon color, or in `tint` while it is set; a `res://` icon shows
 -    /// `label` instead.
 -    addComposerButton(options: ButtonOptions): ButtonRemover;
-+    /// In the message box, before emoji by default. On desktop, `placement: "start"` puts
-+    /// the button before GIF. Desktop draws SVG source in the bar's icon color or `tint`,
-+    /// and shows `label` for a `res://` icon.
++    /// Desktop groups plugin buttons left of GIF. The optional `placement: "start"`
++    /// is still accepted for compatibility. SVG icons use the bar color or `tint`.
++    /// A `res://` icon shows `label` instead.
 +    addComposerButton(options: ButtonOptions & { placement?: "start" }): ButtonRemover;
      /// In the account row at the foot of the channel list, left of Mute, drawn like its buttons:
      /// `icon` as SVG source in the row's icon color, or in `tint` while it is set, with `label` as
@@ -2508,3 +2626,17 @@
           if matches!(mnemonic, Mnemonic::And | Mnemonic::Or | Mnemonic::Mov)
              && insn.op0_kind() == OpKind::Memory
              && slot.is_none()
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -1932,11 +1932,6 @@
+    out
+ }
+ 
+-/// `div` laid out as a flex row.
+-pub fn flex(div: RawDiv) -> Option<RawDiv> {
+-   Some(chain(SYMBOLS.get()?.div_flex, div))
+-}
+-
+ /// An SVG registered at `path`, `size` square (a [`gpui_px`] or
+ /// [`gpui_rems`] length) in `color`, or `None` where SVGs cannot be drawn.
+ pub fn svg_any(path: &'static str, size: u64, color: [f32; 4]) -> Option<RawAnyElement> {
