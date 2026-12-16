@@ -2360,3 +2360,151 @@
  const CALL_REACH: usize = 40;
  const CHILD_REACH: usize = 400;
  const ENV_REACH: isize = 0x80;
+--- a/crates/sigs/src/locate/favorite_media.rs
++++ b/crates/sigs/src/locate/favorite_media.rs
+@@ -1808,7 +1808,7 @@
+       .collect::<Vec<_>>();
+    let abi = Abi::of(ix.isa)?;
+    if let [constructor] = twice[..]
+-      && copies_slice(ix, abi, constructor)
++      && constructs_string(ix, abi, constructor, None)
+    {
+       return Ok(constructor);
+    }
+@@ -1818,13 +1818,33 @@
+       .ok_or_else(|| format!("twice-called String constructor matched {} times", twice.len()))
+ }
+ 
+-/// Whether `func`, taking `(out, ptr, len)`, copies `len` bytes from `ptr`.
+-fn copies_slice(ix: &Index<'_>, abi: Abi, func: usize) -> bool {
+-   Body::at(ix, abi, func).is_some_and(|body| {
+-      body.flow(ix).calls.iter().any(|call| {
+-         call.int(1) == Some(Val::Arg(1)) && call.int(2) == Some(Val::Arg(2))
+-      })
+-   })
++/// Other helpers copy the same slice, then use extra arguments to dispatch a UI event.
++/// Require the three String words and the return of the output pointer.
++fn constructs_string(ix: &Index<'_>, abi: Abi, func: usize, alloc: Option<usize>) -> bool {
++   let Some(mut body) = Body::at(ix, abi, func) else {
++      return false;
++   };
++   let Some(end) = body
++      .code
++      .iter()
++      .position(|insn| insn.mnemonic() == Mnemonic::Ret)
++   else {
++      return false;
++   };
++   body.code.truncate(end + 1);
++   let flow = body.flow(ix);
++   let [reserve, copy] = flow.calls.as_slice() else {
++      return false;
++   };
++   alloc.is_none_or(|target| reserve.target == Some(target))
++      && reserve.int(1) == Some(Val::Arg(2))
++      && copy.int(1) == Some(Val::Arg(1))
++      && copy.int(2) == Some(Val::Arg(2))
++      && matches!(
++         flow.output.as_slice(),
++         [(0, 8, _), (8, 8, _), (16, 8, Some(Val::Arg(2)))]
++      )
++      && flow.returned == Some(Val::Arg(0))
+ }
+ 
+ /// The lowest of the small `(out, ptr, len) -> out` functions that allocate
+@@ -1840,14 +1860,9 @@
+       .collect::<Vec<_>>();
+    found.sort_unstable();
+    found.dedup();
+-   found.into_iter().find(|&start| {
+-      copies_slice(ix, abi, start)
+-         && Body::at(ix, abi, start).is_some_and(|body| {
+-            body.flow(ix).calls.iter().any(|call| {
+-               call.target == Some(alloc) && call.int(1) == Some(Val::Arg(2))
+-            })
+-         })
+-   })
++   found
++      .into_iter()
++      .find(|&start| constructs_string(ix, abi, start, Some(alloc)))
+ }
+ 
+ /// The media `Vec`'s stride: an `imul reg, reg, size` in a small callee of the
+@@ -1923,6 +1938,43 @@
+    };
+ 
+    #[test]
++   fn slice_copy_must_return_a_string() {
++      use super::{Abi, constructs_string};
++      use crate::index::{
++         Index, Isa,
++         test_image::{BASE, image},
++      };
++      use phoenix_hook::image::{Format, FunctionStarts};
++
++      let matches = |tail: &[u8]| {
++         let mut code = vec![
++            0x49, 0x89, 0xFC, // save out, ptr and len
++            0x49, 0x89, 0xF5, 0x49, 0x89, 0xD6, 0x48, 0x89, 0xD6, // allocate len
++            0xE8, 0, 0, 0, 0, 0x4C, 0x89, 0xEE, // copy ptr, len
++            0x4C, 0x89, 0xF2, 0xE8, 0, 0, 0, 0,
++         ];
++         code.extend_from_slice(tail);
++         let start = BASE + code.len();
++         code.push(1);
++         let mut image = image(Format::MachO, code);
++         image.function_starts = Some(FunctionStarts::new(start, 1, BASE - 1));
++         let ix = Index::new(&image, Isa::X86_64 { win64: false });
++         constructs_string(&ix, Abi::of(ix.isa).unwrap(), BASE, None)
++      };
++      let mut string = [
++         0x49, 0x89, 0x1C, 0x24, // out.cap
++         0x49, 0x89, 0x44, 0x24, 8, // out.ptr
++         0x4D, 0x89, 0x74, 0x24, 16, // out.len
++         0x4C, 0x89, 0xE0, 0xC3, // return out
++      ];
++      assert!(matches(&string));
++      string[13] = 24;
++      assert!(!matches(&string));
++      // The UI helper passes the extra context to another call.
++      assert!(!matches(&[0x4C, 0x89, 0xC7, 0xE8, 0, 0, 0, 0, 0xC3]));
++   }
++
++   #[test]
+    fn media_fields_cannot_overlap_or_leave_the_allocation() {
+       assert!(validate_ranges(32, &mut [(24, 8), (0, 24)]).is_ok());
+       assert!(validate_ranges(32, &mut [(0, 24), (16, 8)]).is_err());
+--- a/crates/sigs/src/locate/favorite_media/flow.rs
++++ b/crates/sigs/src/locate/favorite_media/flow.rs
+@@ -223,6 +223,9 @@
+    pub compares: Vec<Compare>,
+    pub stores:   Vec<Store>,
+    pub fills:    Vec<Fill>,
++   /// Stores through the first argument, by offset, size and source.
++   pub output:   Vec<(i64, usize, Option<Val>)>,
++   pub returned: Option<Val>,
+ }
+ 
+ #[derive(Default)]
+@@ -504,6 +507,21 @@
+             Mnemonic::Pop => depth.and_then(|d| state.slots.get(&-d).copied()),
+             _ => None,
+          };
++         if mnemonic == Mnemonic::Ret {
++            flow.returned = state.regs.get(&Register::RAX).copied();
++         }
++         if insn.op0_kind() == OpKind::Memory
++            && insn.memory_index() == Register::None
++            && state.regs.get(&insn.memory_base()) == Some(&Val::Arg(0))
++            && matches!(
++               info.info(insn).op0_access(),
++               OpAccess::Write | OpAccess::ReadWrite
++            )
++         {
++            flow
++               .output
++               .push((insn.memory_displacement64().cast_signed(), size, value));
++         }
+          if matches!(mnemonic, Mnemonic::And | Mnemonic::Or | Mnemonic::Mov)
+             && insn.op0_kind() == OpKind::Memory
+             && slot.is_none()
