@@ -10,7 +10,7 @@
  resolver = "3"
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1203,6 +1203,7 @@
+@@ -1206,6 +1206,7 @@
   "log",
   "phoenix-hook",
   "phoenix-sigs",
@@ -18,25 +18,25 @@
   "regress",
   "rquickjs",
   "rusqlite",
-@@ -1292,6 +1293,18 @@
- dependencies = [
-  "flub",
-  "phoenix-wire",
-+ "serde",
-+ "serde_json",
-+]
+@@ -1298,6 +1299,18 @@
+  "serde",
+  "serde_json",
+ ]
 +
 +[[package]]
 +name = "phoenix-updater"
-+version = "0.8.1"
++version = "0.8.2"
 +dependencies = [
 + "flub",
 + "libc",
 + "log",
 + "misstep",
-  "serde",
-  "serde_json",
- ]
++ "serde",
++ "serde_json",
++]
+ 
+ [[package]]
+ name = "phoenix-wire"
 --- a/crates/runtime/Cargo.toml
 +++ b/crates/runtime/Cargo.toml
 @@ -6,6 +6,7 @@
@@ -108,7 +108,7 @@
  pub const SITE: &str = "https://sunbird.tools/";
  /// The stable channel's assets. Every channel's URL is built from this by
  /// [`Channel::assets`]; use [`assets`] for the running install's.
-@@ -384,10 +386,10 @@
+@@ -416,10 +418,10 @@
              .map_err(|e| e.to_string());
        }
        if self.registry.names.contains(name) {
@@ -121,7 +121,7 @@
        }
        if let Some(&crc) = self.wasm_plugins.get(name) {
           download_component(name, Some(crc)).map(crate::Code::Wasm)
-@@ -671,6 +673,9 @@
+@@ -703,6 +705,9 @@
  /// Asks the site what this install lacks, and remembers it for [`found`].
  /// `None` means up to date.
  fn query() -> Result<Option<Update>, String> {
@@ -131,7 +131,7 @@
     let site = Site::fetch()?;
     let kept = crate::platform()
        .and_then(<dyn crate::Platform>::discord_build)
-@@ -812,7 +817,7 @@
+@@ -840,7 +845,7 @@
           let newer = min.as_deref().is_some_and(outdated);
           if newer {
              log::info!(
@@ -140,7 +140,7 @@
              );
           }
           newer
-@@ -964,8 +969,8 @@
+@@ -992,8 +997,8 @@
              let (line, toast) = loader_updates().development_note().map_or_else(
                 || {
                    (
@@ -151,7 +151,7 @@
                    )
                 },
                 |note| {
-@@ -1007,7 +1012,7 @@
+@@ -1035,7 +1040,7 @@
        let Some(update) = update else {
           log::info!("update apply: up to date ({VERSION})");
           drop(slot);
@@ -160,7 +160,7 @@
           return;
        };
        // The site's plugins are built against its loader and can call API this
-@@ -1020,7 +1025,7 @@
+@@ -1048,7 +1053,7 @@
              return;
           }
           let msg = format!(
@@ -169,7 +169,7 @@
              platform.loader_update_hint()
           );
           slot.finish(Some(msg.clone()));
-@@ -1167,7 +1172,7 @@
+@@ -1195,7 +1200,7 @@
        && let Some(min) = crate::Header::from(source.as_str()).min_sunbird
        && outdated(&min)
     {
@@ -416,7 +416,7 @@
  #[cfg(all(windows, target_arch = "x86_64"))]
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -429,7 +429,7 @@
+@@ -531,7 +531,7 @@
  
     pub(crate) const fn title(self) -> &'static str {
        match self {
@@ -425,16 +425,16 @@
           Self::Plugins => "Plugins",
           Self::Themes => "Themes",
           Self::Catalog => "Plugin Catalog",
-@@ -490,7 +490,7 @@
+@@ -593,7 +593,7 @@
  
  /// The release this build belongs to. `update::VERSION` is the build stamp
  /// the site compares, which reads as noise in the header.
 -const RELEASE: &str = env!("CARGO_PKG_VERSION");
 +const RELEASE: &str = env!("NYAACORD_VERSION");
  
- /// The catalog's plugins by desktop support.
+ /// Whether the catalog lists the plugins that are already installed.
  #[derive(Clone, Copy, PartialEq, Eq)]
-@@ -638,7 +638,7 @@
+@@ -753,7 +753,7 @@
              } else {
                 crate::config::update(|config| config.developer_mode = false);
                 std::thread::spawn(crate::config::save_or_report);
@@ -443,7 +443,7 @@
              }
              crate::settings::refresh();
           },
-@@ -712,7 +712,6 @@
+@@ -838,13 +838,10 @@
  /// Runs a pressed button's or element's action. `window` and `app` are the
  /// live GPUI handles from the callback; actions that do not open a page or
  /// touch GPUI pass null for both.
@@ -451,7 +451,14 @@
  fn run(action: Action, window: *mut c_void, app: *mut c_void) {
     let _ = std::panic::catch_unwind(move || {
        match action {
-@@ -743,7 +742,7 @@
+-         Action::SetTab(tab) => {
+-            select_tab(tab);
+-         },
++         Action::SetTab(tab) => select_tab(tab),
+          Action::SetFilter(filter) => {
+             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+             ui.filter = filter;
+@@ -875,7 +872,7 @@
           Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
           Action::JoinServer => {
              if let Err(err) = phoenix_ui_desktop::open_url(general::SERVER_INVITE) {
@@ -460,7 +467,7 @@
              }
           },
           Action::ChannelStep(ChannelStep::Download) => crate::channel_gate::download(),
-@@ -764,7 +763,7 @@
+@@ -896,7 +893,7 @@
           Action::AddRepository => open_add_repository(),
           Action::RemoveRepository(url) => {
              if let Err(err) = phoenix_runtime::repos::remove(&url) {
@@ -469,7 +476,18 @@
                 phoenix_ui_desktop::toast(&format!("Could not remove repository: {err}"));
              }
           },
-@@ -785,22 +784,18 @@
+@@ -907,9 +904,7 @@
+             };
+             crate::modal::open_code_editor(name, source);
+          },
+-         Action::OpenInstallUrl => {
+-            crate::modal::open_install_url();
+-         },
++         Action::OpenInstallUrl => crate::modal::open_install_url(),
+          Action::InstallFromFile => {
+             std::thread::spawn(|| {
+                let Some((file_name, bytes)) = phoenix_ui_desktop::pick_plugin_file() else {
+@@ -917,22 +912,18 @@
                 };
                 match phoenix_runtime::install_file(&file_name, bytes) {
                    Ok(installed) => {
@@ -494,8 +512,8 @@
 +         Action::UninstallPlugin(name) => plugin_page::confirm_removal(name),
           Action::ImportThemeFile => themes::import_file(),
           Action::ImportThemeUrl => themes::import_url(),
-          Action::DeleteTheme(file) => themes::delete(file),
-@@ -829,7 +824,7 @@
+          Action::DeleteTheme(file) => themes::confirm_delete(file),
+@@ -962,7 +953,7 @@
                 phoenix_ui_desktop::toast(&format!("Added repository {label}"));
              },
              Err(err) => {
@@ -504,7 +522,7 @@
                 phoenix_ui_desktop::toast(&format!("Could not add repository: {err}"));
              },
           }
-@@ -853,11 +848,11 @@
+@@ -986,11 +977,11 @@
  ) {
     match result {
        Ok(installed) => {
@@ -518,7 +536,7 @@
           phoenix_ui_desktop::toast(&format!("Install failed: {err}"));
        },
     }
-@@ -2164,7 +2159,7 @@
+@@ -2321,7 +2312,7 @@
     let found = match located {
        Ok(found) => found,
        Err(err) => {
@@ -527,7 +545,7 @@
           return;
        },
     };
-@@ -2779,6 +2774,12 @@
+@@ -2936,6 +2927,12 @@
     use super::matches_query;
  
     #[test]
@@ -741,37 +759,39 @@
           )
        }),
        "Check for Updates",
-@@ -755,5 +761,5 @@
+@@ -754,6 +760,6 @@
+ 
  /// The update page's line for a development build, which never takes the
  /// site's loader.
- fn development_note() -> Option<String> {
+-fn development_note() -> Option<String> {
 -   crate::managed::loader().updates().development_note()
++const fn development_note() -> Option<String> {
 +   None
  }
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -31,6 +31,8 @@
- pub mod fields;
+@@ -34,6 +34,8 @@
  #[cfg(desktop_locators)]
  pub mod favorite_media;
-+#[cfg(desktop_locators)]
-+pub mod typing;
  #[cfg(desktop_locators)]
++pub mod typing;
++#[cfg(desktop_locators)]
  pub mod serde_layout;
  #[cfg(desktop_locators)]
-@@ -1710,6 +1712,12 @@
-             .collect::<Found<Vec<String>>>()
-             .map(|tallies| tallies.join(", "))
-       },
-+   },
-+   #[cfg(desktop_locators)]
-+   Locator {
-+      name:     "typing start",
-+      families: DESKTOP,
-+      run:      |ix| hookable(ix, typing::typing_start(ix)?),
+ pub mod debug_layout;
+@@ -1741,6 +1743,12 @@
     },
     #[cfg(desktop_locators)]
     Locator {
++      name:     "typing start",
++      families: DESKTOP,
++      run:      |ix| hookable(ix, typing::typing_start(ix)?),
++   },
++   #[cfg(desktop_locators)]
++   Locator {
+       name:     "favorite media",
+       families: DESKTOP,
+       run:      |ix| {
 --- /dev/null
 +++ b/crates/sigs/src/locate/typing.rs
 @@ -0,0 +1,36 @@
@@ -811,1502 +831,9 @@
 +      .one("typing start")?
 +      .start)
 +}
---- a/crates/sigs/src/locate/favorite_media.rs
-+++ b/crates/sigs/src/locate/favorite_media.rs
-@@ -1,85 +1,70 @@
--//! Native media construction and serialized layouts used by the GIF star
-+//! Native media construction and field layouts used by the GIF star
- //! overlay.
- 
--use iced_x86::{
--   Instruction,
--   Mnemonic,
--   OpKind,
--   Register,
--};
-+use iced_x86::{Instruction, Mnemonic, OpKind, Register};
- 
- mod flow;
--
--use self::flow::{
--   Abi,
--   Body,
--   Flow,
--   Val,
--   decode,
--};
-+mod packed;
-+
-+use self::flow::{Abi, Body, Flow, Val, decode};
- use crate::{
-    Found,
--   index::{
--      Func,
--      Index,
--      Isa,
--      Native,
--      Op,
--      Reg,
--   },
--   locate::{
--      self,
--      header,
--      serde_layout,
--   },
-+   index::{Func, Index, Isa, Native, Op, Reg},
-+   locate::{self, header},
-    only,
- };
- 
- #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
- pub struct FavoriteMedia {
--   pub build:               usize,
--   pub string_from_slice:   usize,
--   pub accessory:           usize,
--   pub gif_format:          u8,
--   pub animated_call:       usize,
-+   pub build: usize,
-+   pub string_from_slice: usize,
-+   pub accessory: usize,
-+   pub gif_format: u8,
-+   pub animated_call: usize,
-    /// The embed media helper's call to the same animated format test, which
-    /// decides for linked images.
-    pub embed_animated_call: usize,
--   pub render:              usize,
--   pub clickable:           usize,
--   pub animation:           usize,
--   pub item_size:           usize,
--   pub url:                 usize,
--   pub favorite:            usize,
--   pub width:               usize,
--   pub height:              usize,
--   pub kind:                usize,
--   pub image_kind:          u8,
--   pub gif:                 GifLayout,
--   pub video:               VideoStar,
--   /// `None` where the poster's video builder takes a shape the locator does
--   /// not know, leaving the other stars on.
--   pub poster:              Option<PosterStar>,
--}
--
--/// `GifFavorite { url: String, src: String, width: u32, height: u32, video:
--/// bool }`'s field offsets and size.
-+   pub render: usize,
-+   pub clickable: usize,
-+   pub animation: usize,
-+   pub item_size: usize,
-+   pub url: usize,
-+   pub favorite: usize,
-+   pub width: usize,
-+   pub height: usize,
-+   pub kind: usize,
-+   pub image_kind: u8,
-+   pub gif: GifLayout,
-+   pub video: VideoStar,
-+   /// The video builder supplies the poster context.
-+   pub poster: Option<PosterStar>,
-+}
-+
-+/// Native favorite field offsets and size.
- #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
- pub struct GifLayout {
--   pub url:    usize,
--   pub src:    usize,
--   pub width:  usize,
-+   pub url: usize,
-+   pub src: usize,
-+   pub width: usize,
-    pub height: usize,
--   pub video:  usize,
--   pub size:   usize,
-+   pub video: usize,
-+   pub gif_src: usize,
-+   pub size: usize,
- }
- 
- /// Room the runtime reserves for a `GifFavorite` it builds.
- pub const GIF_CAP: usize = 0x80;
- 
- impl GifLayout {
--   fn new([url, src, width, height, video]: [usize; 5]) -> Found<Self> {
--      let mut fields = [(url, 24), (src, 24), (width, 4), (height, 4), (video, 1)];
-+   fn new([url, src, width, height, video, gif_src]: [usize; 6]) -> Found<Self> {
-+      let mut fields = [
-+         (url, 24),
-+         (src, 24),
-+         (width, 4),
-+         (height, 4),
-+         (video, 1),
-+         (gif_src, 24),
-+      ];
-       let size = fields
-          .iter()
-          .map(|&(at, len)| at + len)
-@@ -96,6 +81,7 @@
-          width,
-          height,
-          video,
-+         gif_src,
-          size,
-       })
-    }
-@@ -103,63 +89,36 @@
- 
- pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
-    let abi = Abi::of(ix.isa)?;
--   let fields = serde_layout::serializer(ix, b"MediaItem", &[
--      b"url",
--      b"kind",
--      b"playable",
--      b"gif_favorite",
--   ])?
--   .steps();
--   let field = |name: &[u8]| serde_layout::offset(ix, &fields, name);
--   let (url, favorite, kind, animation) = (
--      field(b"url")?,
--      field(b"gif_favorite")?,
--      field(b"kind")?,
--      field(b"animation")?,
--   );
--   let (width, height) = (field(b"width")?, field(b"height")?);
--   let names: [&[u8]; 5] = [b"url", b"src", b"width", b"height", b"video"];
--   let gif_fields = serde_layout::serializer(ix, b"GifFavorite", &names)?.steps();
--   let mut offsets = [0; 5];
--   for (offset, name) in offsets.iter_mut().zip(names) {
--      *offset = serde_layout::offset(ix, &gif_fields, name)?;
--   }
--   let gif = GifLayout::new(offsets)?;
--   let string = serde_layout::field_serializer(ix, &gif_fields, b"url")?;
--   if serde_layout::field_serializer(ix, &fields, b"url")? != string
--      || serde_layout::field_serializer(ix, &gif_fields, b"src")? != string
--      || !serde_layout::serializes_string(ix, string)?
--   {
--      return Err("MediaItem and GifFavorite URLs are not one String layout".to_owned());
--   }
--   if !fields.windows(4).any(|window| {
--      matches!(window[0].op, Op::Load { reg, offset, size: 8, .. }
--         if usize::try_from(offset).ok() == Some(favorite)
--            && window[1..].iter().any(|s| matches!(s.op,
--               Op::Cmp { reg: compared, value: u64::MAX } if compared == reg)))
--   }) {
--      return Err("MediaItem optional String niche changed".to_owned());
--   }
--
-+   let packed::Layout {
-+      url,
-+      favorite,
-+      kind,
-+      width,
-+      height,
-+      animation,
-+      gif,
-+      image_kind,
-+   } = packed::read(ix, abi)?;
-    let (build, attachment, test) = media_builder(ix, &gif)?;
-    let string_from_slice = string_constructor(ix, attachment)?;
-    let animated_call = animated_check(build, test)?;
-    let embed_animated_call = embed_animated_check(ix, build, test)?;
--   let (accessory, gif_format, animated) = accessory_selector(ix, abi)?;
--   let video = video_star(ix, abi, accessory, animated)?;
-    let render = attachment_renderer(ix, animation)?;
--   let poster = poster_star(ix, abi, render, &video).ok();
-+   let item_size = item_stride(ix, abi, build)?;
-+   let (video, poster, accessory, gif_format) = stars(ix, abi, render, gif.size, item_size)?;
-    let clickable = clickable_wrapper(ix, abi, render)?;
--   let item_size = item_stride(ix, abi, build)?;
--   let image_kind = media_kind(ix, b"image")?;
--   validate_ranges(item_size, &mut [
--      (url, 24),
--      (favorite, gif.size),
--      (width, 8),
--      (height, 8),
--      (kind, 1),
--      (animation, 24),
--   ])?;
-+
-+   validate_ranges(
-+      item_size,
-+      &mut [
-+         (url, 24),
-+         (favorite, gif.size),
-+         (width, 8),
-+         (height, 8),
-+         (kind, 1),
-+         (animation, 24),
-+      ],
-+   )?;
-    Ok(FavoriteMedia {
-       build: build.start,
-       string_from_slice,
-@@ -179,7 +138,7 @@
-       image_kind,
-       gif,
-       video,
--      poster,
-+      poster: Some(poster),
-    })
- }
- 
-@@ -192,79 +151,159 @@
- #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
- pub struct VideoStar {
-    /// `render(out, component, window, cx)`.
--   pub render:       usize,
-+   pub render: usize,
-    /// The player branch's `into_any(out, root)` call.
--   pub finish:       usize,
-+   pub finish: usize,
-    /// `children(out, root, Option<AnyElement>)`, moving `root` into `out`.
--   pub children:     usize,
--   pub div_size:     usize,
--   /// Component offsets: the accessory context, whose `no_accessory` tag
--   /// means Discord draws none, the optional `GifFavorite`, the media id, the
--   /// source `String` and the `f32` width then height.
--   pub context:      usize,
--   pub no_accessory: u32,
--   pub favorite:     usize,
--   pub id:           usize,
--   pub src:          usize,
--   pub size:         usize,
-+   pub children: usize,
-+   pub div_size: usize,
-+   /// Offsets in the video closure and its accessory vtable.
-+   pub context: usize,
-+   pub context_vtable: usize,
-+   pub select: usize,
-+   pub favorite: usize,
-+   pub id: usize,
-+
-+   pub size: usize,
- }
- 
- /// The render's return slot and component, after the hidden return pointer.
- const SRET: usize = 0;
- const COMPONENT: usize = 1;
- 
--/// The other caller of the star selector besides the animated media render,
--/// which passes it `(out, &component.context, component.favorite,
--/// component.id, ...)`.
--fn video_star(ix: &Index<'_>, abi: Abi, accessory: usize, animated: usize) -> Found<VideoStar> {
--   let sites = ix
--      .call_sites(accessory)
--      .into_iter()
--      .filter_map(|site| Some((ix.function(site)?.start, site)))
--      .filter(|&(start, _)| start != animated)
--      .collect();
--   let (render, select) = only(sites, "video accessory callers")?;
-+/// The video closure stores a reference counted trait object. Its first
-+/// drop releases that object and its two render methods share the same body.
-+fn video_star(
-+   ix: &Index<'_>,
-+   abi: Abi,
-+   vtable: usize,
-+   gif_size: usize,
-+) -> Found<(VideoStar, usize, u8)> {
-+   let word = |at| {
-+      ix.image
-+         .read_usize(vtable + at)
-+         .ok_or("truncated video vtable")
-+   };
-+   let render = word(32)?;
-+   if render != word(40)? {
-+      return Err("video closure render methods differ".into());
-+   }
-+   let drop = ix.func(word(0)?)?;
-+   let steps = drop.steps();
-+   let context = steps
-+      .windows(2)
-+      .find_map(|w| match (w[0].op, w[1].op) {
-+         (Op::Offset { reg, base, offset }, Op::Call(target))
-+            if Some(reg) == ix.isa.arg(0)
-+               && base == reg
-+               && ix.image.read(target, 6).is_some_and(|code| {
-+                  matches!(code, [0x48, 0x8b, 0x07 | 0x01, 0x48, 0xff, 0x08])
-+               }) =>
-+         {
-+            usize::try_from(offset).ok()
-+         },
-+         _ => None,
-+      })
-+      .ok_or("video context release missing")?;
-    let body = Body::at(ix, abi, render).ok_or("video render is unreadable")?;
-    let flow = body.flow(ix);
--   let call = flow
--      .calls
--      .iter()
--      .find(|c| body.code[c.index].ip() == select as u64)
--      .ok_or("video accessory call is not an instruction")?;
--   let field_addr = |n| {
--      match call.int(n) {
--         Some(Val::FieldAddr(COMPONENT, at)) => Some(at),
--         _ => None,
--      }
--   };
--   let context = field_addr(1).ok_or("video accessory has no context")?;
--   let favorite = field_addr(2).ok_or("video accessory has no metadata")?;
--   let Some(Val::Frame(out)) = call.int(0) else {
--      return Err("video accessory has no slot".to_owned());
--   };
--   let Some(Val::Field(COMPONENT, id)) = call.int(3) else {
--      return Err("video accessory id is not a field".to_owned());
--   };
--   let no_accessory = flow
--      .compares
--      .iter()
--      .find(|c| c.value == Some(Val::Field(COMPONENT, context)))
--      .and_then(|c| u32::try_from(c.imm?).ok())
--      .ok_or("video render does not test its context")?;
-+   let (out, favorite, id, format, slot) = only(
-+      flow
-+         .calls
-+         .iter()
-+         .filter_map(|call| {
-+            let (
-+               Some(Val::Frame(out)),
-+               Some(Val::FieldAddr(COMPONENT, favorite)),
-+               Some(Val::Field(COMPONENT, id)),
-+               Some(Val::Imm(format)),
-+               Some(Val::Arg(3)),
-+            ) = (
-+               call.int(0),
-+               call.int(2),
-+               call.int(3),
-+               call.int(4),
-+               call.int(7),
-+            )
-+            else {
-+               return None;
-+            };
-+            let pre = &body.code[call.index.saturating_sub(18)..call.index];
-+            let method = pre.iter().rev().find(|i| {
-+               i.mnemonic() == Mnemonic::Mov
-+                  && i.op0_register() == Register::R10
-+                  && i.op1_kind() == OpKind::Memory
-+            })?;
-+            if !pre
-+               .iter()
-+               .any(|i| i.mnemonic() == Mnemonic::Cmovne && i.op0_register() == abi.reg(2))
-+            {
-+               return None;
-+            }
-+            Some((
-+               out,
-+               at_offset(favorite).ok()?,
-+               at_offset(id).ok()?,
-+               u8::try_from(format).ok()?,
-+               method.memory_displacement64() as usize,
-+            ))
-+         })
-+         .collect(),
-+      "video accessory calls",
-+   )?;
-+   let (accessory, selector, select) = accessory_selector(ix, abi, format, slot)?;
-    let (finish, children) = player_finish(&body, &flow, out)?;
--   let (src, size) = media_args(&flow, id)?;
--   Ok(VideoStar {
--      render,
--      finish,
--      children,
--      div_size: div_size(ix, children)?,
--      context: at_offset(context)?,
--      no_accessory,
--      favorite: at_offset(favorite)?,
--      id: at_offset(id)?,
--      src,
--      size,
--   })
-+
-+   let code = &body.code;
-+   let loads: Vec<_> = code
-+      .iter()
-+      .take(70)
-+      .filter(|i| {
-+         i.mnemonic() == Mnemonic::Movss
-+            && i.op1_kind() == OpKind::Memory
-+            && !matches!(i.memory_base(), Register::RSP | Register::RBP)
-+      })
-+      .map(|i| i.memory_displacement64() as usize)
-+      .collect();
-+   let size = only(
-+      loads
-+         .windows(3)
-+         .filter(|w| w[0] + 4 == w[1] && w[1] + 4 == w[2])
-+         .map(|w| w[0])
-+         .collect(),
-+      "video dimensions",
-+   )?;
-+   if !code.iter().take(25).any(|i| {
-+      i.mnemonic() == Mnemonic::Mov
-+         && i.op1_kind() == OpKind::Memory
-+         && i.memory_displacement64() == context as u64
-+   }) || !code.iter().any(|i| {
-+      i.mnemonic() == Mnemonic::Mov
-+         && i.op1_kind() == OpKind::Memory
-+         && i.memory_displacement64() == favorite as u64
-+   }) {
-+      return Err("video component fields changed".into());
-+   }
-+   validate_ranges(
-+      word(8)?,
-+      &mut [(context, 16), (favorite, gif_size), (id, 8), (size, 12)],
-+   )?;
-+   Ok((
-+      VideoStar {
-+         render,
-+         finish,
-+         children,
-+         div_size: div_size(ix, children)?,
-+         context,
-+         context_vtable: selector,
-+         select,
-+         favorite,
-+         id,
-+         size,
-+      },
-+      accessory,
-+      format,
-+   ))
- }
- 
- fn at_usize(value: u64) -> Found<usize> {
-@@ -273,45 +312,6 @@
- 
- fn at_offset(value: i64) -> Found<usize> {
-    usize::try_from(value).map_err(|_| format!("{value:#x} is not a field offset"))
--}
--
--/// The source `String` and the `f32` width, height and radius one of the
--/// render's calls takes: the String's pointer and length as consecutive
--/// integer arguments, the floats as consecutive float arguments. The media
--/// id travels next to a pointer the same way, so no String holds it. Only the
--/// calls taking the size are searched for the String, since the stack
--/// arguments read past a call's own can hold stale field copies (Linux
--/// 2.0.100825).
--fn media_args(flow: &Flow, id: i64) -> Found<(usize, usize)> {
--   let field = |v: Option<Val>| {
--      match v {
--         Some(Val::Field(COMPONENT, at)) => Some(at),
--         _ => None,
--      }
--   };
--   let sized = |c: &flow::Call| {
--      c.floats()
--         .windows(3)
--         .filter_map(|w| {
--            let width = field(w[0])?;
--            (field(w[1]) == Some(width + 4) && field(w[2]) == Some(width + 8)).then_some(width)
--         })
--         .collect::<Vec<_>>()
--   };
--   let size = only(flow.calls.iter().flat_map(sized).collect(), "video sizes")?;
--   let src = flow
--      .calls
--      .iter()
--      .filter(|c| sized(c).contains(&size))
--      .flat_map(|c| c.ints().windows(2))
--      .filter_map(|w| {
--         let (ptr, len) = (field(w[0])?, field(w[1])?);
--         (len == ptr + 8 && id != len)
--            .then(|| ptr.checked_sub(8))
--            .flatten()
--      })
--      .collect();
--   Ok((at_offset(only(src, "video sources")?)?, at_offset(size)?))
- }
- 
- /// The render's `into_any(out, root)` calls on its return slot each follow
-@@ -356,37 +356,17 @@
-       .ok_or("video children is not a small function")?
-       .steps()
-       .iter()
--      .filter_map(|s| {
--         match s.op {
--            Op::Imm { reg, value }
--               if reg == len && matches!(s.native, Native::X86(Mnemonic::Mov)) =>
--            {
--               usize::try_from(value).ok()
--            },
--            _ => None,
--         }
-+      .filter_map(|s| match s.op {
-+         Op::Imm { reg, value } if reg == len && matches!(s.native, Native::X86(Mnemonic::Mov)) => {
-+            usize::try_from(value).ok()
-+         },
-+         _ => None,
-       })
-       .collect::<Vec<_>>();
-    match sizes[..] {
-       [size] if size <= VIDEO_DIV_CAP => Ok(size),
-       _ => Err(format!("video root copies {sizes:?} bytes")),
-    }
--}
--
--/// `MediaKind`'s discriminant for `name`, from its one serializer that also
--/// names `embed_thumbnail`.
--fn media_kind(ix: &Index<'_>, name: &[u8]) -> Found<u8> {
--   let kinds = serde_layout::serializers(ix, b"MediaKind", &[])?
--      .into_iter()
--      .filter(|func| {
--         func.steps().iter().any(|s| {
--            matches!(s.op, Op::Addr { target, .. }
--               if ix.image.read(target, 15) == Some(b"embed_thumbnail"))
--         })
--      })
--      .collect::<Vec<_>>();
--   let value = serde_layout::variant(ix, crate::one("MediaKind serializer", &kinds)?, name)?;
--   u8::try_from(value).map_err(|_| format!("MediaKind discriminant {value} is not a byte"))
- }
- 
- fn validate_ranges(size: usize, ranges: &mut [(usize, usize)]) -> Found<()> {
-@@ -404,17 +384,63 @@
-    Ok(())
- }
- 
--/// The GIF accessory selector, its GIF format and the animated media renderer
--/// that calls it.
--fn accessory_selector(ix: &Index<'_>, abi: Abi) -> Found<(usize, u8, usize)> {
--   let render = ix.literal(b"media-anim-").one("animated media renderer")?;
--   let selectors = render
--      .calls()
-+/// The context method checks its tag before forwarding to the GIF selector.
-+fn accessory_selector(
-+   ix: &Index<'_>,
-+   abi: Abi,
-+   format: u8,
-+   slot: usize,
-+) -> Found<(usize, usize, usize)> {
-+   let animated = ix.literal(b"media-anim-").one("animated media renderer")?;
-+   if !decode(ix, animated).is_some_and(|code| {
-+      code.iter().any(|i| {
-+         i.mnemonic() == Mnemonic::Mov
-+            && i.op0_register() == Register::R10
-+            && i.memory_displacement64() == slot as u64
-+      })
-+   }) {
-+      return Err("animated media uses a different selector".into());
-+   }
-+   let cmp = match abi.reg(1) {
-+      Register::RSI => [0x83, 0x3e],
-+      Register::RDX => [0x83, 0x3a],
-+      _ => return Err("unknown context register".into()),
-+   };
-+   let candidates = ix
-+      .funcs(ix.image.find_bytes(&cmp))
-       .into_iter()
--      .filter_map(|target| Some((target, accessory_format(ix, abi, ix.function(target)?)?)))
-+      .filter(|f| {
-+         f.size() <= 100
-+            && f.head(7).iter().any(
-+               |s| matches!(s.op,Op::CmpMem{base,offset:0,size:4,..} if Some(base)==ix.isa.arg(1)),
-+            )
-+      })
-+      .filter_map(|f| {
-+         let calls = f.calls();
-+         let [target] = calls.as_slice() else {
-+            return None;
-+         };
-+         let target = *target;
-+         if accessory_format(ix, abi, ix.func(target).ok()?)? != format {
-+            return None;
-+         }
-+         let tables = ix
-+            .image
-+            .pointers_to(f.start)
-+            .into_iter()
-+            .filter_map(|p| p.checked_sub(slot))
-+            .filter(|&base| {
-+               ix.image.read_usize(base + 16) == Some(8)
-+                  && ix
-+                     .image
-+                     .read_usize(base)
-+                     .is_some_and(|drop| ix.image.is_code(drop))
-+            })
-+            .collect();
-+         Some((target, only(tables, "accessory vtables").ok()?, f.start))
-+      })
-       .collect();
--   let (target, format) = only(selectors, "GIF accessory selectors")?;
--   Ok((target, format, render.start))
-+   only(candidates, "native media selectors")
- }
- 
- /// Discord's attachment media renderer. Its thirteenth argument asks for
-@@ -584,6 +610,29 @@
-       .copied()
-       .collect::<Vec<_>>();
-    let attachment = crate::one("attachment favorite builder", &attachment)?;
-+   // Confirm the empty String and absent favorite before constructing either.
-+   let code = decode(ix, attachment).ok_or("missing favorite constructor")?;
-+   let has_empty = code.windows(3).any(|w| {
-+      let base = w[0].memory_base();
-+      !matches!(base, Register::RSP | Register::RBP | Register::None)
-+         && w.iter().enumerate().all(|(n, i)| {
-+            i.memory_base() == base
-+               && i.memory_size().size() == 8
-+               && i.memory_displacement64() == (gif.gif_src + n * 8) as u64
-+               && i.mnemonic() == if n == 1 { Mnemonic::Mov } else { Mnemonic::And }
-+               && i.try_immediate(1).ok() == Some(u64::from(n == 1))
-+         })
-+         && code.iter().any(|i| {
-+            i.mnemonic() == Mnemonic::Or
-+               && i.memory_base() == base
-+               && i.memory_displacement64() == gif.url as u64
-+               && i.memory_size().size() == 8
-+               && i.try_immediate(1).ok() == Some(u64::MAX)
-+         })
-+   });
-+   if !has_empty {
-+      return Err("unexpected optional favorite layout".into());
-+   }
-    // Callers of a check that merely call it go on to do more than test.
-    let tests = formats
-       .iter()
-@@ -663,8 +712,6 @@
- 
- /// Room the runtime reserves for a keyed component element.
- pub const POSTER_ELEMENT_CAP: usize = 0x200;
--/// Room the runtime reserves for a cloned accessory context.
--pub const POSTER_CONTEXT_CAP: usize = 0x400;
- 
- /// What the runtime needs to put a keyed component, an `Rc<dyn Fn(&mut
- /// Window, &mut App) -> AnyElement>`, into an unplayed video's play cover.
-@@ -675,28 +722,32 @@
-    /// `child(cover, node)` where the renderer adds the poster image and play
-    /// overlay to the cover after naming it (a star added before them paints
-    /// under the image), else the naming call `(node, id, len)` itself.
--   pub cover:         usize,
-+   pub cover: usize,
-    /// `() -> node`, a fresh node.
--   pub node_new:      usize,
-+   pub node_new: usize,
-    /// `(out, key, len, rc, vtable, node) -> out`: a keyed component around
-    /// the closure in `rc`, holding `node` as its fallback.
--   pub component:     usize,
-+   pub component: usize,
-    /// `(node, &component) -> node`, moving the component into `node`.
--   pub push:          usize,
--   pub element_size:  usize,
--   /// The accessory context's `clone(out, &context)` and `drop(&mut
--   /// context)`.
--   pub context_clone: usize,
--   pub context_drop:  usize,
--   pub context_size:  usize,
--}
--
--/// [`FavoriteMedia::poster`] with why it is `None`, for `sigscan check`.
--pub fn poster(ix: &Index<'_>, found: &FavoriteMedia) -> Found<PosterStar> {
--   poster_star(ix, Abi::of(ix.isa)?, found.render, &found.video)
--}
--
--fn poster_star(ix: &Index<'_>, abi: Abi, render: usize, video: &VideoStar) -> Found<PosterStar> {
-+   pub push: usize,
-+   pub element_size: usize,
-+   pub clone_slot: usize,
-+   pub context_drop: usize,
-+}
-+
-+pub fn poster(_ix: &Index<'_>, found: &FavoriteMedia) -> Found<PosterStar> {
-+   found
-+      .poster
-+      .ok_or_else(|| "video poster unavailable".into())
-+}
-+
-+fn stars(
-+   ix: &Index<'_>,
-+   abi: Abi,
-+   render: usize,
-+   gif_size: usize,
-+   item_size: usize,
-+) -> Found<(VideoStar, PosterStar, usize, u8)> {
-    let body = Body::at(ix, abi, render).ok_or("attachment renderer is unreadable")?;
-    let flow = body.flow(ix);
-    let at = video_builder_call(ix, &body, &flow)?;
-@@ -713,11 +764,24 @@
-    let builder_at = flow.calls[at].target.ok_or("video builder is unreadable")?;
-    let builder = Body::at(ix, abi, builder_at).ok_or("video builder is unreadable")?;
-    let builder_flow = builder.flow(ix);
--   let (context_clone, context_size) =
--      context_clone(&builder_flow).map_err(|err| format!("{err} ({builder_at:#x})"))?;
--   if context_size > POSTER_CONTEXT_CAP {
--      return Err(format!("accessory context is {context_size:#x} bytes"));
--   }
-+   let clone_slot = builder
-+      .code
-+      .windows(3)
-+      .find_map(|w| {
-+         if w[0].mnemonic() == Mnemonic::Mov
-+            && w[0].op0_register() == abi.reg(0)
-+            && w[0].memory_displacement64() == 8
-+            && w[1].mnemonic() == Mnemonic::Mov
-+            && w[1].memory_base() == w[0].memory_base()
-+            && w[1].memory_displacement64() == 16
-+            && matches!(w[2].mnemonic(), Mnemonic::Call | Mnemonic::Mov)
-+            && w[2].memory_base() == w[1].op0_register()
-+         {
-+            return usize::try_from(w[2].memory_displacement64()).ok();
-+         }
-+         None
-+      })
-+      .ok_or("no video context factory")?;
-    // Its last call before returning wraps the closure in a component; the
-    // calls after the return unwind.
-    let ret = builder
-@@ -725,28 +789,45 @@
-       .iter()
-       .rposition(|i| i.mnemonic() == Mnemonic::Ret)
-       .ok_or("video builder never returns")?;
--   let wrapper = builder_flow
-+   let wrapped = builder_flow
-       .calls
-       .iter()
-       .rev()
-       .find(|c| c.index < ret)
--      .and_then(|c| c.target)
--      .ok_or("video builder makes no component")?;
-+      .ok_or("no video wrapper")?;
-+   let wrapper = wrapped.target.ok_or("unknown video wrapper")?;
-+   // The video closure starts with a clone of the MediaItem argument.
-+   if !builder_flow.copies.iter().any(|copy| {
-+      copy.index < wrapped.index
-+         && copy.len == Some(Val::Imm(item_size as u64))
-+         && copy.dst == wrapped.int(3)
-+         && matches!(copy.dst, Some(Val::Frame(_)))
-+         && builder_flow
-+            .calls
-+            .iter()
-+            .any(|c| c.index < copy.index && c.int(0) == copy.src && c.int(1) == Some(Val::Arg(3)))
-+   }) {
-+      return Err("video component has no leading media item".into());
-+   }
-    let (keyed, vtable) = keyed_component(ix, abi, wrapper)?;
-    let shared = ix
-       .function(keyed)
-       .and_then(|f| f.calls().first().copied())
-       .ok_or("keyed component constructor makes no calls")?;
--   Ok(PosterStar {
-+   let (video, accessory, format) = video_star(ix, abi, vtable, gif_size)?;
-+   if video.favorite < item_size || video.context < item_size {
-+      return Err("video fields overlap the media item".into());
-+   }
-+   let poster = PosterStar {
-       cover: play_cover(ix, abi, &body, &flow, shared)?,
-       node_new: node_new(ix, render)?,
-       component: node_component(ix, abi, keyed)?,
-       push,
-       element_size: element_size(ix, push)?,
--      context_clone,
-+      clone_slot,
-       context_drop: context_drop(ix, vtable, video.context)?,
--      context_size,
--   })
-+   };
-+   Ok((video, poster, accessory, format))
- }
- 
- /// `cmp kind, 4; sete al; or al, playing; je cover`: the renderer builds the
-@@ -768,7 +849,7 @@
-          let ors_al = (w[2].op0_register() == Register::AL && w[2].op1_kind() == OpKind::Register)
-             || (w[2].op1_kind() == OpKind::Register
-                && w[2].op1_register() == Register::AL
--               && w[2].op0_kind() == OpKind::Register);
-+               && matches!(w[2].op0_kind(), OpKind::Register | OpKind::Memory));
-          w[0].mnemonic() == Mnemonic::Cmp
-             && w[0].op1_kind() == OpKind::Immediate8
-             && w[0].immediate8() == 4
-@@ -926,11 +1007,9 @@
-    let calls = steps
-       .iter()
-       .enumerate()
--      .filter_map(|(at, s)| {
--         match s.op {
--            Op::Call(callee) => Some((at, callee)),
--            _ => None,
--         }
-+      .filter_map(|(at, s)| match s.op {
-+         Op::Call(callee) => Some((at, callee)),
-+         _ => None,
-       })
-       .collect::<Vec<_>>();
-    // Pointer helpers share the shape but take their pointer first.
-@@ -968,11 +1047,9 @@
-       let Ok(head) = ix.func(func).map(|f| f.head(4)) else {
-          break;
-       };
--      let Some((jump, target)) = head.iter().enumerate().find_map(|(at, s)| {
--         match s.op {
--            Op::Jump(target) => Some((at, target)),
--            _ => None,
--         }
-+      let Some((jump, target)) = head.iter().enumerate().find_map(|(at, s)| match s.op {
-+         Op::Jump(target) => Some((at, target)),
-+         _ => None,
-       }) else {
-          break;
-       };
-@@ -996,39 +1073,6 @@
-          .is_some_and(|s| matches!(s.native, Native::X86(Mnemonic::Test)))
- }
- 
--/// The builder's first call cloning one of its arguments into a frame slot,
--/// `clone(&mut slot, arg)`, whose slot it later copies whole with `rep
--/// movsb`. Build 2383 passes the context on the stack, takes it as an
--/// `Option<&Context>` (null for the no-accessory tag) and clones that, so its
--/// clone writes the tag for null and otherwise clones the context the same
--/// way.
--fn context_clone(flow: &Flow) -> Found<(usize, usize)> {
--   flow
--      .calls
--      .iter()
--      .find_map(|call| {
--         let (Some(Val::Frame(slot)), Some(Val::Arg(_) | Val::Ret(_))) = (call.int(0), call.int(1))
--         else {
--            return None;
--         };
--         let size = flow.copies.iter().find_map(|copy| {
--            match (copy.src, copy.len) {
--               (Some(Val::Frame(from)), Some(Val::Imm(len)))
--                  if from == slot && copy.index > call.index =>
--               {
--                  usize::try_from(len).ok()
--               },
--               _ => None,
--            }
--         })?;
--         Some((call.target?, size))
--      })
--      .ok_or_else(|| "video builder does not clone its accessory context".to_owned())
--}
--
--/// The video's component wrapper calls the keyed component constructor with
--/// its closure vtable as the fifth argument. Returns `(constructor,
--/// vtable)`.
- fn keyed_component(ix: &Index<'_>, abi: Abi, wrapper: usize) -> Found<(usize, usize)> {
-    const VTABLE: usize = 4;
-    let body = Body::at(ix, abi, wrapper).ok_or("video component wrapper is unreadable")?;
-@@ -1036,11 +1080,9 @@
-       .flow(ix)
-       .calls
-       .iter()
--      .find_map(|c| {
--         match c.int(VTABLE) {
--            Some(Val::Addr(vtable)) => Some((c.target?, usize::try_from(vtable).ok()?)),
--            _ => None,
--         }
-+      .find_map(|c| match c.int(VTABLE) {
-+         Some(Val::Addr(vtable)) => Some((c.target?, usize::try_from(vtable).ok()?)),
-+         _ => None,
-       })
-       .ok_or_else(|| "video component wrapper passes no closure vtable".to_owned())
- }
-@@ -1125,18 +1167,16 @@
-    let found = drop
-       .steps()
-       .windows(2)
--      .filter_map(|w| {
--         match (w[0].op, w[1].op) {
--            (Op::Offset { reg, base, offset }, Op::Call(callee))
--               if reg == this
--                  && base != ix.isa.sp()
--                  && base != RBP
--                  && usize::try_from(offset).ok() == Some(context) =>
--            {
--               Some(callee)
--            },
--            _ => None,
--         }
-+      .filter_map(|w| match (w[0].op, w[1].op) {
-+         (Op::Offset { reg, base, offset }, Op::Call(callee))
-+            if reg == this
-+               && base != ix.isa.sp()
-+               && base != RBP
-+               && usize::try_from(offset).ok() == Some(context) =>
-+         {
-+            Some(callee)
-+         },
-+         _ => None,
-       })
-       .collect();
-    only(found, "accessory context drops")
-@@ -1220,10 +1260,7 @@
- 
- #[cfg(test)]
- mod tests {
--   use super::{
--      GifLayout,
--      validate_ranges,
--   };
-+   use super::{GifLayout, validate_ranges};
- 
-    #[test]
-    fn media_fields_cannot_overlap_or_leave_the_allocation() {
-@@ -1235,7 +1272,7 @@
- 
-    #[test]
-    fn gif_favorite_size_covers_its_last_field() {
--      assert_eq!(GifLayout::new([0, 24, 48, 52, 56]).unwrap().size, 64);
--      assert!(GifLayout::new([0, 16, 48, 52, 56]).is_err());
--   }
--}
-+      assert_eq!(GifLayout::new([0, 24, 72, 76, 80, 48]).unwrap().size, 88);
-+      assert!(GifLayout::new([0, 16, 72, 76, 80, 48]).is_err());
-+   }
-+}
---- a/crates/sigs/src/locate/favorite_media/flow.rs
-+++ b/crates/sigs/src/locate/favorite_media/flow.rs
-@@ -7,43 +7,30 @@
- use std::collections::HashMap;
- 
- use iced_x86::{
--   Decoder,
--   DecoderOptions,
--   FlowControl,
--   Instruction,
--   InstructionInfoFactory,
--   Mnemonic,
--   OpAccess,
--   OpKind,
--   Register,
-+   Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
-+   OpKind, Register,
- };
- use phoenix_hook::x86;
- 
- use crate::{
-    Found,
--   index::{
--      Func,
--      Index,
--      Isa,
--   },
-+   index::{Func, Index, Isa},
- };
- 
- /// An x86-64 calling convention.
- #[derive(Clone, Copy, PartialEq, Eq, Debug)]
- pub struct Abi {
-    /// Integer argument registers.
--   regs:       &'static [Register],
-+   regs: &'static [Register],
-    /// Callee-saved registers.
--   saved:      &'static [Register],
-+   saved: &'static [Register],
-    /// Room the caller leaves above the return address.
--   shadow:     i64,
--   /// Win64 numbers integer and float arguments together, System V apart.
--   positional: bool,
-+   shadow: i64,
- }
- 
- const WIN64: Abi = Abi {
--   regs:       x86::Abi::Win64.arg_regs(),
--   saved:      &[
-+   regs: x86::Abi::Win64.arg_regs(),
-+   saved: &[
-       Register::RBX,
-       Register::RBP,
-       Register::RDI,
-@@ -64,13 +51,12 @@
-       Register::ZMM14,
-       Register::ZMM15,
-    ],
--   shadow:     32,
--   positional: true,
-+   shadow: 32,
- };
- 
- const SYSV: Abi = Abi {
--   regs:       x86::Abi::SysV.arg_regs(),
--   saved:      &[
-+   regs: x86::Abi::SysV.arg_regs(),
-+   saved: &[
-       Register::RBX,
-       Register::RBP,
-       Register::R12,
-@@ -78,20 +64,8 @@
-       Register::R14,
-       Register::R15,
-    ],
--   shadow:     0,
--   positional: false,
-+   shadow: 0,
- };
--
--const FLOATS: [Register; 8] = [
--   Register::XMM0,
--   Register::XMM1,
--   Register::XMM2,
--   Register::XMM3,
--   Register::XMM4,
--   Register::XMM5,
--   Register::XMM6,
--   Register::XMM7,
--];
- 
- /// Stack arguments followed per call.
- const STACK_ARGS: usize = 20;
-@@ -155,10 +129,9 @@
- /// A call and the values its arguments hold.
- pub struct Call {
-    /// The call's index in [`Body::code`].
--   pub index:  usize,
-+   pub index: usize,
-    pub target: Option<usize>,
--   ints:       Vec<Option<Val>>,
--   floats:     Vec<Option<Val>>,
-+   ints: Vec<Option<Val>>,
- }
- 
- impl Call {
-@@ -166,23 +139,14 @@
-    pub fn int(&self, n: usize) -> Option<Val> {
-       self.ints.get(n).copied().flatten()
-    }
--
--   pub fn ints(&self) -> &[Option<Val>] {
--      &self.ints
--   }
--
--   /// Float arguments in order: positions on Win64, `xmm0` to `xmm7` and then
--   /// none on System V.
--   pub fn floats(&self) -> &[Option<Val>] {
--      &self.floats
--   }
- }
- 
- /// A `rep movs` copy.
- pub struct Copy {
-+   pub dst: Option<Val>,
-    pub index: usize,
--   pub src:   Option<Val>,
--   pub len:   Option<Val>,
-+   pub src: Option<Val>,
-+   pub len: Option<Val>,
- }
- 
- /// A `cmp` against an immediate, or a register `test`ed against itself
-@@ -190,30 +154,30 @@
- pub struct Compare {
-    pub index: usize,
-    pub value: Option<Val>,
--   pub imm:   Option<u64>,
--   pub size:  usize,
-+   pub imm: Option<u64>,
-+   pub size: usize,
- }
- 
- /// A store of a constant through a register, `[base + offset] = value`.
- pub struct Store {
--   pub index:  usize,
--   pub base:   Option<Val>,
-+   pub index: usize,
-+   pub base: Option<Val>,
-    pub offset: i64,
--   pub value:  u64,
--   pub size:   usize,
-+   pub value: u64,
-+   pub size: usize,
- }
- 
- #[derive(Default)]
- pub struct Flow {
--   pub calls:    Vec<Call>,
--   pub copies:   Vec<Copy>,
-+   pub calls: Vec<Call>,
-+   pub copies: Vec<Copy>,
-    pub compares: Vec<Compare>,
--   pub stores:   Vec<Store>,
-+   pub stores: Vec<Store>,
- }
- 
- #[derive(Default)]
- struct State {
--   regs:  HashMap<Register, Val>,
-+   regs: HashMap<Register, Val>,
-    slots: HashMap<i64, Val>,
- }
- 
-@@ -221,21 +185,20 @@
- pub struct Body {
-    pub code: Vec<Instruction>,
-    /// Bytes below the entry stack pointer before each instruction.
--   depth:    Vec<Option<i64>>,
-+   depth: Vec<Option<i64>>,
-    /// `rbp` from the entry stack pointer, once the prologue makes it the
-    /// frame pointer.
--   rbp:      Option<i64>,
--   abi:      Abi,
-+   rbp: Option<i64>,
-+   abi: Abi,
- }
- 
- /// The function `insn` calls, directly or through a pointer slot.
- pub fn callee(ix: &Index<'_>, insn: &Instruction) -> Option<usize> {
-    let target = match insn.flow_control() {
-       FlowControl::Call => usize::try_from(insn.near_branch_target()).ok()?,
--      FlowControl::IndirectCall if insn.is_ip_rel_memory_operand() => {
--         ix.image
--            .read_usize(usize::try_from(insn.ip_rel_memory_address()).ok()?)?
--      },
-+      FlowControl::IndirectCall if insn.is_ip_rel_memory_operand() => ix
-+         .image
-+         .read_usize(usize::try_from(insn.ip_rel_memory_address()).ok()?)?,
-       _ => return None,
-    };
-    ix.image.is_code(target).then_some(target)
-@@ -311,12 +274,10 @@
-          let slot = self.slot(n);
-          let read = |state: &State, op: u32| -> Option<Val> {
-             match insn.op_kind(op) {
--               OpKind::Register => {
--                  state
--                     .regs
--                     .get(&insn.op_register(op).full_register())
--                     .copied()
--               },
-+               OpKind::Register => state
-+                  .regs
-+                  .get(&insn.op_register(op).full_register())
-+                  .copied(),
-                OpKind::Memory => {
-                   if let Some(slot) = slot {
-                      return state.slots.get(&slot).copied();
-@@ -346,24 +307,6 @@
-             let ints: Vec<Option<Val>> = (0..abi.regs.len() + STACK_ARGS)
-                .map(|arg| abi.int(arg, depth, &state))
-                .collect();
--            let floats = if abi.positional {
--               (0..abi.regs.len() + STACK_ARGS)
--                  .map(|arg| {
--                     FLOATS
--                        .get(arg)
--                        .filter(|_| arg < abi.regs.len())
--                        .map_or_else(
--                           || abi.int(arg, depth, &state),
--                           |reg| state.regs.get(&reg.full_register()).copied(),
--                        )
--                  })
--                  .collect()
--            } else {
--               FLOATS
--                  .iter()
--                  .map(|reg| state.regs.get(&reg.full_register()).copied())
--                  .collect()
--            };
-             let returned = match ints.first() {
-                Some(&Some(Val::Ret(handle))) => Val::Ret(handle),
-                _ => Val::Ret(flow.calls.len()),
-@@ -372,7 +315,6 @@
-                index: n,
-                target: callee(ix, insn),
-                ints,
--               floats,
-             });
-             state.regs.retain(|reg, _| abi.saved.contains(reg));
-             state.regs.insert(Register::RAX, returned);
-@@ -381,9 +323,10 @@
-          let mnemonic = insn.mnemonic();
-          if insn.has_rep_prefix() && matches!(mnemonic, Mnemonic::Movsb | Mnemonic::Movsq) {
-             flow.copies.push(Copy {
-+               dst: state.regs.get(&Register::RDI).copied(),
-                index: n,
--               src:   state.regs.get(&Register::RSI).copied(),
--               len:   state.regs.get(&Register::RCX).copied(),
-+               src: state.regs.get(&Register::RSI).copied(),
-+               len: state.regs.get(&Register::RCX).copied(),
-             });
-          }
-          let size = insn.memory_size().size();
-@@ -392,8 +335,8 @@
-                flow.compares.push(Compare {
-                   index: n,
-                   value: read(&state, 0),
--                  imm:   Some(insn.immediate(1)),
--                  size:  if insn.op0_kind() == OpKind::Memory {
-+                  imm: Some(insn.immediate(1)),
-+                  size: if insn.op0_kind() == OpKind::Memory {
-                      size
-                   } else {
-                      insn.op0_register().size()
-@@ -408,8 +351,8 @@
-                flow.compares.push(Compare {
-                   index: n,
-                   value: read(&state, 0),
--                  imm:   None,
--                  size:  insn.op0_register().size(),
-+                  imm: None,
-+                  size: insn.op0_register().size(),
-                });
-             },
-             _ => {},
-@@ -430,19 +373,14 @@
-             Mnemonic::Lea if insn.is_ip_rel_memory_operand() => {
-                Some(Val::Addr(insn.ip_rel_memory_address()))
-             },
--            Mnemonic::Lea => {
--               slot.map(Val::Frame).or_else(|| {
--                  match state.regs.get(&insn.memory_base().full_register()) {
--                     Some(&Val::Arg(arg)) if insn.memory_index() == Register::None => {
--                        Some(Val::FieldAddr(
--                           arg,
--                           insn.memory_displacement64().cast_signed(),
--                        ))
--                     },
--                     _ => None,
--                  }
--               })
--            },
-+            Mnemonic::Lea => slot.map(Val::Frame).or_else(|| {
-+               match state.regs.get(&insn.memory_base().full_register()) {
-+                  Some(&Val::Arg(arg)) if insn.memory_index() == Register::None => Some(
-+                     Val::FieldAddr(arg, insn.memory_displacement64().cast_signed()),
-+                  ),
-+                  _ => None,
-+               }
-+            }),
-             Mnemonic::Xor
-                if insn.op0_kind() == OpKind::Register
-                   && insn.op1_kind() == OpKind::Register
---- /dev/null
-+++ b/crates/sigs/src/locate/favorite_media/packed.rs
-@@ -0,0 +1,234 @@
-+//! Read the pointer and Debug vtable pairs passed to debug_struct_fields_finish.
-+use super::{Abi, Body, Found, Func, Index, Mnemonic, OpKind, Register, only};
-+use std::collections::HashMap;
-+
-+#[derive(Clone, Copy)]
-+enum Pointer {
-+   Field(usize),
-+   Stack(usize),
-+   Table(usize),
-+}
-+
-+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-+struct Field {
-+   offset: usize,
-+   size: usize,
-+   fmt: usize,
-+}
-+
-+fn layout(ix: &Index<'_>, abi: Abi, f: Func<'_>, names: &[u8], count: usize) -> Option<Vec<Field>> {
-+   use Pointer::{Field as Member, Stack, Table};
-+   let body = Body::new(ix, abi, f)?;
-+   let mut regs = HashMap::from([(abi.reg(0), Member(0)), (Register::RSP, Stack(0))]);
-+   let mut slots = HashMap::new();
-+   for i in &body.code {
-+      let dst = i.op0_register();
-+      let base = i.memory_base();
-+      let off = i.memory_displacement64() as usize;
-+      match i.mnemonic() {
-+         Mnemonic::Lea if i.is_ip_rel_memory_operand() => {
-+            regs.insert(dst, Table(i.ip_rel_memory_address() as usize));
-+         },
-+         Mnemonic::Lea if i.memory_index() == Register::None => {
-+            let p = match regs.get(&base)? {
-+               Member(at) => Member(at.checked_add(off)?),
-+               Stack(at) => Stack(at.checked_add(off)?),
-+               Table(_) => return None,
-+            };
-+            regs.insert(dst, p);
-+         },
-+         Mnemonic::Mov if i.op0_kind() == OpKind::Memory => {
-+            if let Some(Stack(at)) = regs.get(&base)
-+               && let Some(&v) = regs.get(&i.op1_register())
-+            {
-+               slots.insert(at.checked_add(off)?, v);
-+            }
-+         },
-+         Mnemonic::Mov if i.op1_kind() == OpKind::Memory && base == abi.reg(0) && off == 0 => {
-+            regs.insert(dst, Member(0));
-+         },
-+         Mnemonic::Mov if i.op1_kind() == OpKind::Register => {
-+            let p = regs.get(&i.op1_register()).copied();
-+            regs.remove(&dst);
-+            if let Some(p) = p {
-+               regs.insert(dst, p);
-+            }
-+         },
-+         Mnemonic::Call => {
-+            let Table(at) = *regs.get(&abi.reg(1))? else {
-+               return None;
-+            };
-+            if ix.image.read(at, names.len())? != names {
-+               return None;
-+            }
-+            let Stack(array) = *regs.get(&abi.reg(3))? else {
-+               return None;
-+            };
-+            return (0..count)
-+               .map(|n| {
-+                  let slot = array + 16 * n;
-+                  let mut p = *slots.get(&slot)?;
-+                  let Table(table) = *slots.get(&(slot + 8))? else {
-+                     return None;
-+                  };
-+                  let mut size = ix.image.read_usize(table + 8)?;
-+                  if let Stack(reference) = p {
-+                     if size != 8 {
-+                        return None;
-+                     }
-+                     p = *slots.get(&reference)?;
-+                     size = 0;
-+                  }
-+                  let Member(offset) = p else { return None };
-+                  Some(Field {
-+                     offset,
-+                     size,
-+                     fmt: ix.image.read_usize(table + 24)?,
-+                  })
-+               })
-+               .collect();
-+         },
-+         Mnemonic::Push | Mnemonic::Pop | Mnemonic::Mov | Mnemonic::Sub => {},
-+         _ => return None,
-+      }
-+   }
-+   None
-+}
-+
-+fn fields(ix: &Index<'_>, abi: Abi, names: &[u8]) -> Found<Vec<Field>> {
-+   let count = names.iter().filter(|&&b| b == b' ').count();
-+   let mut candidates: Vec<_> = ix
-+      .literal(names)
-+      .into_iter()
-+      .filter_map(|f| layout(ix, abi, f, names, count))
-+      .collect();
-+   candidates.dedup_by(|a, b| {
-+      a.iter()
-+         .zip(b)
-+         .all(|(u, v)| u.offset == v.offset && u.size == v.size)
-+   });
-+   if candidates.len() != 1 {
-+      return Err(format!(
-+         "{} packed layouts for {}",
-+         candidates.len(),
-+         String::from_utf8_lossy(names)
-+      ));
-+   }
-+   Ok(candidates.remove(0))
-+}
-+
-+const MEDIA:&[u8]=b"MediaItem kind index forwarded id url cache_key playable width height natural animated animation placeholder obscure alt description clip local gif_favorite component in_place gifv_poster component_role";
-+const GIF: &[u8] = b"GifFavorite url src width height video gif_src";
-+
-+pub(super) struct Layout {
-+   pub url: usize,
-+   pub favorite: usize,
-+   pub kind: usize,
-+   pub width: usize,
-+   pub height: usize,
-+   pub animation: usize,
-+   pub gif: super::GifLayout,
-+   pub image_kind: u8,
-+}
-+
-+pub(super) fn read(ix: &Index<'_>, abi: Abi) -> Found<Layout> {
-+   let media = fields(ix, abi, MEDIA)?;
-+   let gif = fields(ix, abi, GIF)?;
-+   let field = |name: &[u8]| -> Found<Field> {
-+      let i = MEDIA
-+         .split(|&b| b == b' ')
-+         .skip(1)
-+         .position(|s| s == name)
-+         .ok_or("missing media field")?;
-+      Ok(media[i])
-+   };
-+   let (url, favorite, kind, width, height, animation) = (
-+      field(b"url")?,
-+      field(b"gif_favorite")?,
-+      field(b"kind")?,
-+      field(b"width")?,
-+      field(b"height")?,
-+      field(b"animation")?,
-+   );
-+   let [key, src, w, h, video, extra] = gif[..] else {
-+      return Err("unexpected favorite fields".into());
-+   };
-+   let gif = super::GifLayout::new([
-+      key.offset,
-+      src.offset,
-+      w.offset,
-+      h.offset,
-+      video.offset,
-+      extra.offset,
-+   ])?;
-+   if url.size != 24
-+      || key.fmt != url.fmt
-+      || src.fmt != url.fmt
-+      || key.size != 24
-+      || src.size != 24
-+      || w.size != 4
-+      || h.size != 4
-+      || video.size != 1
-+      || extra.size != 0
-+      || favorite.size != gif.size
-+      || width.size != 8
-+      || height.size != 8
-+      || width.fmt != height.fmt
-+      || kind.size != 1
-+      || animation.size < 24
-+   {
-+      return Err("unrecognized media field types".into());
-+   }
-+   let variants = b"Image Video EmbedImage EmbedThumbnail EmbedVideo Sticker Emoji";
-+   let bytes = ix
-+      .image
-+      .read(kind.fmt, 64)
-+      .ok_or("missing kind formatter")?;
-+   let loads: Vec<_> =
-+      iced_x86::Decoder::with_ip(64, bytes, kind.fmt as u64, iced_x86::DecoderOptions::NONE)
-+         .into_iter()
-+         .take_while(|i| i.mnemonic() != Mnemonic::Jmp)
-+         .filter(|i| i.mnemonic() == Mnemonic::Lea && i.is_ip_rel_memory_operand())
-+         .map(|i| i.ip_rel_memory_address() as usize)
-+         .collect();
-+   if !loads
-+      .iter()
-+      .any(|&at| ix.image.read(at, variants.len()) == Some(variants))
-+   {
-+      return Err("missing media kind labels".into());
-+   }
-+   let offsets: Vec<_> = std::iter::once(0u8)
-+      .chain(
-+         variants
-+            .iter()
-+            .enumerate()
-+            .filter(|&(_, &b)| b == b' ')
-+            .map(|(n, _)| (n + 1) as u8),
-+      )
-+      .collect();
-+   let image_kind = only(
-+      loads
-+         .into_iter()
-+         .filter_map(|at| {
-+            let table = ix.image.read(at, offsets.len())?;
-+            let mut sorted = table.to_vec();
-+            sorted.sort_unstable();
-+            if sorted != offsets {
-+               return None;
-+            }
-+            u8::try_from(table.iter().position(|&b| b == 0)?).ok()
-+         })
-+         .collect(),
-+      "image discriminants",
-+   )?;
-+   Ok(Layout {
-+      url: url.offset,
-+      favorite: favorite.offset,
-+      kind: kind.offset,
-+      width: width.offset,
-+      height: height.offset,
-+      animation: animation.offset,
-+      gif,
-+      image_kind,
-+   })
-+}
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -34,6 +34,8 @@
+@@ -38,6 +38,8 @@
  mod emoji;
  #[cfg(x86_desktop)]
  mod favorite_media;
@@ -2315,7 +842,7 @@
  mod fetch;
  mod folder_icons;
  mod forward;
-@@ -59,6 +61,7 @@
+@@ -63,6 +65,7 @@
  mod looks;
  pub mod mana_theme;
  mod managed;
@@ -2323,7 +850,7 @@
  mod markup;
  mod members;
  mod message;
-@@ -510,6 +513,8 @@
+@@ -518,6 +521,8 @@
     feature("server_list", || server_list::install(&image, &ix));
     feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
     #[cfg(x86_desktop)]
@@ -2332,7 +859,7 @@
     feature("favorite_media", || favorite_media::install(&image, &ix));
     feature("icons", || icons::install(&image, &ix));
     feature("composer", || composer::install(&ix));
-@@ -641,7 +646,7 @@
+@@ -650,7 +655,7 @@
     // Without a runtime `started` never runs, so the offer to update is made
     // here.
     if started.is_err() && !health::snapshot().critical_failures().is_empty() {
@@ -2341,7 +868,7 @@
     }
     started
  }
-@@ -1321,36 +1326,47 @@
+@@ -1362,36 +1367,47 @@
        // it only listens once DevTools is opened, and only for holders of this
        // start's token. `SUNBIRD_DEVTOOLS` starts it at launch, for `dev.ps1`.
        remote::require_token(&state.plugins_dir().with_file_name("debug-shell-token"));
@@ -2400,7 +927,7 @@
        std::thread::spawn(discord_version::check);
        match phoenix_ui_desktop::claim_links() {
           Ok(()) | Err(phoenix_ui_desktop::Error::Unsupported) => {},
-@@ -1370,7 +1386,7 @@
+@@ -1411,7 +1427,7 @@
           });
        }
        if !health::snapshot().critical_failures().is_empty() {
@@ -2409,7 +936,7 @@
        } else if !config.onboarded {
           onboarding::start();
        }
-@@ -1430,29 +1446,29 @@
+@@ -1473,25 +1489,25 @@
                    && !loader_is_installed(version)
                 {
                    parts.push(format!(
@@ -2439,12 +966,25 @@
              } else {
                 parts.join(" · ")
              };
--            phoenix_ui_desktop::notify("Sunbird update available", Some(&body));
-+            phoenix_ui_desktop::notify("NyaaCord update available", Some(&body));
-          },
-          Notice::PluginsUpdated(names) if !names.is_empty() => {
-             let body = format!("Reloaded: {}", names.join(", "));
-@@ -1463,6 +1479,9 @@
+@@ -1513,7 +1529,7 @@
+             let notice = notices::Notice {
+                duration: actions.is_empty().then_some(notices::DURATION),
+                actions,
+-               ..notices::Notice::plain("Sunbird", "Sunbird update available", Some(&body))
++               ..notices::Notice::plain("NyaaCord", "NyaaCord update available", Some(&body))
+             };
+             // The startup check usually beats the overlay hook, and waiting for
+             // it here would hold up the launcher refresh that follows the check.
+@@ -1531,7 +1547,7 @@
+                   if let Some((notice, body)) = pending
+                      && notices::show(notice).is_none()
+                   {
+-                     phoenix_ui_desktop::notify("Sunbird update available", Some(&body));
++                     phoenix_ui_desktop::notify("NyaaCord update available", Some(&body));
+                   }
+                });
+             }
+@@ -1545,6 +1561,9 @@
     }
  
     fn loader_updates(&self) -> phoenix_runtime::update::LoaderUpdates {
@@ -2454,7 +994,7 @@
        managed::loader().updates()
     }
  
-@@ -1623,7 +1642,7 @@
+@@ -1712,7 +1731,7 @@
           ("Patches", patches),
        ];
        if config::load().developer_mode {
@@ -2463,7 +1003,7 @@
        }
        info
     }
-@@ -1649,7 +1668,7 @@
+@@ -1738,7 +1757,7 @@
              }
           })
           .collect();
@@ -2472,7 +1012,7 @@
        let picked = modal::ask(title, body, items, Duration::from_secs(600));
        Ok(u32::try_from(picked).ok())
     }
-@@ -1935,7 +1954,7 @@
+@@ -2063,7 +2082,7 @@
           },
        );
     }
@@ -2481,7 +1021,7 @@
     let index = modal::ask(title, content, options, Duration::from_secs(120));
     remote::ok_json(&DialogAnswer { index })
  }
-@@ -1978,12 +1997,12 @@
+@@ -2106,12 +2125,12 @@
  }
  
  fn restart_after_update() {
@@ -2496,7 +1036,7 @@
           slot.finish(Some(msg.clone()));
           phoenix_ui_desktop::toast(&msg);
        }
-@@ -1997,7 +2016,10 @@
+@@ -2125,7 +2144,10 @@
  ) -> Result<String, String> {
     use phoenix_runtime::update;
  
@@ -2508,7 +1048,7 @@
     if update_is_staged(update) {
        return Ok(ready);
     }
-@@ -2006,7 +2028,7 @@
+@@ -2134,7 +2156,7 @@
        // restart installs together with it.
        #[cfg(any(windows, target_os = "linux"))]
        discord_update::stage_for_loader(&|step| slot.step(step))?;
@@ -2517,7 +1057,7 @@
        recovery::install_loader(version, update)?;
        *INSTALLED_UPDATE
           .lock()
-@@ -2038,8 +2060,8 @@
+@@ -2166,8 +2188,8 @@
        ready
     } else {
        format!(
@@ -2647,316 +1187,9 @@
        &FAVORITE_MEDIA,
        #[cfg(x86_desktop)]
        &GIF_MENU,
---- a/crates/runtime-desktop/src/favorite_media.rs
-+++ b/crates/runtime-desktop/src/favorite_media.rs
-@@ -14,41 +14,20 @@
-    cell::Cell,
-    collections::HashSet,
-    ffi::c_void,
--   hash::{
--      DefaultHasher,
--      Hash,
--      Hasher,
--   },
-+   hash::{DefaultHasher, Hash, Hasher},
-    mem::MaybeUninit,
-    sync::{
--      LazyLock,
--      Mutex,
--      OnceLock,
--      PoisonError,
--      atomic::{
--         AtomicBool,
--         Ordering,
--      },
-+      LazyLock, Mutex, OnceLock, PoisonError,
-+      atomic::{AtomicBool, Ordering},
-    },
- };
- 
- use phoenix_hook::image::Image;
- use phoenix_sigs::locate::favorite_media::{
--   FavoriteMedia,
--   GIF_CAP,
--   GifLayout,
--   POSTER_CONTEXT_CAP,
--   POSTER_ELEMENT_CAP,
--   PosterStar,
--   VIDEO_DIV_CAP,
-+   FavoriteMedia, GIF_CAP, GifLayout, POSTER_ELEMENT_CAP, PosterStar, VIDEO_DIV_CAP,
- };
- 
--use crate::gpui::{
--   self,
--   RawAnyElement,
--   RcFnVtbl,
--   Scratch,
--};
-+use crate::gpui::{self, RawAnyElement, RcFnVtbl, Scratch};
- 
- type BuildFn = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize) -> *mut u8;
- type StringFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
-@@ -91,7 +70,8 @@
-    usize,
- ) -> *mut u8;
- type PushFn = unsafe extern "C" fn(usize, *mut u8) -> usize;
--type CloneFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
-+// Rust returns the Rc data and vtable in rax and rdx on both desktop targets.
-+type ContextFn = unsafe fn(usize) -> (usize, usize);
- 
- static ORIGINAL: OnceLock<BuildFn> = OnceLock::new();
- static ACCESSORY: OnceLock<AccessoryFn> = OnceLock::new();
-@@ -125,11 +105,11 @@
- /// The attachment renderer's arguments while it runs on this thread.
- #[derive(Clone, Copy)]
- struct Media {
--   id:      usize,
--   item:    *const u8,
-+   id: usize,
-+   item: *const u8,
-    context: *const u8,
--   width:   f32,
--   height:  f32,
-+   width: f32,
-+   height: f32,
- }
- 
- thread_local! {
-@@ -284,11 +264,11 @@
- /// A `GifFavorite`'s values: the URL Discord keys it by, its source, size
- /// and whether it is a video.
- struct Favorite<'a> {
--   key:    Cow<'a, [u8]>,
--   src:    Cow<'a, [u8]>,
--   width:  u32,
-+   key: Cow<'a, [u8]>,
-+   src: Cow<'a, [u8]>,
-+   width: u32,
-    height: u32,
--   video:  bool,
-+   video: bool,
- }
- 
- impl<'a> Favorite<'a> {
-@@ -318,22 +298,22 @@
-       // SAFETY: the caller's guarantees.
-       unsafe {
-          Some(Self {
--            key:    Cow::Borrowed(http_string(at.add(layout.url))?),
--            src:    Cow::Borrowed(http_string(at.add(layout.src))?),
--            width:  at.add(layout.width).cast::<u32>().read_unaligned(),
-+            key: Cow::Borrowed(http_string(at.add(layout.url))?),
-+            src: Cow::Borrowed(http_string(at.add(layout.src))?),
-+            width: at.add(layout.width).cast::<u32>().read_unaligned(),
-             height: at.add(layout.height).cast::<u32>().read_unaligned(),
--            video:  at.add(layout.video).read() != 0,
-+            video: at.add(layout.video).read() != 0,
-          })
-       }
-    }
- 
-    fn into_owned(self) -> Favorite<'static> {
-       Favorite {
--         key:    Cow::Owned(self.key.into_owned()),
--         src:    Cow::Owned(self.src.into_owned()),
--         width:  self.width,
-+         key: Cow::Owned(self.key.into_owned()),
-+         src: Cow::Owned(self.src.into_owned()),
-+         width: self.width,
-          height: self.height,
--         video:  self.video,
-+         video: self.video,
-       }
-    }
- 
-@@ -344,6 +324,7 @@
-       for (at, string) in [(layout.url, &self.key), (layout.src, &self.src)] {
-          out.put(at, [string.len(), string.as_ptr() as usize, string.len()]);
-       }
-+      out.put(layout.gif_src, [0usize, 1, 0]);
-       out.put(layout.width, self.width);
-       out.put(layout.height, self.height);
-       out.put(layout.video, u8::from(self.video));
-@@ -363,6 +344,7 @@
-          at.write_bytes(0, layout.size);
-          clone(at.add(layout.url), self.key.as_ptr(), self.key.len());
-          clone(at.add(layout.src), self.src.as_ptr(), self.src.len());
-+         clone(at.add(layout.gif_src), b"".as_ptr(), 0);
-          at.add(layout.width)
-             .cast::<u32>()
-             .write_unaligned(self.width);
-@@ -694,7 +676,8 @@
-    // animated branch passes, with the star allowed and selected. The selector
-    // writes an `Option<AnyElement>`, `None` when its first word is zero.
-    let mut star = unsafe {
--      std::mem::transmute::<usize, AccessoryFn>(found.accessory)(
-+      // The context method skips the star where Discord disables accessories.
-+      std::mem::transmute::<usize, AccessoryFn>(found.video.select)(
-          star.as_mut_ptr().cast(),
-          context as usize,
-          metadata,
-@@ -749,15 +732,26 @@
-    unsafe { FINISH.wait()(out, root) }
- }
- 
-+/// Borrow only the concrete context whose selector the locator checked.
-+unsafe fn accessory_context(rc: *const usize, found: &FavoriteMedia) -> Option<*const u8> {
-+   // SAFETY: a live Rc trait object, two counters then its aligned data.
-+   unsafe {
-+      let data = rc.read() as *const u8;
-+      let table = rc.add(1).read();
-+      if data.is_null() || table != found.video.context_vtable {
-+         return None;
-+      }
-+      Some(data.add(2 * size_of::<usize>()))
-+   }
-+}
-+
- unsafe fn add_video_star(root: *mut u8, component: *const u8, app: usize, found: &FavoriteMedia) {
-    let video = &found.video;
--   // SAFETY: the locator read these offsets from the render's own accessory
--   // call on the same component, whose context starts with its tag.
-+   // SAFETY: the component holds a live Rc and the validated media fields.
-    let (context, favorite, id) = unsafe {
--      let context = component.add(video.context);
--      if context.cast::<u32>().read_unaligned() == video.no_accessory {
-+      let Some(context) = accessory_context(component.add(video.context).cast(), found) else {
-          return;
--      }
-+      };
-       (
-          context,
-          component.add(video.favorite),
-@@ -767,7 +761,7 @@
-    // SAFETY: the favorite is the component's validated Option<GifFavorite>.
-    let star = if unsafe { favorite.cast::<usize>().read_unaligned() } == usize::MAX {
-       // SAFETY: the source is the component's live String.
--      let Some(src) = (unsafe { http_string(component.add(video.src)) }) else {
-+      let Some(src) = (unsafe { http_string(component.add(found.url)) }) else {
-          return;
-       };
-       // SAFETY: the width and height are the component's f32 pair.
-@@ -804,9 +798,9 @@
- }
- 
- struct Star {
--   context:  Scratch<POSTER_CONTEXT_CAP>,
-+   context: [usize; 2],
-    favorite: Favorite<'static>,
--   id:       usize,
-+   id: usize,
- }
- 
- impl Drop for Star {
-@@ -815,7 +809,7 @@
-          // SAFETY: Discord's clone filled the context in `new`.
-          unsafe {
-             std::mem::transmute::<usize, unsafe extern "C" fn(*mut u8)>(poster.context_drop)(
--               self.context.as_mut_ptr(),
-+               self.context.as_mut_ptr().cast(),
-             );
-          }
-       }
-@@ -829,10 +823,6 @@
-    unsafe fn new(media: Media, found: &FavoriteMedia, poster: &PosterStar) -> Option<Box<Self>> {
-       let item = media.item;
-       if item.is_null() || media.context.is_null() {
--         return None;
--      }
--      // SAFETY: the context starts with the tag the locator read.
--      if unsafe { media.context.cast::<u32>().read_unaligned() } == found.video.no_accessory {
-          return None;
-       }
-       // SAFETY: a live MediaItem with the fields the locator validated.
-@@ -855,17 +845,23 @@
-             }
-          }
-       };
--      let mut star = Box::new(Self {
--         context:  Scratch::zeroed(),
-+      // SAFETY: use the same factory as the video builder to own the
-+      // context until Discord drops the poster component.
-+      let (data, vtable) = unsafe {
-+         let args = media.context.cast::<usize>();
-+         let receiver = args.add(1).read();
-+         let methods = args.add(2).read() as *const usize;
-+         let factory = methods.byte_add(poster.clone_slot).read();
-+         std::mem::transmute::<usize, ContextFn>(factory)(receiver)
-+      };
-+      let star = Box::new(Self {
-+         context: [data, vtable],
-          favorite: favorite.into_owned(),
--         id:       media.id,
-+         id: media.id,
-       });
--      // SAFETY: the clone writes `context_size` bytes, within the buffer.
-+      // SAFETY: the factory just returned this live Rc.
-       unsafe {
--         std::mem::transmute::<usize, CloneFn>(poster.context_clone)(
--            star.context.as_mut_ptr(),
--            media.context,
--         );
-+         accessory_context(star.context.as_ptr(), found)?;
-       }
-       Some(star)
-    }
-@@ -933,7 +929,7 @@
-       // SAFETY: the Star's own context and Strings, and the rendering App.
-       unsafe {
-          star_layer(
--            star.context.as_ptr(),
-+            (star.context[0] as *const u8).add(2 * size_of::<usize>()),
-             metadata.as_ptr(),
-             star.id,
-             app,
-@@ -955,10 +951,7 @@
- mod tests {
-    use phoenix_sigs::locate::favorite_media::GifLayout;
- 
--   use super::{
--      Favorite,
--      still_image,
--   };
-+   use super::{Favorite, still_image};
- 
-    #[test]
-    fn only_still_image_paths_are_promoted() {
-@@ -993,17 +986,26 @@
-    #[test]
-    fn borrowed_metadata_reads_back() {
-       let layout = GifLayout {
--         url:    0,
--         src:    24,
--         width:  48,
--         height: 52,
--         video:  56,
--         size:   64,
-+         url: 0,
-+         src: 24,
-+         gif_src: 48,
-+         width: 72,
-+         height: 76,
-+         video: 80,
-+         size: 88,
-       };
-       let src = b"https://media.discordapp.net/attachments/1/2/a.png";
-       let favorite = Favorite::of_src(src, 640, 480, true);
-       let borrowed = favorite.borrowed(&layout);
-       // SAFETY: `borrowed` lays out `layout` with Strings borrowing `favorite`.
-+      let extra = unsafe {
-+         borrowed
-+            .as_ptr()
-+            .add(layout.gif_src)
-+            .cast::<[usize; 3]>()
-+            .read_unaligned()
-+      };
-+      assert_eq!(extra, [0, 1, 0]);
-       let read = unsafe { Favorite::read(borrowed.as_ptr(), &layout) }.unwrap();
-       assert_eq!((&*read.key, &*read.src), (&*favorite.key, &src[..]));
-       assert_eq!((read.width, read.height, read.video), (640, 480, true));
 --- /dev/null
 +++ b/crates/runtime-desktop/src/typing.rs
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,84 @@
 +//! Suppress local typing starts while still allowing a draft to clear.
 +use phoenix_hook::image::Image;
 +use std::sync::{
@@ -3005,7 +1238,8 @@
 +   use super::*;
 +   use std::sync::Mutex;
 +
-+   static FORWARDED: Mutex<Vec<(usize, u8, u64, usize, usize, u8)>> = Mutex::new(Vec::new());
++   type TypingCall = (usize, u8, u64, usize, usize, u8);
++   static FORWARDED: Mutex<Vec<TypingCall>> = Mutex::new(Vec::new());
 +
 +   extern "C" fn record(
 +      client: usize,
@@ -3061,7 +1295,7 @@
        controls = b.push_div(
 --- a/crates/runtime-desktop/src/gpui/plugin_page.rs
 +++ b/crates/runtime-desktop/src/gpui/plugin_page.rs
-@@ -177,7 +177,6 @@
+@@ -181,7 +181,6 @@
     about.join("\n")
  }
  
@@ -3069,7 +1303,7 @@
  fn page_actions(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalButton> {
     let mut actions = Vec::new();
     // A wasm plugin has no JS source to edit.
-@@ -199,28 +198,66 @@
+@@ -203,28 +202,66 @@
           refresh(&owned);
        }));
     }
@@ -3148,7 +1382,7 @@
  /// One setting on a plugin's modal. Each change shows the page again.
  fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSection {
     let title = |shown: Option<&str>| {
-@@ -428,3 +465,39 @@
+@@ -496,3 +533,39 @@
        options,
     }
  }
@@ -3197,12 +1431,12 @@
        title: "Theme shader isn't drawing".to_owned(),
 --- a/crates/runtime-desktop/src/builtins.rs
 +++ b/crates/runtime-desktop/src/builtins.rs
-@@ -102,3 +102,3 @@
+@@ -106,3 +106,3 @@
  const KEY: &str = "SUNBIRD_PLUGIN_COMMAND";
 -const SECTION: &str = "Sunbird";
 +const SECTION: &str = "NyaaCord";
  /// No app has it, and the list looks nothing up by it.
-@@ -1928,3 +1928,3 @@
+@@ -2004,3 +2004,3 @@
        if matches!(split, Ok(false) | Err(_)) {
 -         log::warn!("built-in commands: the Sunbird section is not listed");
 +         log::warn!("built-in commands: the NyaaCord section is not listed");
@@ -3378,24 +1612,24 @@
 -      label:   format!("Pinned {} (Sunbird supported)", distro.version),
 +      label:   format!("Pinned {} (NyaaCord supported)", distro.version),
        channel: "pinned".to_owned(),
-@@ -854,3 +854,3 @@
+@@ -841,3 +841,3 @@
     let root = managed_root()
 -      .ok_or("Sunbird can only update a Discord installed with install-discord.sh")?;
 +      .ok_or("NyaaCord can only update a Discord installed with install-discord.sh")?;
     let mut dir = root.into_os_string();
-@@ -1034,3 +1034,3 @@
+@@ -987,3 +987,3 @@
           (
 -            "Checking for the Discord build Sunbird supports...".to_owned(),
 +            "Checking for the Discord build NyaaCord supports...".to_owned(),
              None,
-@@ -1044,5 +1044,3 @@
+@@ -997,5 +997,3 @@
              format!(
 -               "{summary} Sunbird updates Discord when it was installed with `curl -fsSL \
 -                https://assets.sunbird.tools/plugins/install-discord.sh | sh`. An AppImage \
 -                can't be updated in place."
 +               "{summary} Update NyaaCord to install the bundled Discord version."
              )
-@@ -1057,3 +1055,3 @@
+@@ -1010,3 +1008,3 @@
              format!(
 -               "{summary} Discord's own updater picks this install's builds, so Sunbird can't \
 +               "{summary} Discord's own updater picks this install's builds, so NyaaCord can't \
@@ -3443,7 +1677,7 @@
              "Some features may not work.".to_owned(),
 --- a/crates/runtime-desktop/src/elements/mod.rs
 +++ b/crates/runtime-desktop/src/elements/mod.rs
-@@ -332,3 +332,3 @@
+@@ -452,3 +452,3 @@
        let _ = std::thread::Builder::new().spawn(move || {
 -         let notice = notices::Notice::plain("Sunbird", "Element rules are off", Some(&body));
 +         let notice = notices::Notice::plain("NyaaCord", "Element rules are off", Some(&body));
@@ -3464,12 +1698,12 @@
     // SAFETY: WinHTTP session lifecycle managed by RAII `Handle`.
 --- a/crates/runtime-desktop/src/gpui/catalog.rs
 +++ b/crates/runtime-desktop/src/gpui/catalog.rs
-@@ -137,3 +137,3 @@
+@@ -179,3 +179,3 @@
                 "Fetching catalog...",
 -               "Loading official plugins from assets.sunbird.tools.",
 +               "Loading the plugin catalog...",
              ),
-@@ -170,3 +170,3 @@
+@@ -212,3 +212,3 @@
           "Plugin Repositories",
 -         "Sunbird does not review plugins from these. Install only from people you trust.",
 +         "NyaaCord does not review plugins from these. Install only from people you trust.",
@@ -3517,14 +1751,14 @@
              )
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -4547,3 +4547,3 @@
+@@ -4664,3 +4664,3 @@
                    Some(
 -                     "Paste an https:// URL pointing to a Sunbird .js or .wasm plugin.".to_owned(),
 +                     "Paste an https:// URL pointing to a NyaaCord .js or .wasm plugin.".to_owned(),
                    ),
 --- a/crates/runtime-desktop/src/notices.rs
 +++ b/crates/runtime-desktop/src/notices.rs
-@@ -147,3 +147,3 @@
+@@ -153,3 +153,3 @@
     phoenix_ui_desktop::show_in_app(|title, body| {
 -      show(Notice::plain("Sunbird", title, body)).is_some()
 +      show(Notice::plain("NyaaCord", title, body)).is_some()
@@ -3559,37 +1793,37 @@
              config.auto_update,
 --- a/crates/runtime-desktop/src/os.rs
 +++ b/crates/runtime-desktop/src/os.rs
-@@ -901,3 +901,3 @@
+@@ -904,3 +904,3 @@
              Ok(Relaunch::Helper(_)) => redirect_relaunch_helper(image),
 -            Err(err) => log::warn!("relaunch: {err}, an update restarts without Sunbird"),
 +            Err(err) => log::warn!("relaunch: {err}, an update restarts without NyaaCord"),
           }
-@@ -979,3 +979,3 @@
+@@ -982,3 +982,3 @@
        match unsafe { image.write_code(at, &script) } {
 -         Ok(()) => log::info!("relaunch: Discord's updater restarts through Sunbird"),
 +         Ok(()) => log::info!("relaunch: Discord's updater restarts through NyaaCord"),
           Err(err) => log::warn!("relaunch: {err}"),
-@@ -988,3 +988,3 @@
+@@ -991,3 +991,3 @@
        if std::env::var_os("SUNBIRD").is_none() {
 -         log::warn!("relaunch: no SUNBIRD launcher, an update restarts without Sunbird");
 +         log::warn!("relaunch: no NyaaCord launcher, an update restarts without NyaaCord");
           return;
-@@ -1004,3 +1004,3 @@
+@@ -1007,3 +1007,3 @@
        if header == 0 || start.is_null() {
 -         log::warn!("relaunch: Discord has no __got, an update restarts without Sunbird");
 +         log::warn!("relaunch: Discord has no __got, an update restarts without NyaaCord");
           return;
-@@ -1017,3 +1017,3 @@
+@@ -1020,3 +1020,3 @@
           log::warn!(
 -            "relaunch: Discord doesn't import posix_spawnp, an update restarts without Sunbird"
 +            "relaunch: Discord doesn't import posix_spawnp, an update restarts without NyaaCord"
           );
-@@ -1024,3 +1024,3 @@
+@@ -1027,3 +1027,3 @@
        match unsafe { image.swap_words(&slots) } {
 -         Ok(_) => log::info!("relaunch: Discord's relaunch helper restarts through Sunbird"),
 +         Ok(_) => log::info!("relaunch: Discord's relaunch helper restarts through NyaaCord"),
           Err(err) => log::warn!("relaunch: {err}"),
-@@ -1047,3 +1047,3 @@
+@@ -1050,3 +1050,3 @@
        {
 -         log::info!("relaunch: Discord restarts through Sunbird's launcher");
 +         log::info!("relaunch: Discord restarts through NyaaCord's launcher");
@@ -3603,19 +1837,19 @@
        return None;
 --- a/crates/runtime-desktop/src/settings.rs
 +++ b/crates/runtime-desktop/src/settings.rs
-@@ -78,4 +78,4 @@
+@@ -82,4 +82,4 @@
  /// The Sunbird category's key and label in the sidebar.
 -const SECTION_KEY: &CStr = c"SUNBIRD_SETTINGS_SECTION";
 -const SECTION_TEXT: &CStr = c"Sunbird Settings";
 +const SECTION_KEY: &CStr = c"NYAACORD_SETTINGS_SECTION";
 +const SECTION_TEXT: &CStr = c"NyaaCord Settings";
  
-@@ -306,3 +306,3 @@
+@@ -336,3 +336,3 @@
        log::info!(
 -         "desktop settings: Sunbird has its own entry, page {} stays Phoenix",
 +         "desktop settings: NyaaCord has its own entry, page {} stays Phoenix",
           phoenix_page()
-@@ -321,7 +321,6 @@
+@@ -351,7 +351,6 @@
  
 -/// Falls back to page 24 as Sunbird: its `Phoenix` name and the `PHOENIX` that
 -/// ends its id replaced in place.
@@ -3626,19 +1860,19 @@
 +   const NAME: &[u8] = b"Plugins";
 +   const SUFFIX: &[u8] = b"PLUGINS";
     const _: () = assert!(NAME.len() == b"Phoenix".len());
-@@ -335,4 +334,4 @@
+@@ -365,4 +364,4 @@
     // SAFETY: exact-length string patches from `prepare`, before Discord's
 -   // threads run. The id holds the suffix, so it becomes `DESKTOP_SUNBIRD`,
 -   // `DESKTOP_SUNBIRD_DEV` or `SUNBIRD`.
 +   // threads run. The id holds the suffix, so it becomes `DESKTOP_PLUGINS`,
 +   // `DESKTOP_PLUGINS_DEV` or `PLUGINS`.
     let written = unsafe {
-@@ -345,3 +344,3 @@
+@@ -375,3 +374,3 @@
           let _ = MODE.set(Mode::TakeOver);
 -         log::info!("desktop settings: page {} is Sunbird", phoenix_page());
 +         log::info!("desktop settings: page {} is Plugins", phoenix_page());
        },
-@@ -547,5 +546,5 @@
+@@ -626,5 +625,5 @@
     if !hook_unselect(image, ix, &rows) {
 -      log::warn!("desktop settings: the active page stays selected beside Sunbird");
 +      log::warn!("desktop settings: the active page stays selected beside NyaaCord");
@@ -3646,7 +1880,7 @@
 -      log::warn!("desktop settings: the active page's title stays beside Sunbird");
 +      log::warn!("desktop settings: the active page's title stays beside NyaaCord");
     }
-@@ -558,3 +557,3 @@
+@@ -637,3 +636,3 @@
     if found(ix.hookable(select)).is_none() {
 -      log::warn!("desktop settings: page 24's own row stays under Sunbird");
 +      log::warn!("desktop settings: page 24's own row stays under NyaaCord");
@@ -3687,7 +1921,7 @@
                 )));
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -189,3 +189,3 @@
+@@ -191,3 +191,3 @@
     Fetch(#[from] fetch::FetchError),
 -   #[error("update Sunbird to {version} first, the site's plugins need it")]
 +   #[error("update NyaaCord to {version} first, the site's plugins need it")]
@@ -3701,7 +1935,7 @@
            if you trust whoever made {plugin}."
 --- a/crates/runtime/src/platform.rs
 +++ b/crates/runtime/src/platform.rs
-@@ -837,3 +837,3 @@
+@@ -909,3 +909,3 @@
     fn loader_update_hint(&self) -> &'static str {
 -      "restart Sunbird to update"
 +      "restart NyaaCord to update"
@@ -3715,15 +1949,16 @@
     Empty(String),
 --- a/crates/runtime/src/wasm/mod.rs
 +++ b/crates/runtime/src/wasm/mod.rs
-@@ -126,3 +126,3 @@
+@@ -126,7 +126,7 @@
     Manifest { name: String },
 -   #[error("{name}: needs Sunbird {min} or newer")]
 +   #[error("{name}: needs NyaaCord {min} or newer")]
     TooOld { name: String, min: String },
-@@ -130,3 +130,3 @@
-    /// grows, so the plugin was built for a newer Sunbird.
--   #[error("{name}: needs a newer Sunbird ({detail})")]
-+   #[error("{name}: needs a newer NyaaCord ({detail})")]
+    /// The plugin imports a function or type this host lacks: one added after
+-   /// this Sunbird, or one removed since the plugin was built.
+-   #[error("{name}: built for another Sunbird, check for updates ({detail})")]
++   /// this NyaaCord, or one removed since the plugin was built.
++   #[error("{name}: built for another NyaaCord, check for updates ({detail})")]
     Outdated { name: String, detail: String },
 --- a/crates/sigs/src/locate/abi.rs
 +++ b/crates/sigs/src/locate/abi.rs
@@ -3751,7 +1986,7 @@
 -<title>Sunbird DevTools</title>
 +<title>NyaaCord DevTools</title>
  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='14' fill='%23f59e0b'/><circle cx='16' cy='16' r='5' fill='%23fff3b0'/></svg>" />
-@@ -359,3 +359,3 @@
+@@ -386,3 +386,3 @@
  <header>
 -  <div class="brand">Sunbird DevTools</div>
 +  <div class="brand">NyaaCord DevTools</div>
@@ -3901,3 +2136,16 @@
 -         super::write_value(APP_KEY, "DisplayName", Some("Sunbird"))
 +         super::write_value(APP_KEY, "DisplayName", Some("NyaaCord"))
              .inspect_err(|err| log::info!("toast: {err}"))
+--- a/crates/sigs/src/locate/rows.rs
++++ b/crates/sigs/src/locate/rows.rs
+@@ -45,8 +45,8 @@
+ /// How many steps before a call its arguments are set.
+ const NEAR: usize = 12;
+ /// How far from formatting `member-{}-{}` a row loads the id, which 101557
+-/// hashes into the element id first.
+-const ID_REACH: usize = 32;
++/// hashes into the element id first. On 101652 the load is up to 68 steps away.
++const ID_REACH: usize = 72;
+ const CALL_REACH: usize = 40;
+ const CHILD_REACH: usize = 400;
+ const ENV_REACH: isize = 0x80;

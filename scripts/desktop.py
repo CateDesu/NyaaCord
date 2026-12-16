@@ -10,11 +10,11 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / ".cache"
-VERSION = "2.0.101321"
-SUNBIRD = "635b57c973bbc1cc0122b0184b2c209019bac8d2"
+VERSION = "2.0.101652"
+SUNBIRD = "4d6be2c7050f12cef43c08d5af02c4fddac1b4fb"
 DISTROS = {
-    "linux": "50cbc79631bd1f426f01b775333c0c2d579aa4e565c227d8bbb5fe38c6128577",
-    "win": "4d138bbaa391a1bc0a0e2a149e95e6aa533d0e02fc0fccbf897afd1119cb7c1f",
+    "linux": "517779a5488151314e0a28b02376509be896c05ecbfe235fd062693bf91a64dd",
+    "win": "37705f6d8f3443f8824a8a745a30a50ba896f7043ea3eb25be118a285b93f328",
 }
 RUNTIME = "617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46"
 

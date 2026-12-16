@@ -28,19 +28,19 @@ On Windows, download and run `NyaaCord-x86_64.exe`. It extracts itself and Disco
 
 **Linux AppImage (`NyaaCord-x86_64.AppImage`)**
 
-- Discord Phoenix Linux x86-64 stable 2.0.101321
+- Discord Phoenix Linux x86-64 stable 2.0.101652
 - NyaaCord launcher and whole-AppImage updater: `AppRun` and `nyaacord-updater`
 - NyaaCord native runtime `libphoenix.so` with native plugin settings and one tray by default
 - 16 bundled default desktop plugins: `clear-urls`, `dearrow`, `fakenitro`, `favorite-media`, `fix-embeds`, `global-badges`, `message-latency`, `message-logger`, `no-gift-button`, `no-profile-themes`, `no-reply-mention`, `silent-typing`, `spoiler-mode`, `text-replace`, `translate`, `view-raw`
 
 **Windows executable (`NyaaCord-x86_64.exe`)**
 
-- Discord Phoenix Windows x86-64 stable 2.0.101321
+- Discord Phoenix Windows x86-64 stable 2.0.101652
 - Self-contained launcher, updater, and app icon in one static-CRT executable
 - NyaaCord native runtime `phoenix.dll` with native plugin settings and one tray by default
 - Same 16 bundled default desktop plugins (`libplm.plugins.so`)
 
-The desktop packages use the same 16 TypeScript plugins in `plugins/*/src/index.ts`. Each plugin declares the permissions it needs in its banner. See the [desktop plugin API](https://github.com/sunbird-tools/sunbird/blob/635b57c973bbc1cc0122b0184b2c209019bac8d2/crates/runtime/phoenix.d.ts).
+The desktop packages use the same 16 TypeScript plugins in `plugins/*/src/index.ts`. Each plugin declares the permissions it needs in its banner. See the [desktop plugin API](https://github.com/sunbird-tools/sunbird/blob/4d6be2c7050f12cef43c08d5af02c4fddac1b4fb/crates/runtime/phoenix.d.ts).
 
 Silent Typing hides your local typing dots and blocks outgoing typing requests. The request filter stays active if the local hook is unavailable.
 
@@ -65,7 +65,7 @@ Updates replace the whole package so the client, launcher, runtime, and default 
 
 Run the package scripts from the checkout. They download the pinned Discord stable packages and verify Discord’s SHA256 values. They no longer pick up old installers from Downloads.
 
-Desktop builds use [upstream runtime 635b57c9](https://github.com/sunbird-tools/sunbird/tree/635b57c973bbc1cc0122b0184b2c209019bac8d2) under [EUPL 1.2](https://github.com/sunbird-tools/sunbird/blob/635b57c973bbc1cc0122b0184b2c209019bac8d2/LICENSE). `scripts/desktop.py` applies `scripts/desktop.patch` in a temporary directory and includes the local updater. The older runtime in `crates/` still serves legacy builds. Running Cargo on that directory alone will not produce the stable desktop runtime.
+Desktop builds use [upstream runtime 4d6be2c7](https://github.com/sunbird-tools/sunbird/tree/4d6be2c7050f12cef43c08d5af02c4fddac1b4fb) under [EUPL 1.2](https://github.com/sunbird-tools/sunbird/blob/4d6be2c7050f12cef43c08d5af02c4fddac1b4fb/LICENSE). `scripts/desktop.py` applies `scripts/desktop.patch` in a temporary directory and includes the local updater. The older runtime in `crates/` still serves legacy builds. Running Cargo on that directory alone will not produce the stable desktop runtime.
 
 Use Python 3.11 or newer, Git, patch, curl, Brotli, tar, Node, esbuild, Rust 1.99.0 and SquashFS tools. Windows builds also need cargo-xwin, llvm-rc and the Rust MSVC target.
 
