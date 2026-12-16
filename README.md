@@ -106,8 +106,6 @@ Prune older superseded releases manually after verifying `dist/`:
 python3 .github/prune_releases.py --dir dist
 ```
 
-See [AGENTS.md](AGENTS.md) for the repository layout and additional build commands.
-
 </details>
 
 ## Upstream contributors

@@ -5,7 +5,6 @@
 !.gitignore
 !.rustfmt.toml
 !.tombi.toml
-!AGENTS.md
 !Cargo.lock
 !Cargo.toml
 !README.md
