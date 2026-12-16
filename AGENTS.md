@@ -22,6 +22,17 @@ Read this file before changing code.
   add a hand-maintained list file.
 - Keep build output out of Git. Test the desktop bridge on a real client before pushing.
 
+## Releases
+
+- Publish a new stable GitHub release for every push to `main`, including documentation
+  and maintenance changes. The in-app updater checks GitHub Releases.
+- Before pushing, bump the workspace version in `Cargo.toml` and `Cargo.lock`. Include
+  the version bump in the same commit as the changes. Build and verify both packages below.
+- After pushing, tag the pushed commit as `v<version>` and publish it as the latest release
+  with release notes, `NyaaCord-x86_64.AppImage`, `NyaaCord-x86_64.exe` and `SHA256SUMS.txt`.
+- Verify the published tag, downloads and checksums. Confirm the previous version's
+  updater offers the new release before reporting the push complete.
+
 ## Layout
 
 - `scripts/desktop.py` downloads and verifies the official stable clients. It prepares a
@@ -64,5 +75,5 @@ and both entries in `dist/SHA256SUMS.txt` before publishing.
 - Return named enums over nested `Option`s. Use serde structs over raw `serde_json::Value`.
 - Comments say why, and only when the reason is not in the code: a host quirk, a measured number,
   a version. No comments that restate the code or narrate history.
-- Commit subjects read `area: lowercase imperative`, like `runtime: add select settings`. Bodies
-  are optional and explain why.
+- Use short, plain commit and release titles. Omit area prefixes such as `desktop:` and
+  `runtime:`. Use the commit body to explain why when useful.
