@@ -416,15 +416,17 @@
  #[cfg(all(windows, target_arch = "x86_64"))]
 --- a/crates/runtime-desktop/src/composer.rs
 +++ b/crates/runtime-desktop/src/composer.rs
-@@ -120,6 +120,7 @@
+@@ -118,8 +118,8 @@
+ 
+ pub mod buttons {
     use std::{
-       cell::Cell,
+-      cell::Cell,
        ffi::c_void,
 +      mem::MaybeUninit,
        panic::{
           self,
           AssertUnwindSafe,
-@@ -151,9 +152,7 @@
+@@ -151,9 +151,7 @@
           RawAnyElement,
           RawDiv,
           RcFnVtbl,
@@ -434,7 +436,35 @@
           gpui_px,
           gpui_rems,
           h_row,
-@@ -190,7 +189,7 @@
+@@ -176,9 +174,11 @@
+ 
+    /// A plugin button as the render draws it: its icon, else its label, in
+    /// its `tint` while it has one.
++   #[derive(Clone)]
+    pub struct Button {
+-      pub id:    u64,
+-      pub label: String,
++      pub id:      u64,
++      pub label:   String,
++      pub tooltip: Option<String>,
+       /// The plugin's ARGB tint.
+       pub tint:       Option<u32>,
+       /// An ARGB box behind the icon, like the account row's muted mic.
+@@ -187,10 +187,21 @@
+       pub icon:       Option<&'static str>,
+    }
+ 
++   impl Button {
++      fn tooltip_text(&self) -> &str {
++         self
++            .tooltip
++            .as_deref()
++            .map(str::trim)
++            .filter(|text| !text.is_empty())
++            .unwrap_or(&self.label)
++      }
++   }
++
     /// Where a plugin button goes.
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum Place {
@@ -443,40 +473,72 @@
        Composer,
        /// The account row at the foot of the channel list, ahead of Mute.
        Account,
-@@ -206,7 +205,8 @@
+@@ -206,7 +217,8 @@
        }
     }
  
 -   type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> RawAnyElement;
-+   type Gift = MaybeUninit<RawAnyElement>;
-+   type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> Gift;
++   type Slot = MaybeUninit<RawAnyElement>;
++   type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize) -> Slot;
  
     static ORIG: OnceLock<RenderFn> = OnceLock::new();
  
-@@ -268,7 +268,7 @@
-       };
-       // SAFETY: runs from `prepare` before Discord's threads, and `detour` has
-       // the render's signature on every desktop, five arguments and an
+@@ -255,37 +267,27 @@
+       accessories::invalidate_discord_windows();
+    }
+ 
+-   /// Hooks the chat bar's button row from [`crate::prepare`].
++   /// Hooks the chat bar's GIF slot from [`crate::prepare`].
+    pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+-      let func = match crate::located::get("composer::composer_buttons", || {
++      match crate::located::get("composer::composer_gif_button", || {
+          composer::composer_buttons(ix)
+       }) {
+-         Ok(func) => func,
+-         Err(err) => {
+-            log::warn!("composer buttons: {err}, plugin buttons stay off");
+-            return;
++         Ok(func) => {
++            // SAFETY: runs from `prepare` before Discord's threads, and `detour`
++            // matches the GIF slot render's ABI: hidden sret plus four explicit
++            // arguments (Window in slot 2, Context in slot 3).
++            if let Some(orig) = unsafe {
++               crate::hook::<RenderFn>(
++                  image,
++                  func,
++                  detour as *const () as usize,
++                  "composer buttons: hook failed",
++               )
++            } {
++               let _ = ORIG.set(orig);
++               log::info!("composer buttons: hooked the GIF slot @ {func:#x}");
++            }
+          },
+-      };
+-      // SAFETY: runs from `prepare` before Discord's threads, and `detour` has
+-      // the render's signature on every desktop, five arguments and an
 -      // `AnyElement` returned through the return slot.
-+      // `Option<AnyElement>` returned through the return slot.
-       let Some(orig) = (unsafe {
-          crate::hook::<RenderFn>(
-             image,
-@@ -281,13 +281,6 @@
-       };
-       let _ = ORIG.set(orig);
-       log::info!("composer buttons: hooked the button row @ {func:#x}");
+-      let Some(orig) = (unsafe {
+-         crate::hook::<RenderFn>(
+-            image,
+-            func,
+-            detour as *const () as usize,
+-            "composer buttons: hook failed",
+-         )
+-      }) else {
+-         return;
+-      };
+-      let _ = ORIG.set(orig);
+-      log::info!("composer buttons: hooked the button row @ {func:#x}");
 -      let emoji =
 -         crate::located::get("composer::composer_emoji", || composer::composer_emoji(ix, func));
 -      match emoji {
 -         Ok(Some(emoji)) => install_emoji(image, emoji),
 -         Ok(None) => {},
--         Err(err) => log::warn!("composer buttons: {err}, plugin buttons stay off"),
--      }
+          Err(err) => log::warn!("composer buttons: {err}, plugin buttons stay off"),
+       }
        install_ids(image);
-       #[cfg(any(x86_desktop, arm64_desktop))]
-       if ids_hooked() {
-@@ -296,43 +289,6 @@
+@@ -296,73 +298,23 @@
        install_tooltips(ix);
     }
  
@@ -520,10 +582,12 @@
     type DivIdFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *const u8, usize) -> *mut RawDiv;
  
     static ORIG_ID: OnceLock<DivIdFn> = OnceLock::new();
-@@ -342,27 +298,19 @@
-       static IN_BAR: Cell<bool> = const { Cell::new(false) };
-    }
  
+-   thread_local! {
+-      /// Whether this thread is inside the chat bar's render.
+-      static IN_BAR: Cell<bool> = const { Cell::new(false) };
+-   }
+-
 -   /// The emoji button's wrapper, which the plugin buttons join.
 -   const ANCHOR: &[u8] = b"emoji-tooltip";
     /// The account row's microphone button and its menu chevron, which the
@@ -541,7 +605,7 @@
 -   /// The bar puts less before the emoji button's wrapper than between its
 -   /// other buttons, measured 0.375rem short.
 -   const LEAD_REMS: f32 = 0.375;
-+   const GIFT_GAP_REMS: f32 = 0.5;
++   const GIF_GAP_REMS: f32 = 0.5;
     /// `CursorStyle::PointingHand`.
     const CURSOR_POINTING_HAND: u8 = 5;
  
@@ -550,7 +614,19 @@
     /// arm64 returns the div through `x8`, which `hook_sret` adapts.
     fn install_ids(image: &Image<'static>) {
        let addr = crate::modal::DIV_ID.load(Ordering::Acquire);
-@@ -416,9 +364,7 @@
+@@ -404,10 +356,9 @@
+          // SAFETY: `out` holds the div `Div::id` just returned.
+          style_div(unsafe { &mut *out }, |s| s.set(s.at.display, DISPLAY_NONE));
+       }
+-      let in_bar = IN_BAR.get();
+       let in_panel = crate::user_panel::inside();
+       #[cfg(any(x86_desktop, arm64_desktop))]
+-      let in_box = in_bar || super::input::in_field();
++      let in_box = super::input::in_field();
+       #[cfg(any(x86_desktop, arm64_desktop))]
+       if in_box && id == b"composer-field" {
+          super::input::FIELD_DRAWN.set(true);
+@@ -416,9 +367,7 @@
        if in_box && id == b"autocomplete-listbox" {
           super::input::LIST_DRAWN.set(true);
        }
@@ -561,7 +637,7 @@
           crate::user_panel::join(out);
        } else if in_panel && id == ACCOUNT_ANCHOR {
           let _ = panic::catch_unwind(AssertUnwindSafe(|| join_account(out)));
-@@ -432,40 +378,20 @@
+@@ -432,40 +381,20 @@
        ORIG_ID.get().is_some()
     }
  
@@ -573,7 +649,8 @@
        let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
        if buttons.is_empty() {
 -         return;
--      }
++         return None;
+       }
 -      // SAFETY: `wrapper` holds the div `Div::id` just returned, and gets back
 -      // the div it becomes.
 -      let div = unsafe { ptr::read(wrapper) };
@@ -591,8 +668,6 @@
 -         s.lengths(&s.at.gap, gpui_rems(GAP_REMS));
 -         s.length(s.at.padding[3], gpui_rems(LEAD_REMS));
 -      });
-+         return None;
-+      }
 +      let mut row = h_row(0.0, false)?;
 +      style_div(&mut row, |s| s.lengths(&s.at.gap, gpui_rems(GAP_REMS)));
        for button in buttons.iter() {
@@ -609,33 +684,121 @@
     }
  
     /// Puts the account buttons first in the microphone pair, so they sit
-@@ -713,9 +639,8 @@
-       a2: usize,
-       a3: usize,
-       a4: usize,
+@@ -496,15 +425,15 @@
+       unsafe { ptr::write(pair, push_div(div, ours)) };
+    }
+ 
+-   /// `row` with `cell` added, inside a tooltip of `button`'s label when
+-   /// tooltips were found. `prefix` names the tooltip's element.
++   /// `prefix` names the tooltip's element.
+    fn push_cell(mut row: RawDiv, cell: RawDiv, button: &Button, prefix: &str) -> RawDiv {
+-      match CLICKABLE.get() {
+-         Some(found) => {
+-            push_any(&mut row, &mut tooltipped(cell, button, found, prefix));
+-            row
+-         },
+-         None => push_div(row, cell),
++      if gpui::supports_push_any()
++         && let Some(found) = CLICKABLE.get()
++      {
++         push_any(&mut row, &mut tooltipped(cell, button, found, prefix));
++         row
++      } else {
++         push_div(row, cell)
+       }
+    }
+ 
+@@ -568,8 +497,7 @@
+       })
+    }
+ 
+-   /// `cell` inside a Mana `Clickable` labeled `button.label`, which shows the
+-   /// label as its tooltip above the button.
++   /// Mana shows the Clickable's label above the button on hover.
+    fn tooltipped(
+       cell: RawDiv,
+       button: &Button,
+@@ -584,7 +512,7 @@
+       let mut inner = std::mem::MaybeUninit::<RawAnyElement>::uninit();
+       write_any(cell, inner.as_mut_ptr());
+       let id = gpui::intern_str(&format!("{prefix}-{}", button.id));
+-      let mut label = gpui::SharedString::from_str(&button.label);
++      let mut label = gpui::SharedString::from_str(button.tooltip_text());
+       let mut built = gpui::Scratch::<CLICKABLE_CAP>::zeroed();
+       let mut out = std::mem::MaybeUninit::<RawAnyElement>::uninit();
+       // SAFETY: `found` was located and checked at install: `new` builds a
+@@ -624,9 +552,12 @@
+    /// where Mana's `Clickable` was found.
+    pub fn element(button: &Button) -> Option<RawAnyElement> {
+       let cell = icon_button(button, 0.0)?;
+-      match CLICKABLE.get() {
+-         Some(found) => Some(tooltipped(cell, button, found, "sunbird-gif")),
+-         None => gpui::div_any(cell),
++      if gpui::supports_push_any()
++         && let Some(found) = CLICKABLE.get()
++      {
++         Some(tooltipped(cell, button, found, "sunbird-gif"))
++      } else {
++         gpui::div_any(cell)
+       }
+    }
+ 
+@@ -707,42 +638,27 @@
+       });
+    }
+ 
+-   unsafe extern "C" fn detour(
+-      a0: usize,
+-      a1: usize,
+-      a2: usize,
+-      a3: usize,
+-      a4: usize,
 -   ) -> RawAnyElement {
-+   ) -> Gift {
++   unsafe extern "C" fn detour(a0: usize, a1: usize, a2: usize, a3: usize) -> Slot {
        let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
 -      // The emoji button's wrapper is named while the bar renders.
-       let in_bar = IN_BAR.replace(true);
-       #[cfg(any(x86_desktop, arm64_desktop))]
-       let previous_field = super::input::FIELD_DRAWN.replace(false);
-@@ -737,7 +662,13 @@
-       }
+-      let in_bar = IN_BAR.replace(true);
+-      #[cfg(any(x86_desktop, arm64_desktop))]
+-      let previous_field = super::input::FIELD_DRAWN.replace(false);
+-      #[cfg(any(x86_desktop, target_os = "macos"))]
+-      let previous_list = super::input::LIST_DRAWN.replace(false);
        #[cfg(any(x86_desktop, target_os = "macos"))]
-       super::input::LIST_DRAWN.set(previous_list);
+       // SAFETY: these are the original arguments in the slots checked by view_notify.
+       unsafe {
+-         observe_app([a0, a1, a2, a3, a4]);
+-      }
+-      // SAFETY: forwards every argument to the render.
+-      let mut out = unsafe { orig(a0, a1, a2, a3, a4) };
+-      IN_BAR.set(in_bar);
+-      #[cfg(any(x86_desktop, arm64_desktop))]
+-      if super::input::FIELD_DRAWN.replace(previous_field) && super::input::bar_draws_field() {
+-         // SAFETY: the render has released its child borrows. Its pane,
+-         // Window and Context stay live until this detour returns.
+-         unsafe { super::input::apply(a0, a1, a3, a4) };
++         observe_app([a0, a1, a2, a3]);
+       }
+-      #[cfg(any(x86_desktop, target_os = "macos"))]
+-      super::input::LIST_DRAWN.set(previous_list);
 -      let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(&raw mut out)));
++      // SAFETY: forwards every argument to the GIF slot render.
++      let mut out = unsafe { orig(a0, a1, a2, a3) };
 +      let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-+         // SAFETY: the render just returned this optional Gift element.
-+         let gift = unsafe { gift_element(&mut out) };
-+         if let Some(row) = decorate(gift) {
++         // SAFETY: the render just returned this optional GIF element.
++         let gif = unsafe { slot_element(&mut out) };
++         if let Some(row) = decorate(gif) {
 +            write_any(row, out.as_mut_ptr());
 +         }
 +      }));
        out
     }
  
-@@ -756,20 +687,33 @@
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+-   unsafe fn observe_app(args: [usize; 5]) {
++   unsafe fn observe_app(args: [usize; 4]) {
+       let Some(&cx) = crate::redraw::composer_window()
+          .and_then(|slot| args.get(slot + 1))
+          .filter(|&&cx| cx != 0)
+@@ -756,20 +672,42 @@
        }
     }
  
@@ -645,43 +808,50 @@
 -      // Where the buttons join the emoji button, the bar is left as is.
 -      if ORIG_ID.get().is_some() {
 -         return;
--      }
-+   unsafe fn gift_element(slot: &mut Gift) -> Option<&mut RawAnyElement> {
++   unsafe fn slot_element(slot: &mut Slot) -> Option<&mut RawAnyElement> {
 +      // SAFETY: Discord writes only a zero first word for None. A nonzero
 +      // word means it initialized the whole element.
 +      unsafe { (slot.as_ptr().cast::<usize>().read() != 0).then(|| slot.assume_init_mut()) }
 +   }
 +
-+   fn decorate(gift: Option<&mut RawAnyElement>) -> Option<RawDiv> {
-+      let actions = if ids_hooked() {
-+         composer_row()?
-+      } else {
-+         text_buttons()?
-+      };
-+      // The GIF picker follows this slot even when Gift is hidden.
-+      let Some(gift) = gift else {
-+         return Some(actions);
-+      };
-+      let mut row = h_row(0.0, false)?;
-+      style_div(&mut row, |s| s.lengths(&s.at.gap, gpui_rems(GIFT_GAP_REMS)));
-+      push_any(&mut row, gift).then(|| push_div(row, actions))
++   fn prepend_before<R, G>(
++      actions: R,
++      native: Option<G>,
++      combine: impl FnOnce(R, G) -> Option<R>,
++   ) -> Option<R> {
++      match native {
++         Some(native) => combine(actions, native),
++         None => Some(actions),
+       }
++   }
++
++   fn decorate(gif: Option<&mut RawAnyElement>) -> Option<RawDiv> {
++      if !gpui::supports_push_any() {
++         return if gif.is_none() { text_buttons() } else { None };
++      }
++      let actions = composer_row()?;
++      prepend_before(actions, gif, |actions, gif| {
++         let mut row = h_row(0.0, false)?;
++         style_div(&mut row, |s| s.lengths(&s.at.gap, gpui_rems(GIF_GAP_REMS)));
++         row = push_div(row, actions);
++         push_any(&mut row, gif).then_some(row)
++      })
 +   }
 +
 +   fn text_buttons() -> Option<RawDiv> {
        let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
        if buttons.is_empty() {
 -         return;
--      }
++         return None;
+       }
 -      let Some(mut row) = h_row(4.0, false) else {
 -         return;
 -      };
-+         return None;
-+      }
 +      let mut row = h_row(4.0, false)?;
        for button in buttons.iter() {
           let variant = if button.tint.is_some() {
              BtnVariant::Primary
-@@ -789,25 +733,7 @@
+@@ -789,25 +727,7 @@
           }
        }
        drop(buttons);
@@ -708,22 +878,60 @@
     }
  
     static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
-@@ -853,4 +779,17 @@
+@@ -853,4 +773,55 @@
           tx
        })
     }
 +
 +   #[test]
-+   fn hidden_gift_has_only_a_zero_word() {
-+      let mut hidden = Gift::uninit();
-+      let mut shown = Gift::zeroed();
++   fn tooltip_falls_back_to_the_current_label() {
++      let mut button = Button {
++         id: 1,
++         label: "Typing".into(),
++         tooltip: None,
++         tint: None,
++         background: None,
++         icon: None,
++      };
++      assert_eq!(button.tooltip_text(), "Typing");
++      button.tooltip = Some("Hide typing".into());
++      button.label = "Typing off".into();
++      assert_eq!(button.tooltip_text(), "Hide typing");
++      button.tooltip = Some("  ".into());
++      assert_eq!(button.tooltip_text(), "Typing off");
++      button.tooltip = None;
++      assert_eq!(button.tooltip_text(), "Typing off");
++   }
++
++   #[test]
++   fn hidden_slot_has_only_a_zero_word() {
++      let mut hidden = Slot::uninit();
++      let mut shown = Slot::zeroed();
 +      // SAFETY: model both return layouts without passing them to GPUI.
 +      unsafe {
 +         hidden.as_mut_ptr().cast::<usize>().write(0);
 +         shown.as_mut_ptr().cast::<usize>().write(1);
-+         assert!(gift_element(&mut hidden).is_none());
-+         assert!(gift_element(&mut shown).is_some());
++         assert!(slot_element(&mut hidden).is_none());
++         assert!(slot_element(&mut shown).is_some());
 +      }
++   }
++
++   #[test]
++   fn actions_prepend_before_gif_and_stand_alone_when_absent() {
++      assert_eq!(
++         prepend_before(vec!["plugin"], Some("gif"), |mut a, g| {
++            a.push(g);
++            Some(a)
++         }),
++         Some(vec!["plugin", "gif"])
++      );
++      assert_eq!(
++         prepend_before(vec!["plugin"], None::<&str>, |mut a, g| {
++            a.push(g);
++            Some(a)
++         }),
++         Some(vec!["plugin"])
++      );
 +   }
  }
 --- a/crates/runtime-desktop/src/gpui.rs
@@ -848,7 +1056,19 @@
           phoenix_ui_desktop::toast(&format!("Install failed: {err}"));
        },
     }
-@@ -2321,7 +2312,7 @@
+@@ -1941,11 +1932,6 @@
+    out
+ }
+ 
+-/// `div` laid out as a flex row.
+-pub fn flex(div: RawDiv) -> Option<RawDiv> {
+-   Some(chain(SYMBOLS.get()?.div_flex, div))
+-}
+-
+ /// An SVG registered at `path`, `size` square (a [`gpui_px`] or
+ /// [`gpui_rems`] length) in `color`, or `None` where SVGs cannot be drawn.
+ pub fn svg_any(path: &'static str, size: u64, color: [f32; 4]) -> Option<RawAnyElement> {
+@@ -2321,7 +2307,7 @@
     let found = match located {
        Ok(found) => found,
        Err(err) => {
@@ -857,7 +1077,7 @@
           return;
        },
     };
-@@ -2936,6 +2927,12 @@
+@@ -2936,6 +2922,12 @@
     use super::matches_query;
  
     #[test]
@@ -1180,7 +1400,23 @@
     }
     started
  }
-@@ -1362,36 +1367,47 @@
+@@ -917,6 +922,7 @@
+             buttons::set(place, buttons::Button {
+                id,
+                label,
++               tooltip: None,
+                tint,
+                background,
+                icon,
+@@ -939,6 +945,7 @@
+             buttons::Button {
+                id,
+                label,
++               tooltip: None,
+                tint,
+                background,
+                icon: button.icon.as_ref().and_then(icons::path),
+@@ -1362,36 +1369,47 @@
        // it only listens once DevTools is opened, and only for holders of this
        // start's token. `SUNBIRD_DEVTOOLS` starts it at launch, for `dev.ps1`.
        remote::require_token(&state.plugins_dir().with_file_name("debug-shell-token"));
@@ -1239,7 +1475,7 @@
        std::thread::spawn(discord_version::check);
        match phoenix_ui_desktop::claim_links() {
           Ok(()) | Err(phoenix_ui_desktop::Error::Unsupported) => {},
-@@ -1411,7 +1427,7 @@
+@@ -1411,7 +1429,7 @@
           });
        }
        if !health::snapshot().critical_failures().is_empty() {
@@ -1248,7 +1484,7 @@
        } else if !config.onboarded {
           onboarding::start();
        }
-@@ -1473,25 +1489,25 @@
+@@ -1473,25 +1491,25 @@
                    && !loader_is_installed(version)
                 {
                    parts.push(format!(
@@ -1278,7 +1514,7 @@
              } else {
                 parts.join(" · ")
              };
-@@ -1513,7 +1529,7 @@
+@@ -1513,7 +1531,7 @@
              let notice = notices::Notice {
                 duration: actions.is_empty().then_some(notices::DURATION),
                 actions,
@@ -1287,7 +1523,7 @@
              };
              // The startup check usually beats the overlay hook, and waiting for
              // it here would hold up the launcher refresh that follows the check.
-@@ -1531,7 +1547,7 @@
+@@ -1531,7 +1549,7 @@
                    if let Some((notice, body)) = pending
                       && notices::show(notice).is_none()
                    {
@@ -1296,7 +1532,7 @@
                    }
                 });
              }
-@@ -1545,6 +1561,9 @@
+@@ -1545,6 +1563,9 @@
     }
  
     fn loader_updates(&self) -> phoenix_runtime::update::LoaderUpdates {
@@ -1306,7 +1542,7 @@
        managed::loader().updates()
     }
  
-@@ -1712,7 +1731,7 @@
+@@ -1712,7 +1733,7 @@
           ("Patches", patches),
        ];
        if config::load().developer_mode {
@@ -1315,7 +1551,7 @@
        }
        info
     }
-@@ -1738,7 +1757,7 @@
+@@ -1738,7 +1759,7 @@
              }
           })
           .collect();
@@ -1324,7 +1560,7 @@
        let picked = modal::ask(title, body, items, Duration::from_secs(600));
        Ok(u32::try_from(picked).ok())
     }
-@@ -2063,7 +2082,7 @@
+@@ -2063,7 +2084,7 @@
           },
        );
     }
@@ -1333,7 +1569,7 @@
     let index = modal::ask(title, content, options, Duration::from_secs(120));
     remote::ok_json(&DialogAnswer { index })
  }
-@@ -2106,12 +2125,12 @@
+@@ -2106,12 +2127,12 @@
  }
  
  fn restart_after_update() {
@@ -1348,7 +1584,7 @@
           slot.finish(Some(msg.clone()));
           phoenix_ui_desktop::toast(&msg);
        }
-@@ -2125,7 +2144,10 @@
+@@ -2125,7 +2146,10 @@
  ) -> Result<String, String> {
     use phoenix_runtime::update;
  
@@ -1360,7 +1596,7 @@
     if update_is_staged(update) {
        return Ok(ready);
     }
-@@ -2134,7 +2156,7 @@
+@@ -2134,7 +2158,7 @@
        // restart installs together with it.
        #[cfg(any(windows, target_os = "linux"))]
        discord_update::stage_for_loader(&|step| slot.step(step))?;
@@ -1369,7 +1605,7 @@
        recovery::install_loader(version, update)?;
        *INSTALLED_UPDATE
           .lock()
-@@ -2166,8 +2188,8 @@
+@@ -2166,8 +2190,8 @@
        ready
     } else {
        format!(
@@ -1437,7 +1673,169 @@
     let sections_js = options.get::<_, Option<Array<'js>>>("sections")?;
  
     let mut sections = Vec::new();
-@@ -2478,6 +2478,13 @@
+@@ -1715,9 +1715,71 @@
+    });
+ }
+ 
++// Null clears an override. Omitted or undefined properties keep their current value.
++enum ButtonChange<T> {
++   Keep,
++   Set(Option<T>),
++}
++
++impl<T> ButtonChange<T> {
++   fn read<'js>(patch: &Object<'js>, key: &str) -> rquickjs::Result<Self>
++   where
++      T: rquickjs::FromJs<'js>,
++   {
++      let value: Value<'js> = patch.get(key)?;
++      if value.is_undefined() {
++         Ok(Self::Keep)
++      } else if value.is_null() {
++         Ok(Self::Set(None))
++      } else {
++         Ok(Self::Set(Some(T::from_js(patch.ctx(), value)?)))
++      }
++   }
++
++   fn apply(self, field: &mut Option<T>) {
++      if let Self::Set(value) = self {
++         *field = value;
++      }
++   }
++}
++
++#[test]
++fn button_patch_keeps_omitted_and_undefined_and_clears_null() -> rquickjs::Result<()> {
++   let runtime = rquickjs::Runtime::new()?;
++   let context = rquickjs::Context::full(&runtime)?;
++   context.with(|ctx| {
++      let mut text = Some(String::from("Initial"));
++      for (js, expected) in [
++         ("({label: 'Other'})", Some("Initial")),
++         ("({tooltip: undefined})", Some("Initial")),
++         ("({tooltip: 'Changed'})", Some("Changed")),
++         ("({tooltip: undefined})", Some("Changed")),
++         ("({tooltip: null})", None),
++      ] {
++         let patch = ctx.eval::<Object<'_>, _>(js)?;
++         ButtonChange::read(&patch, "tooltip")?.apply(&mut text);
++         assert_eq!(text.as_deref(), expected);
++      }
++
++      let mut tint = Some(0xFF11_2233_u32);
++      for (js, expected) in [
++         ("({label: 'Other'})", Some(0xFF11_2233)),
++         ("({tint: undefined})", Some(0xFF11_2233)),
++         ("({tint: 0xFF445566})", Some(0xFF44_5566)),
++         ("({tint: undefined})", Some(0xFF44_5566)),
++         ("({tint: null})", None),
++      ] {
++         let patch = ctx.eval::<Object<'_>, _>(js)?;
++         ButtonChange::read(&patch, "tint")?.apply(&mut tint);
++         assert_eq!(tint, expected);
++      }
++      Ok(())
++   })
++}
++
+ /// `phoenix.ui.addComposerButton`: a button ahead of the chat bar's own, or
+ /// `phoenix.ui.addAccountButton`, ahead of Mute in the account row, by
+-/// `place`. `update` changes its label, tint or icon until it is removed.
++/// `place`. `update` changes its label, tooltip, tint or icon.
+ /// Where the account row isn't hooked, and for a plugin no longer loaded, it
+ /// returns a handle that does nothing.
+ fn add_composer_button<'js>(
+@@ -1731,15 +1793,14 @@
+       Button,
+    };
+ 
+-   enum Tint {
+-      Keep,
+-      Clear,
+-      Set(u32),
+-   }
+-
+    static NEXT_BUTTON: AtomicU64 = AtomicU64::new(1);
+ 
+    let label = options.get::<_, String>("label")?;
++   let tooltip = if place == buttons::Place::Composer {
++      options.get::<_, Option<String>>("tooltip")?
++   } else {
++      None
++   };
+    let tint = options.get::<_, Option<u32>>("tint")?;
+    let icon = composer_icon(options.get::<_, Option<String>>("icon")?);
+    let on_press = options.get::<_, Function<'js>>("onPress")?;
+@@ -1760,14 +1821,16 @@
+       .borrow_mut()
+       .push((id, plugin.to_owned(), on_press));
+    drop(registry);
+-   let state = Rc::new(RefCell::new((label.clone(), tint, icon)));
+-   buttons::set(place, Button {
++   let button = Button {
+       id,
+       label,
++      tooltip,
+       tint,
+       background: None,
+       icon,
+-   });
++   };
++   let state = RefCell::new(button.clone());
++   buttons::set(place, button);
+ 
+    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+       let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+@@ -1787,14 +1850,12 @@
+             // Reading the patch runs its getters, which can update or remove
+             // this button, so it is read in full before anything is borrowed.
+             let label = patch.get::<_, Option<String>>("label")?;
+-            // `tint: null` resets the tint, and no `tint` keeps it.
+-            let tint = if patch.contains_key("tint")? {
+-               patch
+-                  .get::<_, Option<u32>>("tint")?
+-                  .map_or(Tint::Clear, Tint::Set)
++            let tooltip = if place == buttons::Place::Composer {
++               ButtonChange::read(&patch, "tooltip")?
+             } else {
+-               Tint::Keep
++               ButtonChange::Keep
+             };
++            let tint = ButtonChange::read(&patch, "tint")?;
+             let icon = patch.get::<_, Option<String>>("icon")?;
+             // A removed button stays removed, so an update can't draw it back
+             // without its press.
+@@ -1813,23 +1874,14 @@
+             buttons::set(place, {
+                let mut state = state.borrow_mut();
+                if let Some(label) = label {
+-                  state.0 = label;
+-               }
+-               match tint {
+-                  Tint::Keep => {},
+-                  Tint::Clear => state.1 = None,
+-                  Tint::Set(tint) => state.1 = Some(tint),
++                  state.label = label;
+                }
++               tooltip.apply(&mut state.tooltip);
++               tint.apply(&mut state.tint);
+                if let Some(icon) = icon {
+-                  state.2 = composer_icon(Some(icon));
+-               }
+-               Button {
+-                  id,
+-                  label: state.0.clone(),
+-                  tint: state.1,
+-                  background: None,
+-                  icon: state.2,
++                  state.icon = composer_icon(Some(icon));
+                }
++               state.clone()
+             });
+             Ok(())
+          },
+@@ -2478,6 +2530,13 @@
  ) -> rquickjs::Result<()> {
     let name = plugin.to_owned();
     messages.set(
@@ -1451,7 +1849,7 @@
        "onSend",
        Function::new(
           ctx.clone(),
-@@ -2588,6 +2595,7 @@
+@@ -2588,6 +2647,7 @@
     )?;
  
     for (name, hold) in [
@@ -1459,7 +1857,7 @@
        ("unlockAvatarViewer", Hold::AvatarViewer),
        ("unlockStreamQuality", Hold::StreamQuality),
     ] {
-@@ -2801,7 +2809,7 @@
+@@ -2801,7 +2861,7 @@
        ));
     }
     let body = message.map(|text| ModalSection::Text { title: None, text });
@@ -1468,7 +1866,7 @@
     in_background(ctx, plugin, move || answer(title, body, items))
  }
  
-@@ -2826,7 +2834,7 @@
+@@ -2826,7 +2886,7 @@
        monospace,
        highlight,
     };
@@ -1501,8 +1899,8 @@
        &GIF_MENU,
 --- /dev/null
 +++ b/crates/runtime-desktop/src/typing.rs
-@@ -0,0 +1,84 @@
-+//! Suppress local typing starts while still allowing a draft to clear.
+@@ -0,0 +1,149 @@
++//! Suppress local typing starts while still clearing armed typing state.
 +use phoenix_hook::image::Image;
 +use std::sync::{
 +   OnceLock,
@@ -1512,6 +1910,7 @@
 +type Start = unsafe extern "C" fn(usize, u8, u64, *const u8, usize, u8);
 +static ORIGINAL: OnceLock<Start> = OnceLock::new();
 +static SUPPRESSED: AtomicBool = AtomicBool::new(false);
++static EMPTY: [u8; 1] = [0];
 +
 +pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 +   let target = match crate::located::TYPING_START.get(ix) {
@@ -1538,10 +1937,13 @@
 +}
 +
 +extern "C" fn start(client: usize, mode: u8, channel: u64, text: *const u8, len: usize, flag: u8) {
-+   if SUPPRESSED.load(Ordering::Acquire) && (len != 0 || flag != 0) {
-+      return;
-+   }
-+   // SAFETY: forward every borrowed argument unchanged.
++   let (text, len, flag) = if SUPPRESSED.load(Ordering::Acquire) {
++      // Passing an empty slice with suppress_start set cancels pending timers without starting typing.
++      (EMPTY.as_ptr(), 0, 1)
++   } else {
++      (text, len, flag)
++   };
++   // SAFETY: forward the borrowed context with either the original slice or a valid static empty slice.
 +   unsafe { ORIGINAL.wait()(client, mode, channel, text, len, flag) }
 +}
 +
@@ -1552,6 +1954,7 @@
 +
 +   type TypingCall = (usize, u8, u64, usize, usize, u8);
 +   static FORWARDED: Mutex<Vec<TypingCall>> = Mutex::new(Vec::new());
++   static TEST_LOCK: Mutex<()> = Mutex::new(());
 +
 +   extern "C" fn record(
 +      client: usize,
@@ -1567,21 +1970,81 @@
 +         .push((client, mode, channel, text as usize, len, flag));
 +   }
 +
++   fn take_calls() -> Vec<TypingCall> {
++      std::mem::take(&mut *FORWARDED.lock().unwrap())
++   }
++
 +   #[test]
-+   fn silent_typing_only_forwards_draft_clears() {
-+      ORIGINAL.set(record).unwrap();
-+      let text = b"draft".as_ptr();
++   fn silent_typing_forwards_empty_suppressed_clears() {
++      let _guard = TEST_LOCK.lock().unwrap();
++      let _ = ORIGINAL.set(record);
++      take_calls();
++
++      let empty = EMPTY.as_ptr() as usize;
++      let draft = b"draft";
++      let command = b"/giphy";
++      let wip = b"wip";
++
 +      suppress(true);
-+      start(1, 2, 3, text, 5, 0);
-+      start(1, 2, 3, text, 0, 1);
-+      start(1, 2, 3, text, 0, 0);
-+      suppress(false);
-+      start(1, 2, 3, text, 5, 1);
++      // Active draft, unchanged saved draft, empty flagged clear, empty clear, slash command, channel switch, non-zero mode, and null pointer.
++      start(11, 0, 100, draft.as_ptr(), draft.len(), 0);
++      start(11, 0, 100, draft.as_ptr(), draft.len(), 1);
++      start(11, 0, 100, draft.as_ptr(), 0, 1);
++      start(11, 0, 100, draft.as_ptr(), 0, 0);
++      start(11, 0, 100, command.as_ptr(), command.len(), 0);
++      start(11, 0, 200, wip.as_ptr(), wip.len(), 1);
++      start(11, 1, 200, wip.as_ptr(), wip.len(), 0);
++      start(11, 0, 100, std::ptr::null(), 0, 0);
++
++      let calls = take_calls();
 +      assert_eq!(
-+         *FORWARDED.lock().unwrap(),
++         calls,
 +         [
-+            (1, 2, 3, text as usize, 0, 0),
-+            (1, 2, 3, text as usize, 5, 1)
++            (11, 0, 100, empty, 0, 1),
++            (11, 0, 100, empty, 0, 1),
++            (11, 0, 100, empty, 0, 1),
++            (11, 0, 100, empty, 0, 1),
++            (11, 0, 100, empty, 0, 1),
++            (11, 0, 200, empty, 0, 1),
++            (11, 1, 200, empty, 0, 1),
++            (11, 0, 100, empty, 0, 1),
++         ]
++      );
++      for (_, _, _, ptr, len, _) in calls {
++         assert_ne!(ptr, 0);
++         // SAFETY: the hook passes a valid static empty slice.
++         let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
++         assert_eq!(slice, b"");
++      }
++      suppress(false);
++   }
++
++   #[test]
++   fn typing_forwards_unchanged_when_suppression_is_off() {
++      let _guard = TEST_LOCK.lock().unwrap();
++      let _ = ORIGINAL.set(record);
++      take_calls();
++
++      let draft = b"hello";
++      let empty = EMPTY.as_ptr() as usize;
++
++      suppress(false);
++      start(22, 0, 100, draft.as_ptr(), draft.len(), 0);
++      start(22, 1, 200, draft.as_ptr(), draft.len(), 1);
++      start(22, 0, 100, draft.as_ptr(), 0, 0);
++      suppress(true);
++      start(22, 0, 100, draft.as_ptr(), draft.len(), 0);
++      suppress(false);
++      start(22, 0, 100, draft.as_ptr(), draft.len(), 1);
++
++      assert_eq!(
++         take_calls(),
++         [
++            (22, 0, 100, draft.as_ptr() as usize, draft.len(), 0),
++            (22, 1, 200, draft.as_ptr() as usize, draft.len(), 1),
++            (22, 0, 100, draft.as_ptr() as usize, 0, 0),
++            (22, 0, 100, empty, 0, 1),
++            (22, 0, 100, draft.as_ptr() as usize, draft.len(), 1),
 +         ]
 +      );
 +   }
@@ -1736,41 +2199,67 @@
 +}
 --- a/crates/runtime-desktop/src/backdrop.rs
 +++ b/crates/runtime-desktop/src/backdrop.rs
-@@ -134,3 +134,3 @@
+@@ -132,7 +132,7 @@
+       _ => Vec::new(),
+    };
     let shown = notices::show(notices::Notice {
 -      source: "Sunbird".to_owned(),
 +      source: "NyaaCord".to_owned(),
        title: "Theme shader isn't drawing".to_owned(),
+       body: Some(reason.body()),
+       accent: None,
 --- a/crates/runtime-desktop/src/builtins.rs
 +++ b/crates/runtime-desktop/src/builtins.rs
-@@ -106,3 +106,3 @@
+@@ -104,7 +104,7 @@
+ const RC_COUNTS: usize = 2 * WORD;
+ /// An intl key that doesn't exist, so Discord shows the description itself.
  const KEY: &str = "SUNBIRD_PLUGIN_COMMAND";
 -const SECTION: &str = "Sunbird";
 +const SECTION: &str = "NyaaCord";
  /// No app has it, and the list looks nothing up by it.
-@@ -2004,3 +2004,3 @@
+ const SECTION_APP: usize = 1;
+ /// Built-in ids are `-{kind}`, which this never parses as.
+@@ -2002,7 +2002,7 @@
+       // SAFETY: `out` is the `Vec` of sections the listing just built.
+       let split = std::panic::catch_unwind(|| unsafe { split(state, sections, out) });
        if matches!(split, Ok(false) | Err(_)) {
 -         log::warn!("built-in commands: the Sunbird section is not listed");
 +         log::warn!("built-in commands: the NyaaCord section is not listed");
        }
+    }
+    listed
 --- a/crates/runtime-desktop/src/channel_gate.rs
 +++ b/crates/runtime-desktop/src/channel_gate.rs
-@@ -47,4 +47,2 @@
+@@ -45,8 +45,6 @@
+ /// In Sunbird's home, the last prerelease pin a start warned was older than
+ /// the installed Discord.
  const WARNED: &str = "discord-prerelease.warned";
 -const INSTALL_DISCORD: &str = "curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh \
 -                               | sh -s -- --channel prerelease";
  /// Discord's warning yellow.
-@@ -107,3 +105,3 @@
+ const WARNING: u32 = 0xFFF0_B232;
+ /// How long a start's banner waits for the overlay hook.
+@@ -105,7 +103,7 @@
+       (Channel::Stable, Err(_)) => return Verdict::Switch,
+       (Channel::Prerelease, Err(err)) => {
           return Verdict::Refuse(format!(
 -            "Couldn't check which Discord build {label} needs ({err}). Sunbird stays on Stable; \
 +            "Couldn't check which Discord build {label} needs ({err}). NyaaCord stays on Stable; \
               try again when you're online."
-@@ -137,3 +135,3 @@
+          ));
+       },
+@@ -135,7 +133,7 @@
+    }
+    let Some(installed_parts) = installed_parts else {
        return Verdict::Refuse(format!(
 -         "Sunbird can't read which Discord build is installed, so it can't check it against \
 +         "NyaaCord can't read which Discord build is installed, so it can't check it against \
            Discord {}, which {label} needs.",
-@@ -162,7 +160,3 @@
+          pin.version
+       ));
+@@ -160,11 +158,7 @@
+ fn update_first(updater: Updater, version: &str) -> String {
+    match updater {
        Updater::Unmanaged => {
 -         format!(
 -            "Prerelease needs Discord {version}, and Sunbird can only update a Discord that \
@@ -1779,86 +2268,145 @@
 -         )
 +         format!("Prerelease needs Discord {version}. Update NyaaCord first.")
        },
-@@ -370,3 +364,3 @@
+       Updater::Discord | Updater::Sunbird => {
+          format!(
+@@ -368,7 +362,7 @@
+    let installed = crate::discord_version::installed().unwrap_or_else(|| "?".to_owned());
+    format!(
        "Stable is tested with Discord {pin}, older than the installed {installed}, so some \
 -       features may be off until Stable catches up. Sunbird never downgrades Discord."
 +       features may be off until Stable catches up. NyaaCord never downgrades Discord."
     )
-@@ -382,3 +376,3 @@
+ }
+ 
+@@ -380,7 +374,7 @@
+    (
+       format!("Prerelease needs Discord {} ({:.0} MB)", pin.version, pin.mb()),
        format!(
 -         "Discord {installed} is installed. Sunbird stays on Stable until Discord {} is \
 +         "Discord {installed} is installed. NyaaCord stays on Stable until Discord {} is \
            downloaded and checked, and the next restart installs both.",
-@@ -455,3 +449,3 @@
+          pin.version
+       ),
+@@ -453,7 +447,7 @@
+          match crate::config::save_channel(channel) {
+             Ok(()) => {
                 Gate::Note(format!(
 -                  "Discord {version} is downloaded. Restart Discord to install it with Sunbird {}.",
 +                  "Discord {version} is downloaded. Restart Discord to install it with NyaaCord {}.",
                    channel.label()
-@@ -470,3 +464,3 @@
+                ))
+             },
+@@ -468,7 +462,7 @@
+       Err(_) if canceled => Gate::Idle,
+       Err(err) => {
           Gate::Refused(format!(
 -            "Discord {version} didn't download: {err}. Sunbird stays on Stable."
 +            "Discord {version} didn't download: {err}. NyaaCord stays on Stable."
           ))
-@@ -587,3 +581,3 @@
+       },
+    };
+@@ -585,7 +579,7 @@
+       accent: Some(WARNING),
+       duration: None,
        actions,
 -      ..Notice::plain("Sunbird", title, Some(body))
 +      ..Notice::plain("NyaaCord", title, Some(body))
     }
-@@ -597,3 +591,3 @@
+ }
+ 
+@@ -595,7 +589,7 @@
+    let (title, body) = (notice.title.clone(), notice.body.clone());
+    if notices::show_when_ready(notice, BANNER_WAIT).is_none() {
        let body = format!(
 -         "{} Open User Settings -> Sunbird -> Updater.",
 +         "{} Open User Settings -> NyaaCord -> Updater.",
           body.unwrap_or_default()
-@@ -609,3 +603,3 @@
+       );
+       phoenix_ui_desktop::notify(&title, Some(&body));
+@@ -607,14 +601,14 @@
+    let updater = updater();
+    if updater == Updater::Sunbird && is_staged(&pin.version) {
        return sticky(
 -         &format!("Sunbird Prerelease needs Discord {}", pin.version),
 +         &format!("NyaaCord Prerelease needs Discord {}", pin.version),
           "It's downloaded. Restart Discord to install it, or switch back to Stable.",
-@@ -616,3 +610,3 @@
+          vec![NoticeAction::new("Restart", true, restart_for_discord), switch_back],
+       );
+    }
+    if updater != Updater::Sunbird {
        return sticky(
 -         &format!("Sunbird Prerelease needs Discord {}", pin.version),
 +         &format!("NyaaCord Prerelease needs Discord {}", pin.version),
           &format!(
-@@ -630,3 +624,3 @@
+             "Discord {installed} is installed. {} Or switch back to Stable.",
+             update_first(updater, &pin.version)
+@@ -628,7 +622,7 @@
+    };
+    sticky(
        &format!(
 -         "Sunbird Prerelease needs Discord {} ({:.0} MB)",
 +         "NyaaCord Prerelease needs Discord {} ({:.0} MB)",
           pin.version,
-@@ -652,3 +646,3 @@
+          pin.mb()
+       ),
+@@ -650,7 +644,7 @@
+    };
+    sticky(
        &format!("Discord {installed} isn't tested with this prerelease"),
 -      &format!("Some features may be off. Sunbird Prerelease is tested with Discord {pin}.{patches}"),
 +      &format!("Some features may be off. NyaaCord Prerelease is tested with Discord {pin}.{patches}"),
        Vec::new(),
-@@ -712,3 +706,3 @@
+    )
+ }
+@@ -710,7 +704,7 @@
+    show(Notice {
+       accent: None,
        ..sticky(
 -         &format!("Sunbird switches to {} when Discord restarts", channel.label()),
 +         &format!("NyaaCord switches to {} when Discord restarts", channel.label()),
           &format!("The launcher brings the {} loader.", channel.label()),
-@@ -783,3 +777,3 @@
+          vec![NoticeAction::new("Restart", true, crate::restart_after_update)],
+       )
+@@ -781,7 +775,7 @@
+       ));
+       assert!(matches!(
           to_prerelease(Some("0.1.0.2498"), Ok(&pins), Updater::Unmanaged),
 -         Verdict::Refuse(why) if why.contains("--channel prerelease")
 +         Verdict::Refuse(why) if why == "Prerelease needs Discord 2.0.100825. Update NyaaCord first."
        ));
+       // macOS that is already current switches.
+       assert_eq!(
 --- a/crates/runtime-desktop/src/commands.rs
 +++ b/crates/runtime-desktop/src/commands.rs
-@@ -102,3 +102,3 @@
+@@ -100,7 +100,7 @@
+       entries.push(Entry {
+          name:        phoenix_runtime::debug::COMMAND.to_owned(),
           description: phoenix_runtime::debug::DESCRIPTION.to_owned(),
 -         plugin:      "Sunbird".to_owned(),
 +         plugin:      "NyaaCord".to_owned(),
           parameters:  Vec::new(),
+          subcommands: Vec::new(),
+       });
 --- a/crates/runtime-desktop/src/discord_pins.rs
 +++ b/crates/runtime-desktop/src/discord_pins.rs
-@@ -39,3 +39,3 @@
+@@ -37,7 +37,7 @@
+    "linux"
+ };
  /// This Sunbird's release.
 -pub const SUNBIRD: &str = env!("CARGO_PKG_VERSION");
 +pub const NYAACORD: &str = env!("NYAACORD_VERSION");
  /// Points the pins at a server on this machine for testing, as `SUNBIRD_SITE`
-@@ -147,3 +147,3 @@
+ /// does for the launchers. A `{channel}` in it is replaced by the channel's
+ /// name, so a test can serve each channel its own pins; without one, every
+@@ -145,18 +145,18 @@
+       };
+       match installed {
           Some(installed) if self.is_tested(installed) => {
 -            format!("Discord {installed} is installed, a build Sunbird {SUNBIRD} is tested with.")
 +            format!("Discord {installed} is installed, a build NyaaCord {NYAACORD} is tested with.")
           },
-@@ -151,6 +151,6 @@
+          Some(installed) => {
              let kept = phoenix_runtime::update::kept_loader().map_or_else(String::new, |kept| {
 -               format!(" Sunbird runs its {} loader on it.", kept.release)
 +               format!(" NyaaCord runs its {} loader on it.", kept.release)
@@ -1867,39 +2415,63 @@
 -               "Discord {installed} is installed. Sunbird {SUNBIRD} is tested with {list}, so \
 +               "Discord {installed} is installed. NyaaCord {NYAACORD} is tested with {list}, so \
                  some features may be off.{kept}"
-@@ -158,3 +158,3 @@
+             )
           },
 -         None => format!("Sunbird {SUNBIRD} is tested with Discord {list}."),
 +         None => format!("NyaaCord {NYAACORD} is tested with Discord {list}."),
        }
-@@ -307,3 +307,3 @@
+    }
+ }
+@@ -305,7 +305,7 @@
+       let pins = pins(Some("0.1.0.2498"));
+       assert_eq!(
           pins.summary(Some("0.1.0.2498")),
 -         format!("Discord 0.1.0.2498 is installed, a build Sunbird {SUNBIRD} is tested with.")
 +         format!("Discord 0.1.0.2498 is installed, a build NyaaCord {NYAACORD} is tested with.")
        );
-@@ -316,3 +316,3 @@
+       assert!(
+          pins
+@@ -314,7 +314,7 @@
+       );
+       assert_eq!(
           pins.summary(None),
 -         format!("Sunbird {SUNBIRD} is tested with Discord 2.0.100825 and 0.1.0.2498.")
 +         format!("NyaaCord {NYAACORD} is tested with Discord 2.0.100825 and 0.1.0.2498.")
        );
+       assert_eq!(Pins::default().summary(None), "");
+    }
 --- a/crates/runtime-desktop/src/discord_prompt.rs
 +++ b/crates/runtime-desktop/src/discord_prompt.rs
-@@ -21,3 +21,3 @@
+@@ -19,7 +19,7 @@
+ 
+ use crate::{
     discord_pins::{
 -      SUNBIRD,
 +      NYAACORD,
        once_per_pin,
-@@ -45,3 +45,3 @@
+    },
+    discord_update::{
+@@ -43,7 +43,7 @@
+ /// notification that asked before kept `discord-update.prompted`, and could
+ /// go unseen, so the dialog keeps its own record.
  const PROMPTED: &str = "discord-update.asked";
 -const WHERE: &str = "User Settings -> Sunbird -> Updater";
 +const WHERE: &str = "User Settings -> NyaaCord -> Updater";
  /// How long a start's dialog waits for Discord's window to draw.
-@@ -118,3 +118,3 @@
+ const WINDOW_WAIT: Duration = Duration::from_secs(60);
+ /// How long a dialog stays open unanswered before it counts as closed.
+@@ -116,7 +116,7 @@
+ /// again.
+ pub fn fetch(distro: Distro) {
     log::info!(
 -      "discord update: downloading Discord {} for Sunbird",
 +      "discord update: downloading Discord {} for NyaaCord",
        distro.version
-@@ -130,5 +130,5 @@
+    );
+    follow();
+@@ -128,9 +128,9 @@
+ /// Offers `distro` unless it or a newer build was offered before. Blocks
+ /// until it is answered.
  pub fn offer(distro: &Distro) {
 -   let title = format!("Discord update for Sunbird {SUNBIRD}");
 +   let title = format!("Discord update for NyaaCord {NYAACORD}");
@@ -1907,58 +2479,94 @@
 -      "Discord {} is ready to download ({:.0} MB). Sunbird is tested with this build, and the \
 +      "Discord {} is ready to download ({:.0} MB). NyaaCord is tested with this build, and the \
         next restart installs it.",
-@@ -169,3 +169,3 @@
+       distro.version,
+       mb(distro.size)
+@@ -167,7 +167,7 @@
+          thread::spawn(move || {
+             let body =
                 if phoenix_runtime::update::found().is_some_and(|found| found.loader.is_some()) {
 -                  "Restart Discord to install it with the Sunbird update. Later installs both the \
 +                  "Restart Discord to install it with the NyaaCord update. Later installs both the \
                     next time Discord starts."
-@@ -198,3 +198,3 @@
+                } else {
+                   "Restart Discord to install it. Later installs it the next time Discord starts."
+@@ -196,7 +196,7 @@
+ fn banner(title: &str, body: &str) {
+    let notice = Notice {
        duration: None,
 -      ..Notice::plain("Sunbird", title, Some(body))
 +      ..Notice::plain("NyaaCord", title, Some(body))
     };
+    if notices::show(notice).is_none() {
+       phoenix_ui_desktop::notify(title, Some(body));
 --- a/crates/runtime-desktop/src/discord_update.rs
 +++ b/crates/runtime-desktop/src/discord_update.rs
-@@ -627,3 +627,3 @@
+@@ -625,7 +625,7 @@
+       return Ok(None);
+    };
     Ok(Some(ManifestEntry {
 -      label:   format!("Pinned {} (Sunbird supported)", distro.version),
 +      label:   format!("Pinned {} (NyaaCord supported)", distro.version),
        channel: "pinned".to_owned(),
-@@ -841,3 +841,3 @@
+       version: distro.version,
+       url:     distro.url,
+@@ -839,7 +839,7 @@
+ #[cfg(target_os = "linux")]
+ fn staging() -> Result<PathBuf, String> {
     let root = managed_root()
 -      .ok_or("Sunbird can only update a Discord installed with install-discord.sh")?;
 +      .ok_or("NyaaCord can only update a Discord installed with install-discord.sh")?;
     let mut dir = root.into_os_string();
-@@ -987,3 +987,3 @@
+    dir.push(".update");
+    Ok(PathBuf::from(dir))
+@@ -985,7 +985,7 @@
+    match state {
+       State::Unchecked | State::Checking => {
           (
 -            "Checking for the Discord build Sunbird supports...".to_owned(),
 +            "Checking for the Discord build NyaaCord supports...".to_owned(),
              None,
-@@ -997,5 +997,3 @@
+          )
+       },
+@@ -995,9 +995,7 @@
+       State::Unmanaged => {
+          (
              format!(
 -               "{summary} Sunbird updates Discord when it was installed with `curl -fsSL \
 -                https://assets.sunbird.tools/plugins/install-discord.sh | sh`. An AppImage \
 -                can't be updated in place."
 +               "{summary} Update NyaaCord to install the bundled Discord version."
              )
-@@ -1010,3 +1008,3 @@
+             .trim_start()
+             .to_owned(),
+@@ -1008,7 +1006,7 @@
+       State::ChannelInstall => {
+          (
              format!(
 -               "{summary} Discord's own updater picks this install's builds, so Sunbird can't \
 +               "{summary} Discord's own updater picks this install's builds, so NyaaCord can't \
                  keep it on one it has tested."
+             )
+                .trim_start()
 --- a/crates/runtime-desktop/src/discord_version.rs
 +++ b/crates/runtime-desktop/src/discord_version.rs
-@@ -70,3 +70,3 @@
+@@ -68,11 +68,11 @@
+    if dismissed(&supported) {
+       return;
     }
 -   let body = format!("Running {installed}, Sunbird is tested with {supported}. {advice}");
 +   let body = format!("Running {installed}, NyaaCord is tested with {supported}. {advice}");
     let actions = actions(prerelease, installable.as_ref(), supported);
-@@ -74,3 +74,3 @@
+    // Stays until closed, and comes back each start until it is dismissed.
     let notice = Notice {
 -      source: "Sunbird".to_owned(),
 +      source: "NyaaCord".to_owned(),
        title: title.to_owned(),
-@@ -100,6 +100,6 @@
+       body: Some(body.clone()),
+       accent: Some(WARNING),
+@@ -98,14 +98,14 @@
+    match order {
+       Some(Ordering::Greater) if prerelease => {
           (
 -            "Discord is newer than Sunbird Stable supports",
 +            "Discord is newer than NyaaCord Stable supports",
@@ -1967,201 +2575,318 @@
 -                  "Sunbird Prerelease is tested with this build. Switch to it, or install \
 +                  "NyaaCord Prerelease is tested with this build. Switch to it, or install \
                     Discord {supported} to stay on Stable."
-@@ -107,3 +107,3 @@
+                )
              } else {
 -               "Sunbird Prerelease is tested with this build. Switch to it to keep every \
 +               "NyaaCord Prerelease is tested with this build. Switch to it to keep every \
                  feature on."
-@@ -115,3 +115,3 @@
+                   .to_owned()
+             },
+@@ -113,7 +113,7 @@
+       },
+       Some(Ordering::Less) => {
           (
 -            "Discord is older than Sunbird supports",
 +            "Discord is older than NyaaCord supports",
              if installable {
-@@ -125,3 +125,3 @@
+                format!("Install Discord {supported} to update it.")
+             } else {
+@@ -123,7 +123,7 @@
+       },
+       Some(Ordering::Greater) => {
           (
 -            "Discord is newer than Sunbird supports",
 +            "Discord is newer than NyaaCord supports",
              if installable {
-@@ -138,3 +138,3 @@
+                format!(
+                   "Some features may not work on this build. Install Discord {supported} to go \
+@@ -136,7 +136,7 @@
+       },
+       Some(Ordering::Equal) | None => {
           (
 -            "Discord is not a build Sunbird supports",
 +            "Discord is not a build NyaaCord supports",
              "Some features may not work.".to_owned(),
+          )
+       },
 --- a/crates/runtime-desktop/src/elements/mod.rs
 +++ b/crates/runtime-desktop/src/elements/mod.rs
-@@ -452,3 +452,3 @@
+@@ -450,7 +450,7 @@
+    TOLD.call_once(|| {
+       let body = format!("{why}. The theme's colors still apply.");
        let _ = std::thread::Builder::new().spawn(move || {
 -         let notice = notices::Notice::plain("Sunbird", "Element rules are off", Some(&body));
 +         let notice = notices::Notice::plain("NyaaCord", "Element rules are off", Some(&body));
           notices::show_when_ready(notice, Duration::from_secs(30));
+       });
+    });
 --- a/crates/runtime-desktop/src/fetch/curl.rs
 +++ b/crates/runtime-desktop/src/fetch/curl.rs
-@@ -297,3 +297,3 @@
+@@ -295,7 +295,7 @@
+       // WinHTTP's timeouts are per stall, not per request; match that.
+       set_long(CURLOPT_LOW_SPEED_LIMIT, 1),
        set_long(CURLOPT_LOW_SPEED_TIME, c_long::from(TIMEOUT_MS / 1000)),
 -      set_ptr(CURLOPT_USERAGENT, c"Sunbird".as_ptr().cast()),
 +      set_ptr(CURLOPT_USERAGENT, c"NyaaCord".as_ptr().cast()),
        set_ptr(CURLOPT_HTTPHEADER, headers.1.cast_const()),
+       set_ptr(
+          CURLOPT_WRITEFUNCTION,
 --- a/crates/runtime-desktop/src/fetch/winhttp.rs
 +++ b/crates/runtime-desktop/src/fetch/winhttp.rs
-@@ -248,3 +248,3 @@
+@@ -246,7 +246,7 @@
+    full_path.extend_from_slice(&extra_buf[..parts.extra_info_len as usize]);
+    full_path.push(0);
  
 -   let agent = wide("Sunbird");
 +   let agent = wide("NyaaCord");
     // SAFETY: WinHTTP session lifecycle managed by RAII `Handle`.
+    let session = Handle(unsafe {
+       WinHttpOpen(
 --- a/crates/runtime-desktop/src/gpui/catalog.rs
 +++ b/crates/runtime-desktop/src/gpui/catalog.rs
-@@ -179,3 +179,3 @@
+@@ -177,7 +177,7 @@
+             message,
+             b.text_block(
                 "Fetching catalog...",
 -               "Loading official plugins from assets.sunbird.tools.",
 +               "Loading the plugin catalog...",
              ),
-@@ -212,3 +212,3 @@
+          );
+          (b.push_div(root, message), Vec::new())
+@@ -210,7 +210,7 @@
+       card,
+       b.text_block(
           "Plugin Repositories",
 -         "Sunbird does not review plugins from these. Install only from people you trust.",
 +         "NyaaCord does not review plugins from these. Install only from people you trust.",
        ),
+    );
+    for (index, repo) in added.iter().enumerate() {
 --- a/crates/runtime-desktop/src/gpui/page.rs
 +++ b/crates/runtime-desktop/src/gpui/page.rs
-@@ -99,3 +99,3 @@
+@@ -97,14 +97,14 @@
+    // The styled lines need optional symbols; a build without them still names
+    // Sunbird and its version through the required text block.
     match (
 -      b.text_line_weighted("Sunbird", b.theme.text, 24.0, Some(600.0)),
 +      b.text_line_weighted("NyaaCord", b.theme.text, 24.0, Some(600.0)),
        b.text_line(&counts, b.theme.muted, 14.0),
-@@ -106,3 +106,3 @@
+    ) {
+       (Some(title), Some(sub)) => {
+          names = b.push_div(names, title);
+          names = b.push_div(names, sub);
        },
 -      _ => names = b.push_div(names, b.text_block("Sunbird", &counts)),
 +      _ => names = b.push_div(names, b.text_block("NyaaCord", &counts)),
     }
+    top = b.push_div(top, names);
+ 
 --- a/crates/runtime-desktop/src/mana_theme.rs
 +++ b/crates/runtime-desktop/src/mana_theme.rs
-@@ -883,3 +883,3 @@
+@@ -881,7 +881,7 @@
+       let (home, mut cfg) = {
+          let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
           let Some(home) = state.home.clone() else {
 -            return Err("sunbird home directory is not initialized".to_owned());
 +            return Err("NyaaCord home directory is not initialized".to_owned());
           };
-@@ -966,3 +966,3 @@
+          (home, state.config.clone())
+       };
+@@ -964,7 +964,7 @@
+    let recolor = {
+       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
        if state.home.is_none() {
 -         return Err("sunbird home directory is not initialized".to_owned());
 +         return Err("NyaaCord home directory is not initialized".to_owned());
        }
+       if picked.is_empty() {
+          state.config.settings.remove(file);
 --- a/crates/runtime-desktop/src/managed.rs
 +++ b/crates/runtime-desktop/src/managed.rs
-@@ -238,3 +238,3 @@
+@@ -236,7 +236,7 @@
+             auto_update: true,
+          } => {
              format!(
 -               "Sunbird's launcher replaced it with {by} when Discord restarted, the loader the \
 +               "NyaaCord's launcher replaced it with {by} when Discord restarted, the loader the \
                  site lists for the {} channel and this Discord build (auto update is on in \
-@@ -249,3 +249,3 @@
+                 launcher.conf)",
+                Channel::of_version(by).label()
+@@ -247,7 +247,7 @@
+             auto_update: false,
+          } => {
              format!(
 -               "Sunbird's launcher replaced it with {by} when Discord restarted. Auto update is \
 +               "NyaaCord's launcher replaced it with {by} when Discord restarted. Auto update is \
                  off in launcher.conf, so the launcher only does that when the channel there \
-@@ -257,3 +257,3 @@
+                 differs from the installed loader's"
+             )
+@@ -255,7 +255,7 @@
+          Self::NotLoaded { running } => {
+             format!(
                 "it is installed, but Discord started with {running}. Quit Discord from the tray \
 -                and open Sunbird again"
 +                and open NyaaCord again"
              )
+          },
+       }
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -4664,3 +4664,3 @@
+@@ -4662,7 +4662,7 @@
+                (
+                   "Install Plugin from URL".to_owned(),
                    Some(
 -                     "Paste an https:// URL pointing to a Sunbird .js or .wasm plugin.".to_owned(),
 +                     "Paste an https:// URL pointing to a NyaaCord .js or .wasm plugin.".to_owned(),
                    ),
+                )
+             },
 --- a/crates/runtime-desktop/src/notices.rs
 +++ b/crates/runtime-desktop/src/notices.rs
-@@ -153,3 +153,3 @@
+@@ -151,7 +151,7 @@
+    READY_WAKE.notify_all();
+    std::thread::spawn(move || expire(native_animation));
     phoenix_ui_desktop::show_in_app(|title, body| {
 -      show(Notice::plain("Sunbird", title, body)).is_some()
 +      show(Notice::plain("NyaaCord", title, body)).is_some()
     });
+ }
+ 
 --- a/crates/runtime-desktop/src/onboarding.rs
 +++ b/crates/runtime-desktop/src/onboarding.rs
-@@ -92,3 +92,3 @@
+@@ -90,25 +90,25 @@
+          }
+       };
     PageModalSpec {
 -      title:    "Welcome to Sunbird".to_owned(),
 +      title:    "Welcome to NyaaCord".to_owned(),
        sections: vec![
-@@ -96,4 +96,4 @@
+          ModalSection::Text {
              title: None,
 -            text:  "Sunbird is running inside Discord. Choose how it starts; you can change this \
 -                    any time in User Settings -> Sunbird -> General."
 +            text:  "NyaaCord is running inside Discord. Choose how it starts; you can change this \
 +                    any time in User Settings -> NyaaCord -> General."
                 .to_owned(),
-@@ -102,4 +102,4 @@
+          },
+          switch(
              "sunbird-onboard-auto-start",
 -            "Start Sunbird on login",
 -            "Open Discord with Sunbird when you sign in to your computer.",
 +            "Start NyaaCord on login",
 +            "Open Discord with NyaaCord when you sign in to your computer.",
              config.auto_start,
-@@ -109,4 +109,4 @@
+             |config, on| config.auto_start = on,
+          ),
+          switch(
              "sunbird-onboard-auto-update",
 -            "Auto-update Sunbird on launch",
 -            "Download the newest Sunbird loader each time the launcher starts Discord.",
 +            "Auto-update NyaaCord on launch",
 +            "Download the newest NyaaCord loader each time the launcher starts Discord.",
              config.auto_update,
+             |config, on| config.auto_update = on,
+          ),
 --- a/crates/runtime-desktop/src/os.rs
 +++ b/crates/runtime-desktop/src/os.rs
-@@ -904,3 +904,3 @@
+@@ -902,7 +902,7 @@
+          }) {
+             Ok(Relaunch::Script(at)) => rewrite_relaunch_script(image, at),
              Ok(Relaunch::Helper(_)) => redirect_relaunch_helper(image),
 -            Err(err) => log::warn!("relaunch: {err}, an update restarts without Sunbird"),
 +            Err(err) => log::warn!("relaunch: {err}, an update restarts without NyaaCord"),
           }
-@@ -982,3 +982,3 @@
+       }
+ 
+@@ -980,7 +980,7 @@
+       // SAFETY: a string no thread reads while the loader's constructor
+       // runs, replaced by one of the same length.
        match unsafe { image.write_code(at, &script) } {
 -         Ok(()) => log::info!("relaunch: Discord's updater restarts through Sunbird"),
 +         Ok(()) => log::info!("relaunch: Discord's updater restarts through NyaaCord"),
           Err(err) => log::warn!("relaunch: {err}"),
-@@ -991,3 +991,3 @@
+       }
+    }
+@@ -989,7 +989,7 @@
+    /// relaunch helper through.
+    fn redirect_relaunch_helper(image: &Image<'static>) {
        if std::env::var_os("SUNBIRD").is_none() {
 -         log::warn!("relaunch: no SUNBIRD launcher, an update restarts without Sunbird");
 +         log::warn!("relaunch: no NyaaCord launcher, an update restarts without NyaaCord");
           return;
-@@ -1007,3 +1007,3 @@
+       }
+       let header = Macos::image_base(image);
+@@ -1005,7 +1005,7 @@
+          )
+       };
        if header == 0 || start.is_null() {
 -         log::warn!("relaunch: Discord has no __got, an update restarts without Sunbird");
 +         log::warn!("relaunch: Discord has no __got, an update restarts without NyaaCord");
           return;
-@@ -1020,3 +1020,3 @@
+       }
+       let start = start.addr();
+@@ -1018,14 +1018,14 @@
+          .collect::<Vec<_>>();
+       if slots.is_empty() {
           log::warn!(
 -            "relaunch: Discord doesn't import posix_spawnp, an update restarts without Sunbird"
 +            "relaunch: Discord doesn't import posix_spawnp, an update restarts without NyaaCord"
           );
-@@ -1027,3 +1027,3 @@
+          return;
+       }
+       // SAFETY: import slots in Discord's `__got`, swapped before its threads
+       // spawn anything, and the detour has the import's C signature.
        match unsafe { image.swap_words(&slots) } {
 -         Ok(_) => log::info!("relaunch: Discord's relaunch helper restarts through Sunbird"),
 +         Ok(_) => log::info!("relaunch: Discord's relaunch helper restarts through NyaaCord"),
           Err(err) => log::warn!("relaunch: {err}"),
-@@ -1050,3 +1050,3 @@
+       }
+    }
+@@ -1048,7 +1048,7 @@
+       if unsafe { relaunches(argv) }
+          && let Ok(waited) = CString::new(std::process::id().to_string())
        {
 -         log::info!("relaunch: Discord restarts through Sunbird's launcher");
 +         log::info!("relaunch: Discord restarts through NyaaCord's launcher");
           let shell = c"/bin/sh";
+          let waiter = [
+             shell.as_ptr().cast_mut(),
 --- a/crates/runtime-desktop/src/restart.rs
 +++ b/crates/runtime-desktop/src/restart.rs
-@@ -191,3 +191,3 @@
+@@ -189,7 +189,7 @@
+       .map(PathBuf::from)
+       .filter(|path| path.is_file());
     let Some(launcher) = started.or_else(phoenix_ui_desktop::launcher) else {
 -      log::warn!("Discord relaunch: no Sunbird launcher, Discord restarts without it");
 +      log::warn!("Discord relaunch: no NyaaCord launcher, Discord restarts without it");
        return None;
+    };
+    let mut line = OsString::from("\"");
 --- a/crates/runtime-desktop/src/settings.rs
 +++ b/crates/runtime-desktop/src/settings.rs
-@@ -82,4 +82,4 @@
+@@ -80,8 +80,8 @@
+ const MAX_CLOSURE: usize = 0x40;
+ 
  /// The Sunbird category's key and label in the sidebar.
 -const SECTION_KEY: &CStr = c"SUNBIRD_SETTINGS_SECTION";
 -const SECTION_TEXT: &CStr = c"Sunbird Settings";
 +const SECTION_KEY: &CStr = c"NYAACORD_SETTINGS_SECTION";
 +const SECTION_TEXT: &CStr = c"NyaaCord Settings";
  
-@@ -336,3 +336,3 @@
+ /// `host::section`'s render shape.
+ type RenderFn = unsafe extern "C" fn(
+@@ -334,7 +334,7 @@
+    if install_entry(image, ix, page_offset) {
+       let _ = MODE.set(Mode::Entry);
        log::info!(
 -         "desktop settings: Sunbird has its own entry, page {} stays Phoenix",
 +         "desktop settings: NyaaCord has its own entry, page {} stays Phoenix",
           phoenix_page()
-@@ -351,7 +351,6 @@
+       );
+    } else {
+@@ -349,11 +349,10 @@
+       .ok()
+ }
  
 -/// Falls back to page 24 as Sunbird: its `Phoenix` name and the `PHOENIX` that
 -/// ends its id replaced in place.
@@ -2172,19 +2897,31 @@
 +   const NAME: &[u8] = b"Plugins";
 +   const SUFFIX: &[u8] = b"PLUGINS";
     const _: () = assert!(NAME.len() == b"Phoenix".len());
-@@ -365,4 +364,4 @@
+    const _: () = assert!(SUFFIX.len() == b"PHOENIX".len());
+ 
+@@ -363,8 +362,8 @@
+       return;
+    };
     // SAFETY: exact-length string patches from `prepare`, before Discord's
 -   // threads run. The id holds the suffix, so it becomes `DESKTOP_SUNBIRD`,
 -   // `DESKTOP_SUNBIRD_DEV` or `SUNBIRD`.
 +   // threads run. The id holds the suffix, so it becomes `DESKTOP_PLUGINS`,
 +   // `DESKTOP_PLUGINS_DEV` or `PLUGINS`.
     let written = unsafe {
-@@ -375,3 +374,3 @@
+       image
+          .write_code(label.name, NAME)
+@@ -373,7 +372,7 @@
+    match written {
+       Ok(()) => {
           let _ = MODE.set(Mode::TakeOver);
 -         log::info!("desktop settings: page {} is Sunbird", phoenix_page());
 +         log::info!("desktop settings: page {} is Plugins", phoenix_page());
        },
-@@ -626,5 +625,5 @@
+       Err(err) => log::warn!("desktop settings: relabel failed: {err}"),
+    }
+@@ -624,9 +623,9 @@
+       rows.push
+    );
     if !hook_unselect(image, ix, &rows) {
 -      log::warn!("desktop settings: the active page stays selected beside Sunbird");
 +      log::warn!("desktop settings: the active page stays selected beside NyaaCord");
@@ -2192,21 +2929,66 @@
 -      log::warn!("desktop settings: the active page's title stays beside Sunbird");
 +      log::warn!("desktop settings: the active page's title stays beside NyaaCord");
     }
-@@ -637,3 +636,3 @@
+    true
+ }
+@@ -635,7 +634,7 @@
+ /// own row, which changes no page under Sunbird, closes it too.
+ fn hook_select(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, select: usize) {
     if found(ix.hookable(select)).is_none() {
 -      log::warn!("desktop settings: page 24's own row stays under Sunbird");
 +      log::warn!("desktop settings: page 24's own row stays under NyaaCord");
        return;
+    }
+    // SAFETY: runs from `prepare` before Discord's threads; the detour forwards
 --- a/crates/runtime-desktop/src/views.rs
 +++ b/crates/runtime-desktop/src/views.rs
-@@ -201,3 +201,3 @@
+@@ -199,7 +199,7 @@
+       .position(|(hooked, _)| hooked.load(Ordering::Acquire) == 0)
+       .ok_or("every view hook is taken")?;
     let image = &phoenix_runtime::state()
 -      .ok_or("Sunbird has not started")?
 +      .ok_or("NyaaCord has not started")?
        .image;
+    // SAFETY: `entry` is a render entry `sigs` decoded, with `RenderFn`'s
+    // signature, and the detour forwards every argument to the original.
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1623,10 +1623,10 @@
+@@ -1566,6 +1566,13 @@
+     onPress(ctx: UiContext): void;
+   }
+ 
++  interface ComposerButtonOptions extends ButtonOptions {
++    /// Chat bar hover text defaults to the label.
++    tooltip?: string;
++    /// Accepted for compatibility; desktop groups plugin buttons left of GIF.
++    placement?: "start";
++  }
++
+   interface ButtonPatch {
+     icon?: Icon;
+     label?: string;
+@@ -1573,11 +1580,18 @@
+     tint?: number | null;
+   }
+ 
+-  interface ButtonRemover {
++  interface ComposerButtonPatch extends ButtonPatch {
++    /// Pass null to show the label again on hover.
++    tooltip?: string | null;
++  }
++
++  interface ButtonRemover<P extends ButtonPatch = ButtonPatch> {
+     (): void;
+-    update(patch: ButtonPatch): void;
++    update(patch: P): void;
+   }
+ 
++  type ComposerButtonRemover = ButtonRemover<ComposerButtonPatch>;
++
+   interface PageButton {
+     label: string;
+     /// A `res://` drawable URI, or a message action accessibility id to borrow its icon.
+@@ -1623,10 +1637,10 @@
      /// member list button (where Discord shows one), with `label` as its tooltip and `icon` mapped
      /// to Mana's icon of that name (`res://ic_mana_panel_open` is `PanelOpen`); `tint` is ignored.
      addHeaderButton(options: ButtonOptions): ButtonRemover;
@@ -2217,13 +2999,15 @@
 +    /// Desktop groups plugin buttons left of GIF. The optional `placement: "start"`
 +    /// is still accepted for compatibility. SVG icons use the bar color or `tint`.
 +    /// A `res://` icon shows `label` instead.
-+    addComposerButton(options: ButtonOptions & { placement?: "start" }): ButtonRemover;
++    addComposerButton(options: ComposerButtonOptions): ComposerButtonRemover;
      /// In the account row at the foot of the channel list, left of Mute, drawn like its buttons:
      /// `icon` as SVG source in the row's icon color, or in `tint` while it is set, with `label` as
      /// its tooltip. A `res://` icon shows `label` instead. Only Desktop Phoenix draws it;
 --- a/crates/runtime/src/debug.rs
 +++ b/crates/runtime/src/debug.rs
-@@ -10,5 +10,5 @@
+@@ -8,9 +8,9 @@
+ use serde::Serialize;
+ 
  pub const COMMAND: &str = "debug";
 -pub const DESCRIPTION: &str = "Send Sunbird's recent log and this device's details here";
 +pub const DESCRIPTION: &str = "Send NyaaCord's recent log and this device's details here";
@@ -2231,54 +3015,86 @@
 -const FILE: &str = "sunbird-debug.txt";
 +const FILE: &str = "nyaacord-debug.txt";
  const BOUNDARY: &str = "sunbird-debug-report-boundary";
-@@ -42,3 +42,3 @@
+ 
+ /// Posts the report to `channel` and toasts how it went. Blocks on the
+@@ -40,7 +40,7 @@
+       .collect::<Vec<_>>();
+ 
     let mut summary = format!(
 -      "**Sunbird debug report**\nSunbird {}",
 +      "**NyaaCord debug report**\nNyaaCord {}",
        crate::update::VERSION
-@@ -64,3 +64,3 @@
+    );
+    for (key, value) in &about {
+@@ -62,7 +62,7 @@
+       let _ = write!(summary, "\nFailed to load: {}", failed.join(", "));
+    }
  
 -   let mut file = format!("Sunbird {}\n", crate::update::VERSION);
 +   let mut file = format!("NyaaCord {}\n", crate::update::VERSION);
     for (key, value) in &about {
+       let _ = writeln!(file, "{key}: {value}");
+    }
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -527,3 +527,3 @@
+@@ -525,7 +525,7 @@
+          .and_then(|source| {
+             if let Some(min) = loaded.header.min_sunbird.as_deref().filter(|min| outdated(min)) {
                 return Err(Error::Js(format!(
 -                  "needs Sunbird {min}, update Sunbird first"
 +                  "needs NyaaCord {min}, update NyaaCord first"
                 )));
+             }
+             source
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -191,3 +191,3 @@
+@@ -189,7 +189,7 @@
+    NotUtf8 { url: String },
+    #[error(transparent)]
     Fetch(#[from] fetch::FetchError),
 -   #[error("update Sunbird to {version} first, the site's plugins need it")]
 +   #[error("update NyaaCord to {version} first, the site's plugins need it")]
     LoaderOutdated { version: String },
+    #[error("{url}: SHA-256 {actual} is not the {expected} the repository lists")]
+    HashMismatch {
 --- a/crates/runtime/src/native.rs
 +++ b/crates/runtime/src/native.rs
-@@ -460,3 +460,3 @@
+@@ -458,7 +458,7 @@
+       };
+       let message = format!(
           "{opening} Native code can do anything Discord can: read your messages and token, act as \
 -          you, and run programs on this device. Sunbird cannot check or limit it. Allow it only \
 +          you, and run programs on this device. NyaaCord cannot check or limit it. Allow it only \
            if you trust whoever made {plugin}."
+       );
+       let picked = platform.choose(Some(&title), Some(&message), &[
 --- a/crates/runtime/src/platform.rs
 +++ b/crates/runtime/src/platform.rs
-@@ -909,3 +909,3 @@
+@@ -907,7 +907,7 @@
+    /// How the user gets a newer loader when [`Self::loader_updates`] is
+    /// [`LoaderUpdates::ByHand`].
     fn loader_update_hint(&self) -> &'static str {
 -      "restart Sunbird to update"
 +      "restart NyaaCord to update"
     }
+ 
+    /// Installs the site's loader `version`, with `update`'s plugins, and
 --- a/crates/runtime/src/repos.rs
 +++ b/crates/runtime/src/repos.rs
-@@ -57,3 +57,3 @@
+@@ -55,7 +55,7 @@
+    /// URL.
+    #[error("{0}")]
     Fetch(String),
 -   #[error("{0} lists no plugins Sunbird can install")]
 +   #[error("{0} lists no plugins NyaaCord can install")]
     Empty(String),
+    #[error("the runtime has not started")]
+    NotStarted,
 --- a/crates/runtime/src/wasm/mod.rs
 +++ b/crates/runtime/src/wasm/mod.rs
-@@ -126,7 +126,7 @@
+@@ -124,11 +124,11 @@
+    UnknownImport { name: String, import: String },
+    #[error("{name}: the sunbird:manifest section is missing or not JSON")]
     Manifest { name: String },
 -   #[error("{name}: needs Sunbird {min} or newer")]
 +   #[error("{name}: needs NyaaCord {min} or newer")]
@@ -2289,118 +3105,188 @@
 +   /// this NyaaCord, or one removed since the plugin was built.
 +   #[error("{name}: built for another NyaaCord, check for updates ({detail})")]
     Outdated { name: String, detail: String },
+    #[error("{name}: {message}")]
+    Start { name: String, message: String },
 --- a/crates/sigs/src/locate/abi.rs
 +++ b/crates/sigs/src/locate/abi.rs
-@@ -61,3 +61,3 @@
+@@ -59,7 +59,7 @@
+       let shift = usize::from(self.sret && ix.isa.arg(0) == Some(ix.isa.sret()));
+       if self.sret && !touched(ix, &steps, ix.isa.sret()) {
           return Err(format!(
 -            "{name} {func:#x} never writes the return slot Sunbird passes it"
 +            "{name} {func:#x} never writes the return slot NyaaCord passes it"
           ));
-@@ -73,3 +73,3 @@
+       }
+       for (index, arg) in self.args.iter().enumerate() {
+@@ -71,7 +71,7 @@
+          };
+          if let Some(at) = flow::dereferenced(ix.isa, &steps, reg) {
              return Err(format!(
 -               "{name} {func:#x} reads through its argument {index} at {at:#x}, where Sunbird \
 +               "{name} {func:#x} reads through its argument {index} at {at:#x}, where NyaaCord \
                  passes a length"
+             ));
+          }
 --- a/crates/themes/src/import.rs
 +++ b/crates/themes/src/import.rs
-@@ -32,3 +32,3 @@
+@@ -30,7 +30,7 @@
+    NotUtf8,
+    #[error("{reason}")]
     Invalid { reason: String },
 -   #[error("the theme sets no colors Sunbird can apply")]
 +   #[error("the theme sets no colors NyaaCord can apply")]
     NoTokens,
+    #[error("saving {file}: {source}")]
+    Save {
 --- a/crates/ui-desktop/src/dashboard.html
 +++ b/crates/ui-desktop/src/dashboard.html
-@@ -5,3 +5,3 @@
+@@ -3,7 +3,7 @@
+ <head>
+ <meta charset="utf-8" />
  <meta name="viewport" content="width=device-width, initial-scale=1" />
 -<title>Sunbird DevTools</title>
 +<title>NyaaCord DevTools</title>
  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='14' fill='%23f59e0b'/><circle cx='16' cy='16' r='5' fill='%23fff3b0'/></svg>" />
-@@ -386,3 +386,3 @@
+ <style>
+   :root {
+@@ -384,7 +384,7 @@
+ </head>
+ <body>
  <header>
 -  <div class="brand">Sunbird DevTools</div>
 +  <div class="brand">NyaaCord DevTools</div>
    <div class="levels" id="tabs" role="group" aria-label="Panels">
+     <button data-tab="console" aria-pressed="true">Console</button>
+     <button data-tab="network" aria-pressed="false">Network</button>
 --- a/crates/ui-desktop/src/lib.rs
 +++ b/crates/ui-desktop/src/lib.rs
-@@ -141,3 +141,3 @@
+@@ -139,7 +139,7 @@
+          Self::CopyUrl => {
+             let url = (config.devtools_url)();
              if copy(&url).is_ok() {
 -               Os::notify("Sunbird", &format!("Copied {url}"));
 +               Os::notify("NyaaCord", &format!("Copied {url}"));
              }
-@@ -358,4 +358,4 @@
+          },
+          Self::OpenPlugins => {
+@@ -356,12 +356,12 @@
+ 
+ impl Pick {
     pub const PLUGIN: Self = Self {
 -      title:      "Install Sunbird Plugin (.js, .wasm)",
 -      label:      "Sunbird Plugins",
 +      title:      "Install NyaaCord Plugin (.js, .wasm)",
 +      label:      "NyaaCord Plugins",
        extensions: &["js", "wasm"],
-@@ -363,3 +363,3 @@
+    };
     pub const THEME: Self = Self {
 -      title:      "Import Sunbird Theme (.css, .json)",
 +      title:      "Import NyaaCord Theme (.css, .json)",
        label:      "Themes",
-@@ -513,3 +513,3 @@
+       extensions: &["css", "json"],
+    };
+@@ -511,7 +511,7 @@
+ pub fn toast(message: &str) {
+    log::info!("[toast] {message}");
     if !in_app(message, None) {
 -      Os::notify("Sunbird", message);
 +      Os::notify("NyaaCord", message);
     }
-@@ -529,3 +529,3 @@
+ }
+ 
+@@ -527,7 +527,7 @@
+       _ => {
+          log::info!("[notify] {title}");
           if !in_app(title, None) {
 -            Os::notify("Sunbird", title);
 +            Os::notify("NyaaCord", title);
           }
-@@ -557,3 +557,3 @@
+       },
+    }
+@@ -555,7 +555,7 @@
+ 
+    #[test]
     fn dashboard_html_is_embedded() {
 -      assert!(DASHBOARD_HTML.contains("<title>Sunbird"));
 +      assert!(DASHBOARD_HTML.contains("<title>NyaaCord"));
        assert!(DASHBOARD_HTML.contains("/eval"));
+       assert!(DASHBOARD_HTML.contains("/logs"));
+    }
 --- a/crates/ui-desktop/src/linux.rs
 +++ b/crates/ui-desktop/src/linux.rs
-@@ -100,3 +100,3 @@
+@@ -98,7 +98,7 @@
+          .iter()
+          .all(|flag| help.contains(flag))
        {
 -         log::info!("notifications: notify-send has no buttons or ids, Sunbird's pages show them");
 +         log::info!("notifications: notify-send has no buttons or ids, NyaaCord's pages show them");
           return NotifyCaps::default();
-@@ -136,3 +136,3 @@
+       }
+       let call = |method: &str| {
+@@ -134,7 +134,7 @@
+ /// `notify-send` with `flags`, in place of `tag`'s notification if it shows.
+ fn notify_send(tag: &str, flags: Vec<String>, title: &str, body: &str) -> Command {
     let mut send = Command::new("notify-send");
 -   send.args(["--app-name=Sunbird", "--print-id"]).args(flags);
 +   send.args(["--app-name=NyaaCord", "--print-id"]).args(flags);
     if let Some(id) = replace(tag) {
-@@ -233,4 +233,4 @@
+       send.arg(format!("--replace-id={id}"));
+    }
+@@ -231,8 +231,8 @@
+ except (ValueError, ImportError):
+     gi.require_version("AppIndicator3", "0.1")
      from gi.repository import AppIndicator3 as AI
 -tray = AI.Indicator.new("sunbird", sys.argv[1], AI.IndicatorCategory.APPLICATION_STATUS)
 -tray.set_title("Sunbird")
 +tray = AI.Indicator.new("nyaacord", sys.argv[1], AI.IndicatorCategory.APPLICATION_STATUS)
 +tray.set_title("NyaaCord")
  menu = Gtk.Menu()
-@@ -326,3 +326,3 @@
+ for at, label in enumerate(sys.argv[2:]):
+     item = Gtk.MenuItem(label=label) if label else Gtk.SeparatorMenuItem()
+@@ -324,7 +324,7 @@
+       .or_else(|| dialog("kdialog", &["--title", title, "--sorry", body]));
+       if shown.is_none() {
           let _ = dialog("notify-send", &[
 -            "--app-name=Sunbird",
 +            "--app-name=NyaaCord",
              "--urgency=critical",
-@@ -368,3 +368,3 @@
+             "--",
+             title,
+@@ -366,12 +366,12 @@
+          };
+       }
        let launcher = Self::launcher()
 -         .ok_or_else(|| platform("the Sunbird launcher is not installed".to_owned()))?;
 +         .ok_or_else(|| platform("the NyaaCord launcher is not installed".to_owned()))?;
        // `sunbird-linux.sh` refuses homes with spaces or quotes, so the path
-@@ -372,4 +372,4 @@
+       // needs no escaping inside the quotes.
        let text = format!(
 -         "[Desktop Entry]\nType=Application\nName=Sunbird\nComment=Discord with \
 -          Sunbird\nExec=\"{}\"\nIcon=discord\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
 +         "[Desktop Entry]\nType=Application\nName=NyaaCord\nComment=Discord with \
 +          NyaaCord\nExec=\"{}\"\nIcon=discord\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
           launcher.display()
-@@ -436,3 +436,3 @@
+       );
+       if let Some(dir) = entry.parent() {
+@@ -434,7 +434,7 @@
+ 
+    fn notify(title: &str, body: &str) {
        let mut send = Command::new("notify-send");
 -      send.args(["--app-name=Sunbird", "--", title, body]);
 +      send.args(["--app-name=NyaaCord", "--", title, body]);
        if let Err(err) = spawn_reaped(&mut send) {
-@@ -458,3 +458,3 @@
+          log::debug!("notify: {err}");
+       }
+@@ -456,38 +456,17 @@
+       static STARTED: Once = Once::new();
+       STARTED.call_once(|| {
           if let Err(err) = start_indicator() {
 -            log::info!("tray: {err}, press Ctrl+Shift+X in Discord for Sunbird DevTools");
 +            log::info!("tray: {err}, press Ctrl+Shift+X in Discord for NyaaCord DevTools");
           }
-@@ -464,28 +464,7 @@
+       });
+    }
+ }
  
 -/// Sunbird's tray icon, written beside the launcher in
 -/// `$XDG_DATA_HOME/sunbird`. Its file name is what the tray host looks up:
@@ -2433,38 +3319,64 @@
 +   {
 +      return icon;
     }
-@@ -544,3 +523,3 @@
+    env::current_exe()
+       .ok()
+@@ -542,7 +521,7 @@
+          if child.wait().is_ok_and(|status| !status.success()) {
+             log::info!(
                 "tray: needs python3 with GTK 3 and AppIndicator bindings; press Ctrl+Shift+X in \
 -                Discord for Sunbird DevTools"
 +                Discord for NyaaCord DevTools"
              );
+          }
+       })
 --- a/crates/ui-desktop/src/windows.rs
 +++ b/crates/ui-desktop/src/windows.rs
-@@ -384,3 +384,3 @@
+@@ -382,7 +382,7 @@
+             let pixel = if dist <= 5.5 {
+                0xFFFF_F3B0 // warm bright core (BGRA: 0xAARRGGBB in little-endian u32)
              } else if dist <= 12.5 {
 -               0xFFF5_9E0B // Sunbird amber
 +               0xFFF5_9E0B // NyaaCord amber
              } else if dist <= 14.5 {
-@@ -447,3 +447,3 @@
+                0xFF1E_1F22 // dark Discord surface border
+             } else {
+@@ -445,7 +445,7 @@
+    let mut nid = empty_nid(hwnd);
+    nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.h_icon = icon;
 -   fill_wide(&mut nid.sz_tip, "Sunbird — Click for DevTools");
 +   fill_wide(&mut nid.sz_tip, "NyaaCord — Click for DevTools");
     // SAFETY: `hwnd` and `icon` are live Win32 handles on the tray thread.
-@@ -468,3 +468,3 @@
+    unsafe { Shell_NotifyIconW(NIM_ADD, &raw mut nid) != 0 }
+ }
+@@ -466,7 +466,7 @@
+ 
+ fn run_tray_loop() {
     let class_name = wide("SunbirdTrayWindow");
 -   let title = wide("Sunbird");
 +   let title = wide("NyaaCord");
     let taskbar_msg_name = wide("TaskbarCreated");
-@@ -1166,3 +1166,3 @@
+    // SAFETY: Win32 hidden message window, hotkey, and tray registration on
+    // dedicated thread.
+@@ -1164,7 +1164,7 @@
+ fn installed_launcher() -> Result<PathBuf, Error> {
+    launcher().ok_or_else(|| {
        Error::Platform {
 -         message: "the Sunbird launcher is not installed".to_owned(),
 +         message: "the NyaaCord launcher is not installed".to_owned(),
        }
-@@ -1527,3 +1527,3 @@
+    })
+ }
+@@ -1525,7 +1525,7 @@
+    fn notifier() -> Option<Com> {
+       static REGISTERED: OnceLock<bool> = OnceLock::new();
        let registered = *REGISTERED.get_or_init(|| {
 -         super::write_value(APP_KEY, "DisplayName", Some("Sunbird"))
 +         super::write_value(APP_KEY, "DisplayName", Some("NyaaCord"))
              .inspect_err(|err| log::info!("toast: {err}"))
+             .is_ok()
+       });
 --- a/crates/sigs/src/locate/rows.rs
 +++ b/crates/sigs/src/locate/rows.rs
 @@ -45,8 +45,8 @@
@@ -2489,7 +3401,7 @@
     {
        return Ok(constructor);
     }
-@@ -1818,13 +1818,33 @@
+@@ -1818,13 +1818,9 @@
        .ok_or_else(|| format!("twice-called String constructor matched {} times", twice.len()))
  }
  
@@ -2500,37 +3412,13 @@
 -         call.int(1) == Some(Val::Arg(1)) && call.int(2) == Some(Val::Arg(2))
 -      })
 -   })
-+/// Other helpers copy the same slice, then use extra arguments to dispatch a UI event.
-+/// Require the three String words and the return of the output pointer.
++/// Verifies every reachable path of a `String::from(&str)` constructor.
 +fn constructs_string(ix: &Index<'_>, abi: Abi, func: usize, alloc: Option<usize>) -> bool {
-+   let Some(mut body) = Body::at(ix, abi, func) else {
-+      return false;
-+   };
-+   let Some(end) = body
-+      .code
-+      .iter()
-+      .position(|insn| insn.mnemonic() == Mnemonic::Ret)
-+   else {
-+      return false;
-+   };
-+   body.code.truncate(end + 1);
-+   let flow = body.flow(ix);
-+   let [reserve, copy] = flow.calls.as_slice() else {
-+      return false;
-+   };
-+   alloc.is_none_or(|target| reserve.target == Some(target))
-+      && reserve.int(1) == Some(Val::Arg(2))
-+      && copy.int(1) == Some(Val::Arg(1))
-+      && copy.int(2) == Some(Val::Arg(2))
-+      && matches!(
-+         flow.output.as_slice(),
-+         [(0, 8, _), (8, 8, _), (16, 8, Some(Val::Arg(2)))]
-+      )
-+      && flow.returned == Some(Val::Arg(0))
++   flow::constructs_string(ix, abi, func, alloc)
  }
  
  /// The lowest of the small `(out, ptr, len) -> out` functions that allocate
-@@ -1840,14 +1860,9 @@
+@@ -1840,14 +1836,9 @@
        .collect::<Vec<_>>();
     found.sort_unstable();
     found.dedup();
@@ -2548,95 +3436,2516 @@
  }
  
  /// The media `Vec`'s stride: an `imul reg, reg, size` in a small callee of the
-@@ -1923,6 +1938,43 @@
+@@ -1918,9 +1909,299 @@
+ #[cfg(test)]
+ mod tests {
+    use super::{
++      Abi,
++      constructs_string,
+       gif_size,
+       validate_ranges,
     };
- 
-    #[test]
-+   fn slice_copy_must_return_a_string() {
-+      use super::{Abi, constructs_string};
-+      use crate::index::{
-+         Index, Isa,
-+         test_image::{BASE, image},
-+      };
-+      use phoenix_hook::image::{Format, FunctionStarts};
++   use crate::index::{
++      Index,
++      Isa,
++      test_image::{
++         BASE,
++         image,
++      },
++   };
++   use phoenix_hook::image::{
++      Format,
++      FunctionStarts,
++   };
 +
-+      let matches = |tail: &[u8]| {
-+         let mut code = vec![
-+            0x49, 0x89, 0xFC, // save out, ptr and len
-+            0x49, 0x89, 0xF5, 0x49, 0x89, 0xD6, 0x48, 0x89, 0xD6, // allocate len
-+            0xE8, 0, 0, 0, 0, 0x4C, 0x89, 0xEE, // copy ptr, len
-+            0x4C, 0x89, 0xF2, 0xE8, 0, 0, 0, 0,
-+         ];
-+         code.extend_from_slice(tail);
-+         let start = BASE + code.len();
-+         code.push(1);
-+         let mut image = image(Format::MachO, code);
-+         image.function_starts = Some(FunctionStarts::new(start, 1, BASE - 1));
-+         let ix = Index::new(&image, Isa::X86_64 { win64: false });
-+         constructs_string(&ix, Abi::of(ix.isa).unwrap(), BASE, None)
-+      };
-+      let mut string = [
-+         0x49, 0x89, 0x1C, 0x24, // out.cap
-+         0x49, 0x89, 0x44, 0x24, 8, // out.ptr
-+         0x4D, 0x89, 0x74, 0x24, 16, // out.len
-+         0x4C, 0x89, 0xE0, 0xC3, // return out
-+      ];
-+      assert!(matches(&string));
-+      string[13] = 24;
-+      assert!(!matches(&string));
-+      // The UI helper passes the extra context to another call.
-+      assert!(!matches(&[0x4C, 0x89, 0xC7, 0xE8, 0, 0, 0, 0, 0xC3]));
++   fn check_constructor(code_bytes: &[u8], win64: bool) -> bool {
++      let mut code = code_bytes.to_vec();
++      let start = BASE + code.len();
++      let mut table = vec![1u8];
++      let mut delta = code_bytes.len();
++      loop {
++         let byte = u8::try_from(delta & 0x7f).unwrap();
++         delta >>= 7;
++         if delta == 0 {
++            table.push(byte);
++            break;
++         }
++         table.push(byte | 0x80);
++      }
++      let table_len = table.len();
++      code.extend_from_slice(&table);
++      let mut img = image(Format::MachO, code);
++      img.function_starts = Some(FunctionStarts::new(start, table_len, BASE - 1));
++      let ix = Index::new(&img, Isa::X86_64 { win64 });
++      constructs_string(&ix, Abi::of(ix.isa).unwrap(), BASE, None)
++   }
++
++   fn sysv_string_constructor() -> Vec<u8> {
++      vec![
++         0x41, 0x57, // push r15
++         0x41, 0x56, // push r14
++         0x41, 0x55, // push r13
++         0x41, 0x54, // push r12
++         0x53, // push rbx
++         0x48, 0x83, 0xEC, 0x20, // sub rsp, 0x20
++         0x48, 0x89, 0xD3, // mov rbx, rdx
++         0x49, 0x89, 0xF7, // mov r15, rsi
++         0x49, 0x89, 0xFE, // mov r14, rdi
++         0x4C, 0x8D, 0x6C, 0x24, 0x08, // lea r13, [rsp+0x8]
++         0xB9, 0x01, 0x00, 0x00, 0x00, // mov ecx, 1 (align at [28])
++         0x41, 0xB8, 0x01, 0x00, 0x00, 0x00, // mov r8d, 1 (elem size at [34])
++         0x4C, 0x89, 0xEF, // mov rdi, r13
++         0x48, 0x89, 0xD6, // mov rsi, rdx
++         0x31, 0xD2, // xor edx, edx (init at [44..46])
++         0xE8, 0, 0, 0, 0, // call reserve
++         0x4D, 0x8B, 0x65, 0x08, // mov r12, [r13+0x8]
++         0x41, 0x83, 0x7D, 0x00, 0x01, // cmp dword ptr [r13], 1
++         0x74, 0x34, // je oom (114)
++         0x4C, 0x8B, 0x6C, 0x24, 0x18, // mov r13, [rsp+0x18]
++         0x48, 0x85, 0xDB, // test rbx, rbx
++         0x74, 0x0E, // je store (86)
++         0x4C, 0x89, 0xEF, // mov rdi, r13 (copy dst at [72..75])
++         0x4C, 0x89, 0xFE, // mov rsi, r15
++         0x48, 0x89, 0xDA, // mov rdx, rbx
++         0xE8, 0, 0, 0, 0, // call copy
++         0x4D, 0x89, 0x26, // mov [r14], r12 (out.cap at [86..89])
++         0x4D, 0x89, 0x6E, 0x08, // mov [r14+0x8], r13 (out.ptr at [89..93])
++         0x49, 0x89, 0x5E, 0x10, // mov [r14+0x10], rbx (out.len at [93..97])
++         0x4C, 0x89, 0xF0, // mov rax, r14 ([97..100])
++         0x48, 0x83, 0xC4, 0x20, // add rsp, 0x20
++         0x5B, // pop rbx
++         0x41, 0x5C, // pop r12
++         0x41, 0x5D, // pop r13
++         0x41, 0x5E, // pop r14
++         0x41, 0x5F, // pop r15
++         0xC3, // ret
++         0x48, 0x8B, 0x74, 0x24, 0x18, // oom: mov rsi, [rsp+0x18]
++         0x4C, 0x89, 0xE7, // mov rdi, r12
++         0xE8, 0, 0, 0, 0, // call handle_error
++      ]
++   }
++
++   fn win64_string_constructor() -> Vec<u8> {
++      vec![
++         0x41, 0x57, // push r15
++         0x41, 0x56, // push r14
++         0x56, // push rsi
++         0x57, // push rdi
++         0x53, // push rbx
++         0x48, 0x83, 0xEC, 0x40, // sub rsp, 0x40
++         0x4C, 0x89, 0xC6, // mov rsi, r8
++         0x48, 0x89, 0xD3, // mov rbx, rdx
++         0x48, 0x89, 0xCF, // mov rdi, rcx
++         0x48, 0xC7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00, // mov qword ptr [rsp+0x20], 1 ([25])
++         0x4C, 0x8D, 0x7C, 0x24, 0x28, // lea r15, [rsp+0x28]
++         0x41, 0xB9, 0x01, 0x00, 0x00, 0x00, // mov r9d, 1 ([36])
++         0x4C, 0x89, 0xF9, // mov rcx, r15
++         0x4C, 0x89, 0xC2, // mov rdx, r8
++         0x45, 0x31, 0xC0, // xor r8d, r8d
++         0xE8, 0, 0, 0, 0, // call reserve
++         0x4D, 0x8B, 0x77, 0x08, // mov r14, [r15+0x8]
++         0x41, 0x83, 0x3F, 0x01, // cmp dword ptr [r15], 1
++         0x74, 0x32, // je oom (114)
++         0x4C, 0x8B, 0x7C, 0x24, 0x38, // mov r15, [rsp+0x38]
++         0x48, 0x85, 0xF6, // test rsi, rsi
++         0x74, 0x0E, // je store (88)
++         0x4C, 0x89, 0xF9, // mov rcx, r15 (copy dst at [74..77])
++         0x48, 0x89, 0xDA, // mov rdx, rbx
++         0x49, 0x89, 0xF0, // mov r8, rsi
++         0xE8, 0, 0, 0, 0, // call copy
++         0x4C, 0x89, 0x37, // mov [rdi], r14 (out.cap at [88..91])
++         0x4C, 0x89, 0x7F, 0x08, // mov [rdi+0x8], r15 (out.ptr at [91..95])
++         0x48, 0x89, 0x77, 0x10, // mov [rdi+0x10], rsi (out.len at [95..99])
++         0x48, 0x89, 0xF8, // mov rax, rdi ([99..102])
++         0x48, 0x83, 0xC4, 0x40, // add rsp, 0x40
++         0x5B, // pop rbx
++         0x5F, // pop rdi
++         0x5E, // pop rsi
++         0x41, 0x5E, // pop r14
++         0x41, 0x5F, // pop r15
++         0xC3, // ret
++         0x48, 0x8B, 0x54, 0x24, 0x38, // oom: mov rdx, [rsp+0x38]
++         0x4C, 0x89, 0xF1, // mov rcx, r14
++         0xE8, 0, 0, 0, 0, // call handle_error
++         0x0F, 0x0B, // ud2
++      ]
 +   }
 +
 +   #[test]
++   fn constructs_string_accepts_valid_sysv_and_win64_shapes() {
++      let base = sysv_string_constructor();
++      assert!(check_constructor(&base, false));
++      assert!(check_constructor(&win64_string_constructor(), true));
++
++      // Unconditional copy without zero-length bypass.
++      let mut uncond = base.clone();
++      uncond[67..72].fill(0x90);
++      assert!(check_constructor(&uncond, false));
++
++      // Alternate byte tag comparison: cmp byte ptr [r13], 0; jne oom.
++      let mut byte_tag = base;
++      byte_tag[55..62].copy_from_slice(&[0x41, 0x80, 0x7D, 0x00, 0x00, 0x75, 0x34]);
++      assert!(check_constructor(&byte_tag, false));
++
++      // Outputs stored before the optional copy.
++      let before_copy: Vec<u8> = vec![
++         0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48,
++         0x89, 0xD3, 0x49, 0x89, 0xF7, 0x49, 0x89, 0xFE, 0x4C, 0x8D, 0x6C, 0x24, 0x08, 0xB9,
++         0x01, 0x00, 0x00, 0x00, 0x41, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x4C, 0x89, 0xEF, 0x48,
++         0x89, 0xD6, 0x31, 0xD2, 0xE8, 0, 0, 0, 0, 0x4D, 0x8B, 0x65, 0x08, 0x41, 0x83, 0x7D,
++         0x00, 0x01, 0x74, 0x34, 0x4C, 0x8B, 0x6C, 0x24, 0x18, // mov r13, [rsp+0x18]
++         0x4D, 0x89, 0x26, // mov [r14], r12
++         0x4D, 0x89, 0x6E, 0x08, // mov [r14+0x8], r13
++         0x49, 0x89, 0x5E, 0x10, // mov [r14+0x10], rbx
++         0x48, 0x85, 0xDB, // test rbx, rbx
++         0x74, 0x0E, // je epilogue
++         0x4C, 0x89, 0xEF, 0x4C, 0x89, 0xFE, 0x48, 0x89, 0xDA, 0xE8, 0, 0, 0, 0, // copy
++         0x4C, 0x89, 0xF0, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0x41, 0x5C, 0x41, 0x5D, 0x41, 0x5E,
++         0x41, 0x5F, 0xC3, 0x48, 0x8B, 0x74, 0x24, 0x18, 0x4C, 0x89, 0xE7, 0xE8, 0, 0, 0, 0,
++      ];
++      assert!(check_constructor(&before_copy, false));
++   }
++
++   #[test]
++   fn constructs_string_rejects_structural_counterexamples() {
++      let base = sysv_string_constructor();
++
++      // Wrong allocation alignment.
++      let mut wrong_align = base.clone();
++      wrong_align[28] = 8;
++      assert!(!check_constructor(&wrong_align, false));
++
++      // Wrong allocation element size.
++      let mut wrong_size = base.clone();
++      wrong_size[34] = 8;
++      assert!(!check_constructor(&wrong_size, false));
++
++      // Non-zero init flag.
++      let mut wrong_init = base.clone();
++      wrong_init.splice(44..46, [0xBA, 0x01, 0x00, 0x00, 0x00]);
++      assert!(!check_constructor(&wrong_init, false));
++
++      // Copy destination is output pointer instead of allocated buffer.
++      let mut copy_to_out = base.clone();
++      copy_to_out[72..75].copy_from_slice(&[0x4C, 0x89, 0xF7]);
++      assert!(!check_constructor(&copy_to_out, false));
++
++      // Swapped capacity and pointer stores.
++      let mut swapped = base.clone();
++      swapped[86..93].copy_from_slice(&[0x4D, 0x89, 0x2E, 0x4D, 0x89, 0x66, 0x08]);
++      assert!(!check_constructor(&swapped, false));
++
++      // Direct store to a fourth output word.
++      let mut direct_fourth = base.clone();
++      direct_fourth.splice(97..97, [0x49, 0x89, 0x5E, 0x18]);
++      direct_fourth[61] += 4;
++      assert!(!check_constructor(&direct_fourth, false));
++
++      // Aliased store to a fourth output word via lea.
++      let mut alias_fourth = base.clone();
++      alias_fourth.splice(97..97, [0x49, 0x8D, 0x46, 0x18, 0x48, 0x89, 0x18]);
++      alias_fourth[61] += 7;
++      assert!(!check_constructor(&alias_fourth, false));
++
++      // Register tail jump before epilogue.
++      let mut jmp_reg = base.clone();
++      jmp_reg.splice(97..97, [0xFF, 0xE0]);
++      jmp_reg[61] += 2;
++      assert!(!check_constructor(&jmp_reg, false));
++
++      // External tail jump before ret.
++      let mut tail_jmp = base.clone();
++      tail_jmp.splice(97..97, [0xE9, 0x40, 0x00, 0x00, 0x00]);
++      tail_jmp[61] += 5;
++      assert!(!check_constructor(&tail_jmp, false));
++
++      // Extra fourth argument read as copy destination.
++      let mut extra_arg = base.clone();
++      extra_arg[22..27].copy_from_slice(&[0x48, 0x89, 0xCD, 0x90, 0x90]);
++      extra_arg[72..75].copy_from_slice(&[0x48, 0x89, 0xEF]);
++      assert!(!check_constructor(&extra_arg, false));
++
++      // Wrong return register.
++      let mut wrong_ret = base.clone();
++      wrong_ret[97..100].copy_from_slice(&[0x4C, 0x89, 0xE8]);
++      assert!(!check_constructor(&wrong_ret, false));
++
++      // OOM path returning normally instead of panicking.
++      let mut oom_returns = base;
++      oom_returns.truncate(114);
++      oom_returns.extend_from_slice(&[0xEB, 0xED]); // jmp 97 (epilogue)
++      assert!(!check_constructor(&oom_returns, false));
++   }
++
++   #[test]
++   fn constructs_string_rejects_win64_and_branch_false_positives() {
++      let win = win64_string_constructor();
++
++      let mut win_bad_size = win.clone();
++      win_bad_size[25] = 8;
++      assert!(!check_constructor(&win_bad_size, true));
++
++      let mut win_bad_align = win.clone();
++      win_bad_align[36] = 8;
++      assert!(!check_constructor(&win_bad_align, true));
++
++      let mut win_copy_out = win.clone();
++      win_copy_out[74..77].copy_from_slice(&[0x48, 0x89, 0xF9]);
++      assert!(!check_constructor(&win_copy_out, true));
++
++      let mut win_swapped = win.clone();
++      win_swapped[88..95].copy_from_slice(&[0x4C, 0x89, 0x3F, 0x4C, 0x89, 0x77, 0x08]);
++      assert!(!check_constructor(&win_swapped, true));
++
++      let mut win_extra_arg = win.clone();
++      win_extra_arg.splice(29..29, [0x4C, 0x89, 0xC8]); // mov rax, r9
++      assert!(!check_constructor(&win_extra_arg, true));
++
++      let mut win_alias_fourth = win;
++      win_alias_fourth.splice(99..99, [0x48, 0x8D, 0x47, 0x18, 0x48, 0x89, 0x30]);
++      win_alias_fourth[63] += 7;
++      assert!(!check_constructor(&win_alias_fourth, true));
++
++      // Option::None sentinel branch beyond first ret, like Linux 0x1931d950.
++      let mut option_sentinel = sysv_string_constructor();
++      let prefix = [
++         0x48, 0x83, 0xFB, 0x1E, // cmp rbx, 0x1e
++         0x74, 0x69, // je sentinel (+0x69 -> 133)
++      ];
++      option_sentinel.splice(22..22, prefix);
++      option_sentinel.extend_from_slice(&[
++         0x49, 0xC7, 0x06, 0xFF, 0xFF, 0xFF, 0xFF, // mov qword ptr [r14], -1
++         0xEB, 0xDB, // jmp epilogue
++      ]);
++      assert!(!check_constructor(&option_sentinel, false));
++
++      // Extra-argument branch beyond first ret, like Linux 0x1565d2a1.
++      let mut extra_branch = sysv_string_constructor();
++      let extra_prefix = [
++         0x48, 0x83, 0xFB, 0x0E, // cmp rbx, 0x0e
++         0x74, 0x69, // je dispatch (+0x69 -> 133)
++      ];
++      extra_branch.splice(22..22, extra_prefix);
++      extra_branch.extend_from_slice(&[
++         0x48, 0x89, 0xCF, // mov rdi, rcx (reads Arg(3))
++         0xFF, 0xD0, // call rax
++         0xEB, 0xDD, // jmp epilogue
++      ]);
++      assert!(!check_constructor(&extra_branch, false));
++   }
+ 
+    #[test]
     fn media_fields_cannot_overlap_or_leave_the_allocation() {
-       assert!(validate_ranges(32, &mut [(24, 8), (0, 24)]).is_ok());
-       assert!(validate_ranges(32, &mut [(0, 24), (16, 8)]).is_err());
 --- a/crates/sigs/src/locate/favorite_media/flow.rs
 +++ b/crates/sigs/src/locate/favorite_media/flow.rs
-@@ -223,6 +223,9 @@
-    pub compares: Vec<Compare>,
-    pub stores:   Vec<Store>,
-    pub fills:    Vec<Fill>,
-+   /// Stores through the first argument, by offset, size and source.
-+   pub output:   Vec<(i64, usize, Option<Val>)>,
-+   pub returned: Option<Val>,
+@@ -570,6 +570,848 @@
+    }
  }
  
- #[derive(Default)]
-@@ -504,6 +507,21 @@
-             Mnemonic::Pop => depth.and_then(|d| state.slots.get(&-d).copied()),
-             _ => None,
-          };
-+         if mnemonic == Mnemonic::Ret {
-+            flow.returned = state.regs.get(&Register::RAX).copied();
++/// Values tracked along each path of a `String::from(&str)` constructor.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum StringVal {
++   Arg(usize),
++   OutAddr(i64),
++   Frame(i64),
++   Imm(u64),
++   AllocTag,
++   AllocCap,
++   AllocPtr,
++   AllocCapPtr,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum StringCond {
++   AllocErrOnEq,
++   AllocErrOnNe,
++   LenZeroOnEq,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum PathPhase {
++   Normal,
++   Oom,
++   OomCalled,
++}
++
++#[derive(Clone)]
++struct StringState {
++   regs:        HashMap<Register, StringVal>,
++   slots:       HashMap<i64, StringVal>,
++   depth:       i64,
++   rbp:         Option<i64>,
++   scratch:     Option<i64>,
++   phase:       PathPhase,
++   len_is_zero: bool,
++   copied:      bool,
++   out_words:   [Option<StringVal>; 3],
++   cond:        Option<StringCond>,
++}
++
++impl StringState {
++   fn entry(abi: Abi) -> Self {
++      let mut regs = HashMap::new();
++      for (n, &reg) in abi.regs.iter().enumerate() {
++         regs.insert(reg, StringVal::Arg(n));
++      }
++      let float_args = if abi.positional { 4 } else { FLOATS.len() };
++      for (n, &reg) in FLOATS.iter().take(float_args).enumerate() {
++         regs.insert(reg.full_register(), StringVal::Arg(100 + n));
++      }
++      Self {
++         regs,
++         slots: HashMap::new(),
++         depth: 0,
++         rbp: None,
++         scratch: None,
++         phase: PathPhase::Normal,
++         len_is_zero: false,
++         copied: false,
++         out_words: [None; 3],
++         cond: None,
++      }
++   }
++
++   fn frame_slot(&self, insn: &Instruction) -> Option<i64> {
++      let has_mem = (0..insn.op_count()).any(|op| insn.op_kind(op) == OpKind::Memory);
++      if !has_mem || insn.memory_index() != Register::None || insn.is_ip_rel_memory_operand() {
++         return None;
++      }
++      let disp = insn.memory_displacement64().cast_signed();
++      match insn.memory_base() {
++         Register::RSP => disp.checked_sub(self.depth),
++         Register::RBP => self.rbp?.checked_add(disp),
++         base if base != Register::None => match self.regs.get(&base.full_register()) {
++            Some(&StringVal::Frame(at)) => at.checked_add(disp),
++            _ => None,
++         },
++         _ => None,
++      }
++   }
++
++   fn out_offset(&self, insn: &Instruction) -> Option<i64> {
++      if insn.memory_index() != Register::None || insn.is_ip_rel_memory_operand() {
++         return None;
++      }
++      let base = insn.memory_base();
++      if base == Register::None {
++         return None;
++      }
++      let disp = insn.memory_displacement64().cast_signed();
++      match self.regs.get(&base.full_register()) {
++         Some(&StringVal::Arg(0)) => Some(disp),
++         Some(&StringVal::OutAddr(at)) => at.checked_add(disp),
++         _ => None,
++      }
++   }
++
++   fn call_arg(&self, abi: Abi, n: usize) -> Option<StringVal> {
++      if let Some(&reg) = abi.regs.get(n) {
++         return self.regs.get(&reg).copied();
++      }
++      let at = abi.stack(n)?.checked_sub(8)?.checked_sub(self.depth)?;
++      self.slots.get(&at).copied()
++   }
++
++   fn invalidate_slots(&mut self, start: i64, len: usize) -> bool {
++      let Ok(len) = i64::try_from(len) else {
++         return false;
++      };
++      let Some(end) = start.checked_add(len) else {
++         return false;
++      };
++      let Some(lo) = start.checked_sub(7) else {
++         return false;
++      };
++      self.slots.retain(|&slot, _| slot < lo || slot >= end);
++      true
++   }
++
++   fn read_val(&self, insn: &Instruction, op: u32) -> Option<StringVal> {
++      match insn.op_kind(op) {
++         OpKind::Register => {
++            let reg = insn.op_register(op);
++            let val = self.regs.get(&reg.full_register()).copied()?;
++            match (reg.size(), val) {
++               (8, _) | (16, StringVal::AllocCapPtr) | (1 | 2 | 4, StringVal::AllocTag) => {
++                  Some(val)
++               },
++               (4, StringVal::Imm(v)) if u32::try_from(v).is_ok() => Some(val),
++               _ => None,
++            }
++         },
++         OpKind::Memory => {
++            let size = insn.memory_size().size();
++            if let Some(slot) = self.frame_slot(insn) {
++               if size == 16 && self.scratch.is_some_and(|s| slot == s + 8) {
++                  let cap = self.slots.get(&slot) == Some(&StringVal::AllocCap);
++                  let ptr = self.slots.get(&(slot + 8)) == Some(&StringVal::AllocPtr);
++                  return (cap && ptr).then_some(StringVal::AllocCapPtr);
++               }
++               let val = self.slots.get(&slot).copied()?;
++               return match (size, val) {
++                  (1 | 4 | 8, StringVal::AllocTag) | (8, _) => Some(val),
++                  (4, StringVal::Imm(v)) if u32::try_from(v).is_ok() => Some(val),
++                  _ => None,
++               };
++            }
++            if let Some(off) = self.out_offset(insn)
++               && size == 8
++               && matches!(off, 0 | 8 | 16)
++            {
++               return self.out_words[usize::try_from(off / 8).ok()?];
++            }
++            None
++         },
++         OpKind::Immediate8
++         | OpKind::Immediate16
++         | OpKind::Immediate32
++         | OpKind::Immediate64
++         | OpKind::Immediate8to16
++         | OpKind::Immediate8to32
++         | OpKind::Immediate8to64
++         | OpKind::Immediate32to64 => Some(StringVal::Imm(insn.immediate(op))),
++         _ => None,
++      }
++   }
++
++   fn valid_return(&self) -> bool {
++      if self.phase != PathPhase::Normal || self.depth != 0 || self.scratch.is_none() {
++         return false;
++      }
++      if !self.copied && !self.len_is_zero {
++         return false;
++      }
++      let len_ok = self.out_words[2] == Some(StringVal::Arg(2))
++         || (self.len_is_zero && self.out_words[2] == Some(StringVal::Imm(0)));
++      self.out_words[0] == Some(StringVal::AllocCap)
++         && self.out_words[1] == Some(StringVal::AllocPtr)
++         && len_ok
++         && matches!(
++            self.regs.get(&Register::RAX),
++            Some(StringVal::Arg(0) | StringVal::OutAddr(0))
++         )
++   }
++}
++
++fn is_zeroing_op(insn: &Instruction) -> bool {
++   match insn.mnemonic() {
++      Mnemonic::Xor | Mnemonic::Sub => {
++         insn.op_count() == 2
++            && insn.op0_kind() == OpKind::Register
++            && insn.op1_kind() == OpKind::Register
++            && insn.op0_register() == insn.op1_register()
++            && matches!(insn.op0_register().size(), 4 | 8)
++      },
++      Mnemonic::Pxor | Mnemonic::Xorps | Mnemonic::Xorpd => {
++         insn.op_count() == 2
++            && insn.op0_kind() == OpKind::Register
++            && insn.op1_kind() == OpKind::Register
++            && insn.op0_register() == insn.op1_register()
++      },
++      Mnemonic::Vpxor | Mnemonic::Vxorps | Mnemonic::Vxorpd => {
++         insn.op_count() == 3
++            && insn.op0_kind() == OpKind::Register
++            && insn.op1_kind() == OpKind::Register
++            && insn.op2_kind() == OpKind::Register
++            && insn.op1_register() == insn.op2_register()
++      },
++      _ => false,
++   }
++}
++
++fn reads_extra_arg(
++   state: &StringState,
++   insn: &Instruction,
++   info: &iced_x86::InstructionInfo,
++) -> bool {
++   if !is_zeroing_op(insn)
++      && info.used_registers().iter().any(|used| {
++         matches!(
++            used.access(),
++            OpAccess::Read | OpAccess::ReadWrite | OpAccess::CondRead
++         ) && matches!(
++            state.regs.get(&used.register().full_register()),
++            Some(StringVal::Arg(n)) if *n >= 3
++         )
++      })
++   {
++      return true;
++   }
++   let reads_mem = (0..insn.op_count()).any(|op| {
++      insn.op_kind(op) == OpKind::Memory
++         && matches!(
++            info.op_access(op),
++            OpAccess::Read | OpAccess::ReadWrite | OpAccess::CondRead
++         )
++   });
++   if reads_mem && let Some(slot) = state.frame_slot(insn) {
++      if slot >= 0 && !state.slots.contains_key(&slot) {
++         return true;
++      }
++      if matches!(state.slots.get(&slot), Some(StringVal::Arg(n)) if *n >= 3) {
++         return true;
++      }
++   }
++   false
++}
++
++fn eval_cond(state: &StringState, insn: &Instruction) -> Option<StringCond> {
++   match insn.mnemonic() {
++      Mnemonic::Cmp => {
++         let lhs = state.read_val(insn, 0)?;
++         let rhs = state.read_val(insn, 1)?;
++         let op0_size = if insn.op0_kind() == OpKind::Memory {
++            insn.memory_size().size()
++         } else {
++            insn.op0_register().size()
++         };
++         match (lhs, rhs) {
++            (StringVal::AllocTag, StringVal::Imm(1)) if state.scratch.is_some() => {
++               Some(StringCond::AllocErrOnEq)
++            },
++            (StringVal::AllocTag, StringVal::Imm(0)) if state.scratch.is_some() => {
++               Some(StringCond::AllocErrOnNe)
++            },
++            (StringVal::Arg(2), StringVal::Imm(0)) if op0_size == 8 => Some(StringCond::LenZeroOnEq),
++            _ => None,
 +         }
-+         if insn.op0_kind() == OpKind::Memory
-+            && insn.memory_index() == Register::None
-+            && state.regs.get(&insn.memory_base()) == Some(&Val::Arg(0))
-+            && matches!(
-+               info.info(insn).op0_access(),
-+               OpAccess::Write | OpAccess::ReadWrite
-+            )
++      },
++      Mnemonic::Test => {
++         if insn.op0_kind() == OpKind::Register
++            && insn.op1_kind() == OpKind::Register
++            && insn.op0_register() == insn.op1_register()
 +         {
-+            flow
-+               .output
-+               .push((insn.memory_displacement64().cast_signed(), size, value));
++            let val = state.read_val(insn, 0)?;
++            return match val {
++               StringVal::AllocTag if state.scratch.is_some() => Some(StringCond::AllocErrOnNe),
++               StringVal::Arg(2) if insn.op0_register().size() == 8 => {
++                  Some(StringCond::LenZeroOnEq)
++               },
++               _ => None,
++            };
 +         }
-          if matches!(mnemonic, Mnemonic::And | Mnemonic::Or | Mnemonic::Mov)
-             && insn.op0_kind() == OpKind::Memory
-             && slot.is_none()
---- a/crates/runtime-desktop/src/gpui.rs
-+++ b/crates/runtime-desktop/src/gpui.rs
-@@ -1932,11 +1932,6 @@
-    out
++         if state.scratch.is_some()
++            && state.read_val(insn, 0) == Some(StringVal::AllocTag)
++            && state.read_val(insn, 1) == Some(StringVal::Imm(1))
++         {
++            return Some(StringCond::AllocErrOnNe);
++         }
++         None
++      },
++      _ => None,
++   }
++}
++
++fn step_call(
++   ix: &Index<'_>,
++   abi: Abi,
++   insn: &Instruction,
++   alloc: Option<usize>,
++   state: &mut StringState,
++) -> bool {
++   let direct_or_ip_rel = insn.flow_control() == FlowControl::Call
++      || (insn.flow_control() == FlowControl::IndirectCall
++         && insn.is_ip_rel_memory_operand()
++         && !dispatches_rax(ix, insn));
++   if !direct_or_ip_rel {
++      return false;
++   }
++   if state.phase != PathPhase::Normal {
++      if state.phase == PathPhase::OomCalled {
++         return false;
++      }
++      for arg in 0..2 {
++         if matches!(
++            state.call_arg(abi, arg),
++            Some(StringVal::Arg(0) | StringVal::OutAddr(_))
++         ) || matches!(state.call_arg(abi, arg), Some(StringVal::Arg(n)) if n >= 3)
++         {
++            return false;
++         }
++      }
++      state.phase = PathPhase::OomCalled;
++   } else if state.scratch.is_none() {
++      if alloc.is_some_and(|expected| callee(ix, insn) != Some(expected)) {
++         return false;
++      }
++      let Some(StringVal::Frame(scratch)) = state.call_arg(abi, 0) else {
++         return false;
++      };
++      if scratch > -24
++         || state.call_arg(abi, 1) != Some(StringVal::Arg(2))
++         || state.call_arg(abi, 2) != Some(StringVal::Imm(0))
++         || state.call_arg(abi, 3) != Some(StringVal::Imm(1))
++         || state.call_arg(abi, 4) != Some(StringVal::Imm(1))
++         || !state.invalidate_slots(scratch, 24)
++      {
++         return false;
++      }
++      state.slots.insert(scratch, StringVal::AllocTag);
++      state.slots.insert(scratch + 8, StringVal::AllocCap);
++      state.slots.insert(scratch + 16, StringVal::AllocPtr);
++      state.scratch = Some(scratch);
++   } else if !state.copied {
++      if state.call_arg(abi, 0) != Some(StringVal::AllocPtr)
++         || state.call_arg(abi, 1) != Some(StringVal::Arg(1))
++         || state.call_arg(abi, 2) != Some(StringVal::Arg(2))
++      {
++         return false;
++      }
++      state.copied = true;
++   } else {
++      return false;
++   }
++   state.regs.retain(|reg, _| abi.saved.contains(reg));
++   state.cond = None;
++   true
++}
++
++fn step_mem_write(
++   state: &mut StringState,
++   insn: &Instruction,
++   info: &iced_x86::InstructionInfo,
++) -> bool {
++   let mem_op = (0..insn.op_count()).find(|&op| {
++      insn.op_kind(op) == OpKind::Memory
++         && matches!(info.op_access(op), OpAccess::Write | OpAccess::ReadWrite)
++   });
++   let Some(mem_op) = mem_op else {
++      return true;
++   };
++   let size = insn.memory_size().size();
++   let written = (mem_op == 0
++      && matches!(
++         insn.mnemonic(),
++         Mnemonic::Mov
++            | Mnemonic::Movups
++            | Mnemonic::Movaps
++            | Mnemonic::Movdqu
++            | Mnemonic::Movdqa
++      ))
++   .then(|| state.read_val(insn, 1))
++   .flatten();
++   if let Some(slot) = state.frame_slot(insn) {
++      if (0..8).contains(&slot) || !state.invalidate_slots(slot, size) {
++         return false;
++      }
++      if size == 8
++         && let Some(val) = written
++      {
++         state.slots.insert(slot, val);
++      }
++      return true;
++   }
++   if let Some(off) = state.out_offset(insn) {
++      if state.phase != PathPhase::Normal {
++         return false;
++      }
++      if size == 8 && matches!(off, 0 | 8 | 16) {
++         let Ok(slot) = usize::try_from(off / 8) else {
++            return false;
++         };
++         state.out_words[slot] = written;
++         return true;
++      }
++      if size == 16 && off == 0 && written == Some(StringVal::AllocCapPtr) {
++         state.out_words[0] = Some(StringVal::AllocCap);
++         state.out_words[1] = Some(StringVal::AllocPtr);
++         return true;
++      }
++      return false;
++   }
++   false
++}
++
++fn compute_reg_result(state: &StringState, insn: &Instruction) -> Option<StringVal> {
++   let reg = insn.op0_register();
++   if is_zeroing_op(insn) {
++      return matches!(reg.size(), 4 | 8).then_some(StringVal::Imm(0));
++   }
++   match insn.mnemonic() {
++      Mnemonic::Mov => {
++         let val = state.read_val(insn, 1)?;
++         match (reg.size(), val) {
++            (8, _) | (1 | 2 | 4, StringVal::AllocTag) => Some(val),
++            (4, StringVal::Imm(v)) if u32::try_from(v).is_ok() => Some(val),
++            _ => None,
++         }
++      },
++      Mnemonic::Movzx => match state.read_val(insn, 1)? {
++         val @ (StringVal::AllocTag | StringVal::Imm(_)) => Some(val),
++         _ => None,
++      },
++      Mnemonic::Movups | Mnemonic::Movaps | Mnemonic::Movdqu | Mnemonic::Movdqa => {
++         (state.read_val(insn, 1) == Some(StringVal::AllocCapPtr)).then_some(StringVal::AllocCapPtr)
++      },
++      Mnemonic::Lea if !insn.is_ip_rel_memory_operand() => state
++         .frame_slot(insn)
++         .map(StringVal::Frame)
++         .or_else(|| {
++            state.out_offset(insn).map(|off| {
++               if off == 0 {
++                  StringVal::Arg(0)
++               } else {
++                  StringVal::OutAddr(off)
++               }
++            })
++         }),
++      Mnemonic::Add | Mnemonic::Sub if reg.size() == 8 && reg != Register::RSP => {
++         let StringVal::Imm(imm) = state.read_val(insn, 1)? else {
++            return None;
++         };
++         let delta = if insn.mnemonic() == Mnemonic::Add {
++            imm.cast_signed()
++         } else {
++            imm.cast_signed().checked_neg()?
++         };
++         match state.regs.get(&reg.full_register()).copied()? {
++            StringVal::Arg(0) => Some(if delta == 0 {
++               StringVal::Arg(0)
++            } else {
++               StringVal::OutAddr(delta)
++            }),
++            StringVal::OutAddr(at) => at.checked_add(delta).map(|off| {
++               if off == 0 {
++                  StringVal::Arg(0)
++               } else {
++                  StringVal::OutAddr(off)
++               }
++            }),
++            StringVal::Frame(at) => at.checked_add(delta).map(StringVal::Frame),
++            _ => None,
++         }
++      },
++      _ => None,
++   }
++}
++
++fn step_stack_op(state: &mut StringState, insn: &Instruction) -> Option<bool> {
++   match insn.mnemonic() {
++      Mnemonic::Push => {
++         let pushed = state.read_val(insn, 0);
++         let Some(next_depth) = state.depth.checked_add(8) else {
++            return Some(false);
++         };
++         state.depth = next_depth;
++         if !state.invalidate_slots(-state.depth, 8) {
++            return Some(false);
++         }
++         if let Some(val) = pushed {
++            state.slots.insert(-state.depth, val);
++         }
++         Some(true)
++      },
++      Mnemonic::Pop => {
++         let popped = state.slots.get(&-state.depth).copied();
++         let Some(next_depth) = state.depth.checked_sub(8).filter(|&d| d >= 0) else {
++            return Some(false);
++         };
++         state.depth = next_depth;
++         if insn.op0_kind() == OpKind::Register {
++            let reg = insn.op0_register().full_register();
++            if reg == Register::RBP {
++               state.rbp = None;
++            }
++            match popped {
++               Some(val) => {
++                  state.regs.insert(reg, val);
++               },
++               None => {
++                  state.regs.remove(&reg);
++               },
++            }
++         }
++         Some(true)
++      },
++      Mnemonic::Leave => {
++         let Some(at_rbp) = state.rbp.and_then(i64::checked_neg) else {
++            return Some(false);
++         };
++         let popped = state.slots.get(&-at_rbp).copied();
++         let Some(next_depth) = at_rbp.checked_sub(8).filter(|&d| d >= 0) else {
++            return Some(false);
++         };
++         state.depth = next_depth;
++         state.rbp = None;
++         match popped {
++            Some(val) => {
++               state.regs.insert(Register::RBP, val);
++            },
++            None => {
++               state.regs.remove(&Register::RBP);
++            },
++         }
++         Some(true)
++      },
++      _ => None,
++   }
++}
++
++fn step_rsp_write(state: &mut StringState, insn: &Instruction) -> bool {
++   match insn.mnemonic() {
++      Mnemonic::Sub | Mnemonic::Add if insn.op0_register() == Register::RSP => {
++         let Some(StringVal::Imm(imm)) = state.read_val(insn, 1) else {
++            return false;
++         };
++         let delta = imm.cast_signed();
++         let next = if insn.mnemonic() == Mnemonic::Sub {
++            state.depth.checked_add(delta)
++         } else {
++            state.depth.checked_sub(delta)
++         };
++         next.filter(|&d| d >= 0).is_some_and(|d| {
++            state.depth = d;
++            true
++         })
++      },
++      Mnemonic::Lea
++         if insn.op0_register() == Register::RSP
++            && insn.memory_base() == Register::RBP
++            && insn.memory_index() == Register::None =>
++      {
++         state
++            .rbp
++            .and_then(|rbp| rbp.checked_add(insn.memory_displacement64().cast_signed()))
++            .and_then(i64::checked_neg)
++            .filter(|&d| d >= 0)
++            .is_some_and(|d| {
++               state.depth = d;
++               true
++            })
++      },
++      _ => false,
++   }
++}
++
++fn step_stack_and_regs(
++   state: &mut StringState,
++   insn: &Instruction,
++   info: &iced_x86::InstructionInfo,
++) -> bool {
++   if let Some(handled) = step_stack_op(state, insn) {
++      return handled;
++   }
++   let mnemonic = insn.mnemonic();
++   let writes_rsp = info.used_registers().iter().any(|used| {
++      used.register().full_register() == Register::RSP
++         && matches!(used.access(), OpAccess::Write | OpAccess::ReadWrite)
++   });
++   if writes_rsp && !step_rsp_write(state, insn) {
++      return false;
++   }
++   let next_rbp = if insn.op0_kind() == OpKind::Register && insn.op0_register() == Register::RBP {
++      match mnemonic {
++         Mnemonic::Mov
++            if insn.op1_kind() == OpKind::Register && insn.op1_register() == Register::RSP =>
++         {
++            state.depth.checked_neg()
++         },
++         Mnemonic::Lea
++            if insn.memory_base() == Register::RSP && insn.memory_index() == Register::None =>
++         {
++            insn
++               .memory_displacement64()
++               .cast_signed()
++               .checked_sub(state.depth)
++         },
++         _ => None,
++      }
++   } else {
++      state.rbp
++   };
++   let reg_result = (insn.op0_kind() == OpKind::Register
++      && !matches!(mnemonic, Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push))
++   .then(|| compute_reg_result(state, insn))
++   .flatten();
++   for used in info.used_registers() {
++      if matches!(used.access(), OpAccess::Write | OpAccess::ReadWrite) {
++         let full = used.register().full_register();
++         state.regs.remove(&full);
++         if full == Register::RBP {
++            state.rbp = next_rbp;
++         }
++      }
++   }
++   if insn.op0_kind() == OpKind::Register
++      && !matches!(mnemonic, Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push)
++      && let Some(val) = reg_result
++   {
++      state.regs.insert(insn.op0_register().full_register(), val);
++   }
++   true
++}
++
++fn split_branch(
++   state: &StringState,
++   insn: &Instruction,
++   target: usize,
++   fallthrough: usize,
++) -> Option<[(usize, StringState); 2]> {
++   if state.phase != PathPhase::Normal {
++      return None;
++   }
++   let mut taken = state.clone();
++   let mut next = state.clone();
++   taken.cond = None;
++   next.cond = None;
++   match (state.cond?, insn.mnemonic()) {
++      (StringCond::AllocErrOnEq, Mnemonic::Je) | (StringCond::AllocErrOnNe, Mnemonic::Jne) => {
++         taken.phase = PathPhase::Oom;
++      },
++      (StringCond::AllocErrOnEq, Mnemonic::Jne) | (StringCond::AllocErrOnNe, Mnemonic::Je) => {
++         next.phase = PathPhase::Oom;
++      },
++      (StringCond::LenZeroOnEq, Mnemonic::Je | Mnemonic::Jbe) if state.scratch.is_some() => {
++         taken.len_is_zero = true;
++         next.len_is_zero = false;
++      },
++      (StringCond::LenZeroOnEq, Mnemonic::Jne | Mnemonic::Ja) if state.scratch.is_some() => {
++         taken.len_is_zero = false;
++         next.len_is_zero = true;
++      },
++      _ => return None,
++   }
++   Some([(fallthrough, next), (target, taken)])
++}
++
++enum StepAction {
++   Next(usize),
++   Split(Box<[(usize, StringState); 2]>),
++   Done { returned: bool, copied: bool },
++   Reject,
++}
++
++struct StringCtx<'a> {
++   ix:        &'a Index<'a>,
++   abi:       Abi,
++   body:      &'a Body,
++   ip_to_idx: HashMap<u64, usize>,
++   alloc:     Option<usize>,
++}
++
++fn step_string_insn(
++   ctx: &StringCtx<'_>,
++   idx: usize,
++   state: &mut StringState,
++   factory: &mut InstructionInfoFactory,
++) -> StepAction {
++   let insn = &ctx.body.code[idx];
++   let mnemonic = insn.mnemonic();
++   if matches!(mnemonic, Mnemonic::Nop | Mnemonic::Endbr64) {
++      return StepAction::Next(idx + 1);
++   }
++   if matches!(mnemonic, Mnemonic::Ud2 | Mnemonic::Int3) {
++      return if state.phase != PathPhase::Normal && state.scratch.is_some() {
++         StepAction::Done {
++            returned: false,
++            copied:   false,
++         }
++      } else {
++         StepAction::Reject
++      };
++   }
++   if state.phase == PathPhase::OomCalled {
++      return if insn.flow_control() == FlowControl::UnconditionalBranch {
++         ctx.ip_to_idx
++            .get(&insn.near_branch_target())
++            .copied()
++            .map_or(StepAction::Reject, StepAction::Next)
++      } else {
++         StepAction::Reject
++      };
++   }
++   if is_call(insn) {
++      return if step_call(ctx.ix, ctx.abi, insn, ctx.alloc, state) {
++         StepAction::Next(idx + 1)
++      } else {
++         StepAction::Reject
++      };
++   }
++   let info = factory.info(insn);
++   if reads_extra_arg(state, insn, info) {
++      return StepAction::Reject;
++   }
++   match insn.flow_control() {
++      FlowControl::Return => {
++         return if state.valid_return() {
++            StepAction::Done {
++               returned: true,
++               copied:   state.copied,
++            }
++         } else {
++            StepAction::Reject
++         };
++      },
++      FlowControl::UnconditionalBranch => {
++         return ctx
++            .ip_to_idx
++            .get(&insn.near_branch_target())
++            .copied()
++            .map_or(StepAction::Reject, StepAction::Next);
++      },
++      FlowControl::ConditionalBranch => {
++         let Some(&target) = ctx.ip_to_idx.get(&insn.near_branch_target()) else {
++            return StepAction::Reject;
++         };
++         if idx + 1 >= ctx.body.code.len() {
++            return StepAction::Reject;
++         }
++         return split_branch(state, insn, target, idx + 1)
++            .map_or(StepAction::Reject, |pair| StepAction::Split(Box::new(pair)));
++      },
++      FlowControl::IndirectBranch
++      | FlowControl::Exception
++      | FlowControl::Interrupt
++      | FlowControl::XbeginXabortXend => return StepAction::Reject,
++      FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => {},
++   }
++   if matches!(mnemonic, Mnemonic::Cmp | Mnemonic::Test) {
++      state.cond = eval_cond(state, insn);
++      return StepAction::Next(idx + 1);
++   }
++   if !step_mem_write(state, insn, info) || !step_stack_and_regs(state, insn, info) {
++      return StepAction::Reject;
++   }
++   if insn.rflags_modified() != 0 {
++      state.cond = None;
++   }
++   StepAction::Next(idx + 1)
++}
++
++/// Verifies every reachable path of a `String::from(&str)` constructor:
++/// allocates `(scratch, len, 0, 1, 1)`, handles any OOM panic path without
++/// returning, copies into the loaded allocation pointer with an optional
++/// zero-length bypass, stores `(cap, ptr, len)` to `out` without extra or
++/// aliased output writes, reads no extra arguments, and returns `out`.
++pub fn constructs_string(ix: &Index<'_>, abi: Abi, func: usize, alloc: Option<usize>) -> bool {
++   const MAX_PATHS: usize = 16;
++   const MAX_STEPS: usize = 256;
++
++   let Some(body) = Body::at(ix, abi, func) else {
++      return false;
++   };
++   if body.code.is_empty() {
++      return false;
++   }
++   let ctx = StringCtx {
++      ix,
++      abi,
++      body: &body,
++      ip_to_idx: body
++         .code
++         .iter()
++         .enumerate()
++         .map(|(idx, insn)| (insn.ip(), idx))
++         .collect(),
++      alloc,
++   };
++   let mut work = vec![(0usize, StringState::entry(abi), 0usize)];
++   let mut paths = 1usize;
++   let mut any_returned = false;
++   let mut any_copied = false;
++   let mut factory = InstructionInfoFactory::new();
++
++   while let Some((mut idx, mut state, mut steps)) = work.pop() {
++      loop {
++         if idx == ctx.body.code.len() {
++            if state.phase == PathPhase::OomCalled {
++               break;
++            }
++            return false;
++         }
++         steps += 1;
++         if steps > MAX_STEPS {
++            return false;
++         }
++         match step_string_insn(&ctx, idx, &mut state, &mut factory) {
++            StepAction::Next(next) => idx = next,
++            StepAction::Split(pair) => {
++               let [(fall_idx, fall_state), (taken_idx, taken_state)] = *pair;
++               paths += 1;
++               if paths > MAX_PATHS {
++                  return false;
++               }
++               work.push((taken_idx, taken_state, steps));
++               idx = fall_idx;
++               state = fall_state;
++            },
++            StepAction::Done { returned, copied } => {
++               any_returned |= returned;
++               any_copied |= copied;
++               break;
++            },
++            StepAction::Reject => return false,
++         }
++      }
++   }
++
++   any_returned && any_copied
++}
++
+ /// The stack depth before each instruction and the frame pointer. Code
+ /// after a jump or return continues at the depth a branch to it had, or the
+ /// deepest any branch had so far, the body's.
+--- a/crates/sigs/src/locate/composer.rs
++++ b/crates/sigs/src/locate/composer.rs
+@@ -12,25 +12,79 @@
+       flow::{
+          Regs,
+          Val,
++         follow,
++         imm_of,
+          walk,
+       },
+    },
+    locate::{
+       CodePatch,
++      abi::{
++         Abi,
++         Arg,
++      },
+       clears,
++      gpui,
+    },
+    one,
+ };
+ 
+-/// The chat bar's button row render, the one function loading the gift
+-/// button wrapper's `gift-button.wrap` element id.
++/// The chat bar's GIF slot render, uniquely identified by both its favorited
++/// tooltip and default tooltip keys. It survives the announcement composer
++/// experiment that drops slot 0 (Gift).
+ ///
+-/// It takes five arguments and returns its `AnyElement` through the return
+-/// slot on every desktop.
++/// It takes hidden `sret` plus four explicit arguments (Window in slot 2,
++/// Context in slot 3) and writes zero to the first word of `sret` for `None`.
+ pub fn composer_buttons(ix: &Index<'_>) -> Found<usize> {
+-   ix.literal(b"gift-button.wrap")
+-      .one("composer buttons")
+-      .map(|func| func.start)
++   let func = ix
++      .literal(b"GIF_TOOLTIP_FAVORITED_PICKER_BUTTON")
++      .and(&ix.literal(b"CHAT_INPUT_BUTTON_INSERT_GIF"))
++      .one("composer buttons")?;
++   Abi::sret(&[Arg::Ptr, Arg::Ptr, Arg::Ptr, Arg::Ptr]).check(
++      ix,
++      "composer buttons",
++      func.start,
++   )?;
++   let view = gpui::current_view(ix)?;
++   let window = gpui::render_window(ix, func.start, view)?;
++   if window != 2 {
++      return Err(format!(
++         "composer buttons {:#x} takes Window in slot {window}, expected 2",
++         func.start
++      ));
++   }
++   if !writes_zero_none(ix.isa, &func.flat_steps()) {
++      return Err(format!(
++         "composer buttons {:#x} never writes a zero None to its return slot",
++         func.start
++      ));
++   }
++   Ok(func.start)
++}
++
++/// Whether `steps` store an 8-byte zero at offset 0 of `sret`, matching
++/// `Option<AnyElement>::None` on an uninitialized return slot.
++fn writes_zero_none(isa: Isa, steps: &[Step]) -> bool {
++   let mut regs = Vec::with_capacity(steps.len());
++   walk(isa, steps, |_, _, before| regs.push(*before));
++   let mut index = 0;
++   let mut found = false;
++   follow(isa, steps, isa.sret(), |step, holds| {
++      let before = &regs[index];
++      index += 1;
++      if let Op::Store {
++         value,
++         base,
++         offset: 0,
++         size: 8,
++      } = step.op
++         && holds(base)
++         && (isa.is_zero(value) || imm_of(value, before) == Some(0))
++      {
++         found = true;
++      }
++   });
++   found
  }
  
--/// `div` laid out as a flex row.
--pub fn flex(div: RawDiv) -> Option<RawDiv> {
--   Some(chain(SYMBOLS.get()?.div_flex, div))
+ /// The emoji button's render when it is its own component, as from build
+@@ -203,3 +257,46 @@
+       .map(|index| steps[index].at)
+       .ok_or_else(|| format!("gift button jumps to {after:#x}, after no None store"))
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++   use crate::index::Native;
++
++   fn step(at: usize, op: Op, writes: u32) -> Step {
++      Step {
++         at,
++         len: 4,
++         op,
++         writes,
++         writeback: None,
++         native: Native::Thumb(0),
++      }
++   }
++
++   #[test]
++   fn zero_none_check_requires_zero_store_to_sret_word_zero() {
++      for win64 in [false, true] {
++         let isa = Isa::X86_64 { win64 };
++         let sret = isa.sret();
++         let saved = 3; // rbx
++         let zero_store = vec![
++            step(0x10, Op::Move { dst: saved, src: sret }, 1 << saved),
++            step(0x14, Op::Store { value: Value::Imm(0), base: saved, offset: 0, size: 8 }, 0),
++         ];
++         assert!(writes_zero_none(isa, &zero_store));
++
++         let nonzero_store = vec![
++            step(0x10, Op::Move { dst: saved, src: sret }, 1 << saved),
++            step(0x14, Op::Store { value: Value::Imm(1), base: saved, offset: 0, size: 8 }, 0),
++         ];
++         assert!(!writes_zero_none(isa, &nonzero_store));
++
++         let wrong_offset = vec![
++            step(0x10, Op::Move { dst: saved, src: sret }, 1 << saved),
++            step(0x14, Op::Store { value: Value::Imm(0), base: saved, offset: 8, size: 8 }, 0),
++         ];
++         assert!(!writes_zero_none(isa, &wrong_offset));
++      }
++   }
++}
+--- a/crates/runtime-desktop/src/composer/input.rs
++++ b/crates/runtime-desktop/src/composer/input.rs
+@@ -75,35 +75,27 @@
+          return;
+       },
+    };
+-   if let Some(field) = input.field {
+-      // SAFETY: runs from `prepare` before Discord's threads, and the
+-      // locator checked the render's Window and Context slots.
+-      let Some(orig) = (unsafe {
+-         crate::hook::<RenderFn>(
+-            image,
+-            field,
+-            field_detour as *const () as usize,
+-            "composer insertion: message box hook failed",
+-         )
+-      }) else {
+-         return;
+-      };
+-      let _ = ORIG_FIELD.set(orig);
+-   }
++   // SAFETY: runs from `prepare` before Discord's threads, and the
++   // locator checked the render's Window and Context slots.
++   let Some(orig) = (unsafe {
++      crate::hook::<RenderFn>(
++         image,
++         input.field,
++         field_detour as *const () as usize,
++         "composer insertion: message box hook failed",
++      )
++   }) else {
++      return;
++   };
++   let _ = ORIG_FIELD.set(orig);
+    let _ = INPUT.set(input);
+ }
+ 
+-/// Whether the message box is drawn inside its own render, which the button
+-/// row's render then leaves to [`field_detour`].
++/// Whether this thread is inside the message box's own render.
+ pub(super) fn in_field() -> bool {
+    IN_FIELD.get()
+ }
+ 
+-/// Whether the button row's render draws the message box with its channel.
+-pub(super) fn bar_draws_field() -> bool {
+-   INPUT.get().is_some_and(|input| input.field.is_none())
 -}
 -
- /// An SVG registered at `path`, `size` square (a [`gpui_px`] or
- /// [`gpui_rems`] length) in `color`, or `None` where SVGs cannot be drawn.
- pub fn svg_any(path: &'static str, size: u64, color: [f32; 4]) -> Option<RawAnyElement> {
+ unsafe extern "C" fn field_detour(
+    a0: usize,
+    a1: usize,
+@@ -297,7 +289,7 @@
+ ///
+ /// Called after the message box was drawn, with this render's pane, channel,
+ /// Window and Context still live on GPUI's thread.
+-pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize) {
++unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize) {
+    let Some(input) = INPUT.get() else { return };
+    UI_THREAD.get_or_init(|| thread::current().id());
+    let window = ptr::with_exposed_provenance::<*const usize>(window);
+--- a/crates/sigs/src/locate/clickable.rs
++++ b/crates/sigs/src/locate/clickable.rs
+@@ -3,7 +3,9 @@
+ 
+ use std::collections::{
+    BTreeMap,
++   BTreeSet,
+    HashMap,
++   VecDeque,
+ };
+ 
+ use crate::{
+@@ -74,6 +76,7 @@
+ }
+ 
+ const TYPE_NAME: &[u8] = b"mana_gpui::components::clickable::Clickable";
++const TOOLTIP_HOVER: &[u8] = b"mana-tooltip-hover";
+ 
+ /// `into_any(out, clickable) -> out`.
+ const INTO_ANY: Abi = Abi::sret(&[Arg::Ptr]);
+@@ -96,11 +99,13 @@
+       .max_by_key(|func| func.callers().iter().count())
+       .map(|func| func.start)
+       .ok_or("Clickable is never named in code")?;
+-   let (new, size, tooltip) = toolbar_placement(ix).or_else(|err| {
++   let hover = hover_validator(ix)?;
++   let (new, size, tooltip) = toolbar_placement(ix, hover.as_ref()).or_else(|err| {
+       let into_any = ix.func(into_any)?;
+-      element_placement(ix, &into_any, false)
++      element_placement(ix, &into_any, hover.as_ref(), false)
+          .or_else(|plain| {
+-            element_placement(ix, &into_any, true).map_err(|simd| format!("{plain}; {simd}"))
++            element_placement(ix, &into_any, hover.as_ref(), true)
++               .map_err(|simd| format!("{plain}; {simd}"))
+          })
+          .map_err(|later| format!("{err}, and {later}"))
+    })?;
+@@ -125,6 +130,55 @@
+    })
+ }
+ 
++/// `Clickable::render_once` and the hover-tooltip helpers it calls, used to
++/// verify a candidate tooltip placement byte flows into hover tooltip setup.
++struct HoverUse<'a> {
++   render_once: Func<'a>,
++   helpers:     Vec<usize>,
++}
++
++fn hover_validator<'a>(ix: &'a Index<'a>) -> Found<Option<HoverUse<'a>>> {
++   let helpers = ix
++      .literal(TOOLTIP_HOVER)
++      .callers()
++      .iter()
++      .map(|func| func.start)
++      .collect::<Vec<_>>();
++   if helpers.is_empty() {
++      return Ok(None);
++   }
++   let width = ix.image.pointer_width;
++   let mut renders = Vec::new();
++   for owner in ix.literal(TYPE_NAME).iter() {
++      for table in owner.loads() {
++         for slot in 0..9 {
++            let Some(entry) = ix.image.read_usize(table + slot * width) else {
++               continue;
++            };
++            let Some(wrapper) = ix.function(entry) else {
++               continue;
++            };
++            for callee in wrapper.calls() {
++               if let Some(render) = ix.function(callee)
++                  && render.calls().iter().any(|called| helpers.contains(called))
++               {
++                  renders.push(render.start);
++               }
++            }
++         }
++      }
++   }
++   renders.sort_unstable();
++   renders.dedup();
++   let [render] = renders.as_slice() else {
++      return Err(format!("Clickable::render_once hover candidates: {renders:x?}"));
++   };
++   Ok(Some(HoverUse {
++      render_once: ix.func(*render)?,
++      helpers,
++   }))
++}
++
+ /// Whether `new` still reads a label after an id's data and length, or reads
+ /// its label right after an id it loads through, from what its opening does
+ /// with each argument before writing it or calling out. The second takes the
+@@ -183,7 +237,10 @@
+ }
+ 
+ /// `(new, size, tooltip)` from the channel toolbar's button builder.
+-fn toolbar_placement(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
++fn toolbar_placement(
++   ix: &Index<'_>,
++   hover: Option<&HoverUse<'_>>,
++) -> Found<(usize, usize, usize)> {
+    let toolbar = channel::channel_toolbar(ix)?;
+    let builder = ix.func(toolbar.button)?;
+    let mut works = vec![builder];
+@@ -195,18 +252,31 @@
+    );
+    let found = works
+       .iter()
+-      .filter_map(|func| {
+-         placement(ix.isa, func, false).and_then(|(calls, field, _)| Some((*calls.first()?, field)))
++      .flat_map(|func| {
++         placements(ix.isa, func, false)
++            .into_iter()
++            .filter_map(|(calls, field, value)| {
++               let new = *calls.first()?;
++               let constant = matches!(value, Value::Imm(v) if v != 0xFF);
++               (constant && field < toolbar.button_size).then_some((new, field))
++            })
+       })
+       .collect::<Vec<_>>();
+    let (new, tooltip) = match found.as_slice() {
+       [found] => *found,
+       found => return Err(format!("toolbar button tooltip placements: {found:x?}")),
+    };
+-   if tooltip >= toolbar.button_size {
++   let new_func = ix.func(new)?;
++   if !unset_bytes(ix, &new_func, false).contains(&tooltip) {
++      return Err(format!(
++         "toolbar tooltip placement +{tooltip:#x} is not 0xFF in Clickable::new {new:#x}"
++      ));
++   }
++   if let Some(hover) = hover
++      && !uses_tooltip_in_hover(ix, hover, tooltip)
++   {
+       return Err(format!(
+-         "the tooltip placement +{tooltip:#x} sits past the {:#x}-byte Clickable",
+-         toolbar.button_size
++         "toolbar tooltip placement +{tooltip:#x} does not feed Clickable hover tooltip"
+       ));
+    }
+    Ok((new, toolbar.button_size, tooltip))
+@@ -219,8 +289,28 @@
+ fn element_placement(
+    ix: &Index<'_>,
+    into_any: &Func<'_>,
++   hover: Option<&HoverUse<'_>>,
+    simd: bool,
+ ) -> Found<(usize, usize, usize)> {
++   let length = ix.isa.arg(2).ok_or("no third argument register")?;
++   let copied = |steps: &[Step]| {
++      steps.iter().enumerate().find_map(|(at, step)| {
++         let Op::Imm { reg, value } = step.op else {
++            return None;
++         };
++         let call = steps[at + 1..].iter().take(3).position(flow::calls)?;
++         (reg == length
++            && !steps[at + 1..=at + call]
++               .iter()
++               .any(|step| matches!(step.op, Op::Imm { reg, .. } if reg == length)))
++         .then(|| usize::try_from(value).ok())?
++      })
++   };
++   // Flattening turns an ELF `memcpy` PLT stub's `br` into plain steps, so
++   // its call is only seen unflattened.
++   let size = copied(&into_any.flat_steps())
++      .or_else(|| copied(&into_any.steps()))
++      .ok_or_else(|| format!("Clickable::into_any {:#x} copies no value", into_any.start))?;
+    let div = gpui_layout::gpui_layouts(ix, &gpui::gpui(ix)?)?.div.size;
+    let mut built = BTreeMap::<usize, usize>::new();
+    for caller in into_any.callers() {
+@@ -246,11 +336,11 @@
+       .into_iter()
+       .filter_map(|(callee, count)| Some((ix.function(callee)?, count)))
+       .filter(|(func, _)| {
+-         inner(func).is_some_and(|(inner, size)| {
+-            size == div
++         inner(func).is_some_and(|(inner, inner_size)| {
++            inner_size == div
+                && unset_bytes(ix, func, simd)
+                   .iter()
+-                  .any(|&byte| byte >= inner + size)
++                  .any(|&byte| byte >= inner + inner_size && byte < size)
+          })
+       })
+       .collect::<Vec<_>>();
+@@ -258,7 +348,8 @@
+    let mut first = None;
+    let mut found = None;
+    for (new, _) in &candidates {
+-      match tooltip_of(ix, new, simd).and_then(|tooltip| Ok((tooltip, id_arg(ix, new)?))) {
++      match tooltip_of(ix, new, size, hover, simd).and_then(|tooltip| Ok((tooltip, id_arg(ix, new)?)))
++      {
+          Ok((tooltip, _)) => {
+             found = Some((new.start, tooltip));
+             break;
+@@ -271,83 +362,389 @@
+    let (new, tooltip) = found.ok_or_else(|| {
+       first.unwrap_or_else(|| "no caller of Clickable::into_any builds one".to_owned())
+    })?;
+-   let length = ix.isa.arg(2).ok_or("no third argument register")?;
+-   let copied = |steps: &[Step]| {
+-      steps.iter().enumerate().find_map(|(at, step)| {
+-         let Op::Imm { reg, value } = step.op else {
+-            return None;
+-         };
+-         let call = steps[at + 1..].iter().take(3).position(flow::calls)?;
+-         (reg == length
+-            && !steps[at + 1..=at + call]
+-               .iter()
+-               .any(|step| matches!(step.op, Op::Imm { reg, .. } if reg == length)))
+-         .then(|| usize::try_from(value).ok())?
+-      })
+-   };
+-   // Flattening turns an ELF `memcpy` PLT stub's `br` into plain steps, so
+-   // its call is only seen unflattened.
+-   let size = copied(&into_any.flat_steps())
+-      .or_else(|| copied(&into_any.steps()))
+-      .ok_or_else(|| format!("Clickable::into_any {:#x} copies no value", into_any.start))?;
+-   if tooltip >= size {
+-      return Err(format!(
+-         "the tooltip placement +{tooltip:#x} sits past the {size:#x}-byte Clickable"
+-      ));
+-   }
+    Ok((new, size, tooltip))
+ }
+ 
+-/// The byte `new` leaves `0xFF` that its callers set right after copying the
+-/// value they built with it.
+-fn tooltip_of(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Found<usize> {
++/// The byte `new` leaves `0xFF` that its callers set to a constant placement,
++/// either directly on the constructor's output stack slot before a full copy or
++/// after a partial struct-update copy, validated against hover tooltip use.
++fn tooltip_of(
++   ix: &Index<'_>,
++   new: &Func<'_>,
++   size: usize,
++   hover: Option<&HoverUse<'_>>,
++   simd: bool,
++) -> Found<usize> {
+    let unset = unset_bytes(ix, new, simd);
+-   // Each placement, and whether a caller stores a constant there.
+-   let mut placements = BTreeMap::<usize, bool>::new();
++   // Each placement, and whether a caller stores a constant (non-0xFF) there.
++   let mut found = BTreeMap::<usize, bool>::new();
+    // arm64 builds reach `new` through outlined stubs that end in a jump to it.
+-   let stubs = new
+-      .callers()
++   let mut targets = vec![new.start];
++   targets.extend(
++      new.callers()
++         .iter()
++         .filter(|caller| {
++            ix.outlined(caller.start, 12)
++               .is_some_and(|steps| steps.last().map(|step| step.op) == Some(Op::Jump(new.start)))
++         })
++         .map(|stub| stub.start),
++   );
++   for caller in new.flat_callers().iter() {
++      for (field, constant) in direct_placements(ix.isa, &caller.steps(), &targets, size) {
++         if field < size && unset.contains(&field) {
++            *found.entry(field).or_default() |= constant;
++         }
++      }
++      for (calls, field, value) in placements(ix.isa, caller, simd) {
++         if calls.iter().any(|called| targets.contains(called))
++            && field < size
++            && unset.contains(&field)
++         {
++            let constant = matches!(value, Value::Imm(v) if v != 0xFF);
++            *found.entry(field).or_default() |= constant;
++         }
++      }
++   }
++   if !found.values().any(|&constant| constant) {
++      for (field, constant) in setter_placements(ix, new, &unset) {
++         if field < size {
++            *found.entry(field).or_default() |= constant;
++         }
++      }
++   }
++   select_tooltip(&found, |field| {
++      hover.is_none_or(|hover| uses_tooltip_in_hover(ix, hover, field))
++   })
++   .map_err(|validated| {
++      format!(
++         "Clickable::new {:#x} callers' tooltip placements: {found:x?} (validated {validated:x?})",
++         new.start
++      )
++   })
++}
++
++fn select_tooltip(
++   found: &BTreeMap<usize, bool>,
++   mut valid: impl FnMut(usize) -> bool,
++) -> Result<usize, Vec<usize>> {
++   let validated = found
+       .iter()
+-      .filter(|caller| {
+-         ix.outlined(caller.start, 12)
+-            .is_some_and(|steps| steps.last().map(|step| step.op) == Some(Op::Jump(new.start)))
+-      })
+-      .map(|stub| stub.start)
++      .filter_map(|(&field, &is_const)| (is_const && valid(field)).then_some(field))
+       .collect::<Vec<_>>();
+-   for caller in new.flat_callers().iter() {
+-      if let Some((_, tooltip, value)) =
+-         placement(ix.isa, caller, simd).filter(|(calls, tooltip, _)| {
+-            calls
+-               .iter()
+-               .any(|called| *called == new.start || stubs.contains(called))
+-               && unset.contains(tooltip)
++   match validated.as_slice() {
++      [tooltip] => Ok(*tooltip),
++      _ => Err(validated),
++   }
++}
++
++/// Immediate byte stores on the stack slot passed as `sret` to `targets`
++/// (including through `ret` aliases or after a full `size`-byte copy).
++fn direct_placements(
++   isa: Isa,
++   steps: &[Step],
++   targets: &[usize],
++   size: usize,
++) -> Vec<(usize, bool)> {
++   let sret = usize::from(isa.sret());
++   let ret = isa.ret();
++   let copy = (isa.arg(0), isa.arg(1), isa.arg(2));
++   let mut out_slot = None::<isize>;
++   let mut ret_aliases = 0_u32;
++   let mut found = Vec::new();
++   flow::walk(isa, steps, |_, step, regs| {
++      if let Op::Call(callee) = step.op
++         && targets.contains(&callee)
++      {
++         out_slot = match regs[sret] {
++            Val::Stack(slot) => Some(slot),
++            _ => None,
++         };
++         ret_aliases = if out_slot.is_some() { 1 << ret } else { 0 };
++         return;
++      }
++      if flow::calls(step) {
++         if let (Some(dst), Some(src), Some(len)) = copy
++            && let (Val::Stack(dst_slot), Val::Stack(src_slot), Val::Imm(bytes)) = (
++               regs[usize::from(dst)],
++               regs[usize::from(src)],
++               regs[usize::from(len)],
++            )
++            && Some(src_slot) == out_slot
++            && usize::try_from(bytes).ok() == Some(size)
++         {
++            out_slot = Some(dst_slot);
++            ret_aliases = 1 << ret;
++         } else {
++            out_slot = None;
++            ret_aliases = 0;
++         }
++         return;
++      }
++      if matches!(step.op, Op::Ret | Op::Jump(_)) || flow::jumps_away(step) {
++         out_slot = None;
++         ret_aliases = 0;
++         return;
++      }
++      if let Some(slot) = out_slot
++         && let Op::Store {
++            value,
++            base,
++            offset,
++            size: 1,
++         } = step.op
++      {
++         let field = match regs[usize::from(base)] {
++            Val::Stack(base_slot) => base_slot.checked_add(offset).and_then(|at| at.checked_sub(slot)),
++            _ if ret_aliases & (1 << base) != 0 => Some(offset),
++            _ => None,
++         };
++         if let Some(field) = field.and_then(|off| usize::try_from(off).ok())
++            && field > 0
++            && field < size
++         {
++            let imm = if isa.is_zero(value) {
++               Some(0)
++            } else {
++               flow::imm_of(value, regs)
++            };
++            if imm != Some(0xFF) {
++               found.push((field, imm.is_some()));
++            }
++         }
++      }
++      let moved = match step.op {
++         Op::Move { dst, src } if ret_aliases & (1 << src) != 0 => Some(dst),
++         _ => None,
++      };
++      ret_aliases &= !step.writes;
++      if let Some(dst) = moved {
++         ret_aliases |= 1 << dst;
++      }
++   });
++   found
++}
++
++/// Verifies `Clickable::render_once` reads `field` from `self`, tests it
++/// against `0xFF`, and passes the byte (directly or through a stack options
++/// struct) into a hover tooltip helper.
++fn uses_tooltip_in_hover(ix: &Index<'_>, hover: &HoverUse<'_>, field: usize) -> bool {
++   let steps = hover.render_once.flat_steps();
++   uses_tooltip_in_steps(ix.isa, &steps, &hover.helpers, field)
++}
++
++#[derive(Clone, Default)]
++struct HoverState {
++   checked_ff: bool,
++   byte_regs:  u32,
++   word_regs:  u32,
++   slots:      BTreeSet<isize>,
++}
++
++impl HoverState {
++   fn reaches_hover(&self, isa: Isa, regs: &flow::Regs, args: &[Reg]) -> bool {
++      const MAX_STRUCT: isize = 0x100;
++      let _ = isa;
++      self.checked_ff
++         && args.iter().any(|&arg| {
++            self.byte_regs & (1 << arg) != 0
++               || matches!(
++                  regs[usize::from(arg)],
++                  Val::Stack(base)
++                     if self.slots.iter().any(|&slot| slot >= base && slot < base + MAX_STRUCT)
++               )
+          })
++   }
++
++   fn advance(&mut self, isa: Isa, step: &Step, regs: &flow::Regs) {
++      const MAX_SLOTS: usize = 16;
++      if let Op::Cmp {
++         reg,
++         value: 0xFF,
++      } = step.op
++         && self.byte_regs & (1 << reg) != 0
+       {
+-         *placements.entry(tooltip).or_default() |= matches!(value, Value::Imm(_));
++         self.checked_ff = true;
++      }
++      let mut add_byte = 0_u32;
++      let mut add_word = 0_u32;
++      match step.op {
++         Op::Store {
++            value: Value::Reg(v),
++            base,
++            offset,
++            size: 1,
++         } if self.byte_regs & (1 << v) != 0 => {
++            if let Val::Stack(b) = regs[usize::from(base)]
++               && self.slots.len() < MAX_SLOTS
++            {
++               self.slots.insert(b + offset);
++            }
++         },
++         Op::Store {
++            value: Value::Reg(v),
++            base,
++            offset,
++            ..
++         } if self.word_regs & (1 << v) != 0 => {
++            if let Val::Stack(b) = regs[usize::from(base)]
++               && self.slots.len() < MAX_SLOTS
++            {
++               self.slots.insert(b + offset);
++            }
++         },
++         Op::Load {
++            reg,
++            base,
++            offset,
++            size,
++         } => {
++            if let Val::Stack(b) = regs[usize::from(base)] {
++               let lo = b + offset;
++               let hi = lo + isize::from(size);
++               if self.slots.iter().any(|&slot| slot >= lo && slot < hi) {
++                  add_word |= 1 << reg;
++                  if size == 1 {
++                     add_byte |= 1 << reg;
++                  }
++               }
++            }
++         },
++         Op::Move { dst, src } => {
++            if self.byte_regs & (1 << src) != 0 {
++               add_byte |= 1 << dst;
++            }
++            if self.word_regs & (1 << src) != 0 {
++               add_word |= 1 << dst;
++            }
++         },
++         _ => {},
++      }
++      self.byte_regs = (self.byte_regs & !step.writes) | add_byte;
++      self.word_regs = (self.word_regs & !step.writes) | add_word;
++      if flow::calls(step) {
++         self.byte_regs &= !isa.caller_saved();
++         self.word_regs &= !isa.caller_saved();
+       }
+    }
+-   if placements.is_empty() {
+-      placements = setter_placements(ix, new, &unset);
++
++   fn merge(&mut self, other: &Self) -> bool {
++      const MAX_SLOTS: usize = 16;
++      let before = (self.checked_ff, self.byte_regs, self.word_regs, self.slots.len());
++      self.checked_ff |= other.checked_ff;
++      self.byte_regs |= other.byte_regs;
++      self.word_regs |= other.word_regs;
++      for &slot in &other.slots {
++         if self.slots.len() >= MAX_SLOTS {
++            break;
++         }
++         self.slots.insert(slot);
++      }
++      before != (self.checked_ff, self.byte_regs, self.word_regs, self.slots.len())
+    }
+-   // arm64 callers also set the byte before the placement this way, from a
+-   // flag they computed. Only the placement is ever set to a constant side.
+-   let constant = placements
++}
++
++fn uses_tooltip_in_steps(isa: Isa, steps: &[Step], helpers: &[usize], field: usize) -> bool {
++   let this_slot = usize::from(isa.arg(0) == Some(isa.sret()));
++   let Some(this_arg) = isa.arg(this_slot) else {
++      return false;
++   };
++   let mut this_at = Vec::with_capacity(steps.len());
++   flow::follow(isa, steps, this_arg, |_, holds| {
++      this_at.push((0..32_u8).fold(0_u32, |mask, reg| mask | (u32::from(holds(reg)) << reg)));
++   });
++   let mut regs_at = Vec::with_capacity(steps.len());
++   flow::walk(isa, steps, |_, _, regs| regs_at.push(*regs));
++   let addr_to_idx = steps
+       .iter()
+-      .filter_map(|(&tooltip, &constant)| constant.then_some(tooltip))
+-      .collect::<Vec<_>>();
+-   match (
+-      placements.keys().collect::<Vec<_>>().as_slice(),
+-      constant.as_slice(),
+-   ) {
+-      ([tooltip], _) => Ok(**tooltip),
+-      (_, [tooltip]) => Ok(*tooltip),
+-      _ => {
+-         Err(format!(
+-            "Clickable::new {:#x} callers' tooltip placements: {placements:x?}",
+-            new.start
+-         ))
+-      },
++      .enumerate()
++      .map(|(idx, step)| (step.at, idx))
++      .collect::<HashMap<_, _>>();
++   let args = (0..6).filter_map(|slot| isa.arg(slot)).collect::<Vec<_>>();
++   steps.iter().enumerate().any(|(start, step)| {
++      let Op::Load {
++         reg,
++         base,
++         offset,
++         size: 1,
++      } = step.op
++      else {
++         return false;
++      };
++      this_at[start] & (1 << base) != 0
++         && usize::try_from(offset).ok() == Some(field)
++         && trace_hover_load(isa, steps, &regs_at, &addr_to_idx, helpers, &args, start, reg)
++   })
++}
++
++#[expect(clippy::too_many_arguments, reason = "CFG trace over precomputed step tables")]
++fn trace_hover_load(
++   isa: Isa,
++   steps: &[Step],
++   regs_at: &[flow::Regs],
++   addr_to_idx: &HashMap<usize, usize>,
++   helpers: &[usize],
++   args: &[Reg],
++   start: usize,
++   loaded: Reg,
++) -> bool {
++   const MAX_POPS: usize = 4096;
++   let mut seen = HashMap::<usize, HoverState>::new();
++   let mut queue = VecDeque::new();
++   if start + 1 < steps.len() {
++      seen.insert(
++         start + 1,
++         HoverState {
++            byte_regs: 1 << loaded,
++            ..HoverState::default()
++         },
++      );
++      queue.push_back(start + 1);
+    }
++   let mut pops = 0;
++   while let Some(idx) = queue.pop_front() {
++      pops += 1;
++      if pops > MAX_POPS {
++         break;
++      }
++      let mut state = seen[&idx].clone();
++      let step = &steps[idx];
++      let regs = &regs_at[idx];
++      if let Op::Call(callee) = step.op
++         && helpers.contains(&callee)
++         && state.reaches_hover(isa, regs, args)
++      {
++         return true;
++      }
++      state.advance(isa, step, regs);
++      if state.byte_regs == 0 && state.word_regs == 0 && state.slots.is_empty() {
++         continue;
++      }
++      let mut enqueue = |next: usize| {
++         if seen.entry(next).or_default().merge(&state) {
++            queue.push_back(next);
++         }
++      };
++      match step.op {
++         Op::Jump(target) => {
++            if let Some(&next) = addr_to_idx.get(&target) {
++               enqueue(next);
++            }
++         },
++         Op::Branch(target) => {
++            if idx + 1 < steps.len() {
++               enqueue(idx + 1);
++            }
++            if let Some(&next) = addr_to_idx.get(&target) {
++               enqueue(next);
++            }
++         },
++         Op::Ret => {},
++         _ if flow::jumps_away(step) => {},
++         _ if idx + 1 < steps.len() => enqueue(idx + 1),
++         _ => {},
++      }
++   }
++   false
+ }
+ 
+ /// The placements `new`'s callers set through byte setters, which macOS x64
+@@ -388,129 +785,136 @@
+             && let Some(field) = setter(callee)
+          {
+             *placements.entry(field).or_default() |=
+-               matches!(regs[usize::from(byte)], Val::Imm(_));
++               matches!(regs[usize::from(byte)], Val::Imm(v) if v != 0xFF);
+          }
+       });
+    }
+    placements
+ }
+ 
+-/// `(calls, field, value)`: a copy as long as a byte field's offset, the field
+-/// stored right after, and the calls before them that built the value,
++/// `(calls, field, value)`: every copy as long as a byte field's offset, the
++/// field stored right after, and the calls before them that built the value,
+ /// nearest first. Windows arm64 2.0.101557 calls a builder method between
+ /// `new` and the copy.
+-fn placement(isa: Isa, func: &Func<'_>, simd: bool) -> Option<(Vec<usize>, usize, Value)> {
+-   let pairs = copy_regs(isa)?;
++fn placements(isa: Isa, func: &Func<'_>, simd: bool) -> Vec<(Vec<usize>, usize, Value)> {
++   let Some(pairs) = copy_regs(isa) else {
++      return Vec::new();
++   };
+    let steps = func.steps();
+-   steps.iter().enumerate().find_map(|(at, step)| {
+-      let Op::Imm { reg, value } = step.op else {
+-         return None;
+-      };
+-      let &(destination, _) = pairs.iter().find(|&&(_, length)| length == reg)?;
+-      let field = isize::try_from(value).ok().filter(|&field| field > 0x100)?;
+-      // arm64 copies to a value in the frame (`add x0, sp, #n`), so the byte
+-      // goes to `sp + n + field`.
+-      let (base, start) = match isa {
+-         Isa::Aarch64 => {
+-            steps[..at].iter().rev().take(4).find_map(|step| {
+-               match step.op {
+-                  Op::Offset { reg, base, offset } if reg == destination => {
+-                     Some((Some(base), offset))
+-                  },
+-                  _ => None,
+-               }
+-            })?
+-         },
+-         _ => (None, 0),
+-      };
+-      let byte = start.checked_add(field)?;
+-      // 101321's arm64 callers set the byte in the copy's source instead, and
+-      // further on, after copying the rest back.
+-      let (source, reach) = match isa {
+-         Isa::Aarch64 if simd => {
+-            let from = isa.arg(1)?;
+-            let source = steps[..at].iter().rev().take(4).find_map(|step| {
+-               match step.op {
+-                  Op::Offset { reg, base, offset } if reg == from => {
+-                     Some((base, offset.checked_add(field)?))
+-                  },
+-                  _ => None,
+-               }
+-            });
+-            (source, 32)
+-         },
+-         _ => (None, 8),
+-      };
+-      let (store, stored) =
+-         steps
+-            .iter()
+-            .enumerate()
+-            .skip(at + 1)
+-            .take(reach)
+-            .find_map(|(index, step)| {
+-               match step.op {
+-                  Op::Store {
+-                     value,
+-                     base: b,
+-                     offset,
+-                     size: 1,
+-                  } if (offset == byte && base.is_none_or(|base| base == b))
+-                     || source == Some((b, offset)) =>
+-                  {
+-                     Some((index, value))
+-                  },
+-                  _ => None,
+-               }
+-            })?;
+-      // arm64 stores a constant through a register it set just before, or
+-      // the zero register.
+-      let stored = match stored {
+-         _ if isa.is_zero(stored) => Value::Imm(0),
+-         Value::Reg(held) => {
+-            steps[at + 1..store]
++   steps
++      .iter()
++      .enumerate()
++      .filter_map(|(at, step)| {
++         let Op::Imm { reg, value } = step.op else {
++            return None;
++         };
++         let &(destination, _) = pairs.iter().find(|&&(_, length)| length == reg)?;
++         let field = isize::try_from(value).ok().filter(|&field| field > 0x100)?;
++         // arm64 copies to a value in the frame (`add x0, sp, #n`), so the byte
++         // goes to `sp + n + field`.
++         let (base, start) = match isa {
++            Isa::Aarch64 => {
++               steps[..at].iter().rev().take(4).find_map(|step| {
++                  match step.op {
++                     Op::Offset { reg, base, offset } if reg == destination => {
++                        Some((Some(base), offset))
++                     },
++                     _ => None,
++                  }
++               })?
++            },
++            _ => (None, 0),
++         };
++         let byte = start.checked_add(field)?;
++         // 101321's arm64 callers set the byte in the copy's source instead, and
++         // further on, after copying the rest back.
++         let (source, reach) = match isa {
++            Isa::Aarch64 if simd => {
++               let from = isa.arg(1)?;
++               let source = steps[..at].iter().rev().take(4).find_map(|step| {
++                  match step.op {
++                     Op::Offset { reg, base, offset } if reg == from => {
++                        Some((base, offset.checked_add(field)?))
++                     },
++                     _ => None,
++                  }
++               });
++               (source, 32)
++            },
++            _ => (None, 8),
++         };
++         let (store, stored) =
++            steps
+                .iter()
+-               .rev()
+-               .find_map(|step| {
++               .enumerate()
++               .skip(at + 1)
++               .take(reach)
++               .find_map(|(index, step)| {
+                   match step.op {
+-                     Op::Imm { reg, value } if reg == held => Some(Value::Imm(value)),
++                     Op::Store {
++                        value,
++                        base: b,
++                        offset,
++                        size: 1,
++                     } if (offset == byte && base.is_none_or(|base| base == b))
++                        || source == Some((b, offset)) =>
++                     {
++                        Some((index, value))
++                     },
+                      _ => None,
+                   }
+-               })
+-               .unwrap_or(stored)
+-         },
+-         Value::Imm(_) => stored,
+-      };
+-      // A `memcpy` copy is itself a call, which never builds the value.
+-      let copy = steps[at + 1..].iter().take(3).find_map(|step| {
+-         match step.op {
+-            Op::Call(callee) => Some(callee),
+-            _ => None,
+-         }
+-      });
+-      let calls = steps[..at]
+-         .iter()
+-         .rev()
+-         .take(12)
+-         .filter_map(|step| {
++               })?;
++         // arm64 stores a constant through a register it set just before, or
++         // the zero register.
++         let stored = match stored {
++            _ if isa.is_zero(stored) => Value::Imm(0),
++            Value::Reg(held) => {
++               steps[at + 1..store]
++                  .iter()
++                  .rev()
++                  .find_map(|step| {
++                     match step.op {
++                        Op::Imm { reg, value } if reg == held => Some(Value::Imm(value)),
++                        _ => None,
++                     }
++                  })
++                  .unwrap_or(stored)
++            },
++            Value::Imm(_) => stored,
++         };
++         // A `memcpy` copy is itself a call, which never builds the value.
++         let copy = steps[at + 1..].iter().take(3).find_map(|step| {
+             match step.op {
+-               Op::Call(callee) if Some(callee) != copy => Some(callee),
++               Op::Call(callee) => Some(callee),
+                _ => None,
+             }
+-         })
+-         .collect::<Vec<_>>();
+-      Some((calls, usize::try_from(field).ok()?, stored))
+-   })
++         });
++         let calls = steps[..at]
++            .iter()
++            .rev()
++            .take(12)
++            .filter_map(|step| {
++               match step.op {
++                  Op::Call(callee) if Some(callee) != copy => Some(callee),
++                  _ => None,
++               }
++            })
++            .collect::<Vec<_>>();
++         Some((calls, usize::try_from(field).ok()?, stored))
++      })
++      .collect()
+ }
+ 
+-/// The offsets `new` writes `0xFF` to, the `None` of a byte `Option` such as
+-/// the tooltip placement.
++/// The offsets `new` writes `0xFF` to in its return slot, the `None` of a byte
++/// `Option` such as the tooltip placement.
+ fn unset_bytes(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Vec<usize> {
+    let isa = ix.isa;
+-   let mut held = HashMap::new();
++   let steps = new.flat_steps();
++   let mut held = HashMap::<Reg, u64>::new();
+    // 101321's arm64 `new` stores eight of them from a constant in a `d`
+    // register.
+    let mut vectors = HashMap::new();
+-   let mut moved = HashMap::new();
++   let mut moved = HashMap::<Reg, isize>::new();
+    let mut unset = Vec::new();
+    let mut set = |offset: isize, value: u64, size: u8| {
+       unset.extend((0..usize::from(size)).filter_map(|byte| {
+@@ -518,11 +922,63 @@
+          (shifted & 0xFF == 0xFF).then(|| usize::try_from(offset).ok()?.checked_add(byte))?
+       }));
+    };
+-   for step in new.flat_steps() {
++   flow::follow(isa, &steps, isa.sret(), |step, holds| {
++      let base_off = |base: Reg| holds(base).then_some(0).or_else(|| moved.get(&base).copied());
+       match step.op {
+-         Op::Imm { reg, value } => {
+-            held.insert(reg, value);
++         Op::VecStore {
++            value,
++            base,
++            offset,
++            size: 8,
++         } if simd => {
++            if let Some(off) = base_off(base).and_then(|b| offset.checked_add(b))
++               && let Some(&value) = vectors.get(&value)
++            {
++               set(off, value, 8);
++            }
++         },
++         Op::Store {
++            value,
++            base,
++            offset,
++            size,
++         } => {
++            if let Some(off) = base_off(base).and_then(|b| offset.checked_add(b))
++               && let Some(value) = match value {
++                  Value::Imm(v) => Some(v),
++                  Value::Reg(reg) => held.get(&reg).copied(),
++               }
++            {
++               set(off, value, size);
++            }
+          },
++         _ => {},
++      }
++      let next_moved = match step.op {
++         // arm64 reaches unaligned fields through `add x9, x19, #n`.
++         Op::Offset { reg, base, offset } => {
++            base_off(base)
++               .and_then(|by| by.checked_add(offset))
++               .map(|total| (reg, total))
++         },
++         Op::Move { dst, src } => moved.get(&src).copied().map(|total| (dst, total)),
++         _ => None,
++      };
++      let next_imm = match step.op {
++         Op::Imm { reg, value } => Some((reg, value)),
++         Op::Move { dst, src } => held.get(&src).copied().map(|value| (dst, value)),
++         _ => None,
++      };
++      let clobber = step.writes | if flow::calls(step) { isa.caller_saved() } else { 0 };
++      held.retain(|&reg, _| clobber & (1_u32 << reg) == 0);
++      moved.retain(|&reg, _| clobber & (1_u32 << reg) == 0);
++      if let Some((reg, value)) = next_imm {
++         held.insert(reg, value);
++      }
++      if let Some((reg, total)) = next_moved {
++         moved.insert(reg, total);
++      }
++      match step.op {
+          Op::VecGlobal { reg, target, size } => {
+             let value = ix
+                .image
+@@ -542,45 +998,10 @@
+                vectors.remove(&reg);
+             }
+          },
+-         Op::VecStore {
+-            value,
+-            base,
+-            offset,
+-            size: 8,
+-         } if simd => {
+-            let Some(offset) = offset.checked_add(moved.get(&base).copied().unwrap_or(0)) else {
+-               continue;
+-            };
+-            if let Some(&value) = vectors.get(&value) {
+-               set(offset, value, 8);
+-            }
+-         },
+          Op::Other | Op::Call(_) => vectors.clear(),
+-         // arm64 reaches unaligned fields through `add x9, x19, #n`.
+-         Op::Offset { reg, base, offset } if base != isa.sp() => {
+-            moved.insert(reg, offset);
+-         },
+-         Op::Store {
+-            value,
+-            base,
+-            offset,
+-            size,
+-         } => {
+-            let Some(offset) = offset.checked_add(moved.get(&base).copied().unwrap_or(0)) else {
+-               continue;
+-            };
+-            let value = match value {
+-               Value::Imm(value) => Some(value),
+-               Value::Reg(reg) => held.get(&reg).copied(),
+-            };
+-            let Some(value) = value else {
+-               continue;
+-            };
+-            set(offset, value, size);
+-         },
+          _ => {},
+       }
+-   }
++   });
+    unset
+ }
+ 
+@@ -733,3 +1154,99 @@
+    }
+    pieces
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++   use crate::index::Native;
++
++   fn step(at: usize, op: Op, writes: u32) -> Step {
++      Step {
++         at,
++         len: 4,
++         op,
++         writes,
++         writeback: None,
++         native: Native::Thumb(0),
++      }
++   }
++
++   #[test]
++   fn direct_placements_tracks_stack_aliases_and_distinguishes_constants() {
++      let isa = Isa::X86_64 { win64: false };
++      let new_fn = 0x1000;
++      let sp = isa.sp();
++      let sret = isa.sret();
++      let rsi = 6;
++      let r12 = 12;
++      let steps = vec![
++         step(0x10, Op::Offset { reg: sret, base: sp, offset: 0x2f0 }, 1 << sret),
++         step(0x14, Op::Call(new_fn), 0),
++         step(0x18, Op::Offset { reg: rsi, base: sp, offset: 0x2f0 }, 1 << rsi),
++         // Constant 0 at +0x28c (placement), computed reg at +0x28b (not constant), 0xFF ignored.
++         step(0x1c, Op::Store { value: Value::Imm(0), base: rsi, offset: 0x28c, size: 1 }, 0),
++         step(0x20, Op::Store { value: Value::Reg(r12), base: rsi, offset: 0x28b, size: 1 }, 0),
++         step(0x24, Op::Store { value: Value::Imm(0xFF), base: rsi, offset: 0x28a, size: 1 }, 0),
++      ];
++      let found = direct_placements(isa, &steps, &[new_fn], 0x290);
++      assert_eq!(found, vec![(0x28c, true), (0x28b, false)]);
++   }
++
++   #[test]
++   fn hover_validation_accepts_tooltip_slot_and_rejects_interactivity_bool() {
++      let isa = Isa::X86_64 { win64: false };
++      let hover = 0x2000;
++      let interactivity = 0x3000;
++      let sp = isa.sp();
++      let this = isa.arg(1).unwrap();
++      let r14 = 14;
++      let rbx = 3;
++      let rax = 0;
++      let rdx = isa.arg(2).unwrap();
++      let steps = vec![
++         step(0x100, Op::Move { dst: r14, src: this }, 1 << r14),
++         // +0x28b: checked against 0xFF, then written to interactivity()+0x163 (non-stack).
++         step(0x104, Op::Load { reg: rbx, base: r14, offset: 0x28b, size: 1 }, 1 << rbx),
++         step(0x108, Op::Cmp { reg: rbx, value: 0xFF }, 0),
++         step(0x10c, Op::Branch(0x118), 0),
++         step(0x110, Op::Call(interactivity), 0),
++         step(0x114, Op::Store { value: Value::Reg(rbx), base: rax, offset: 0x163, size: 1 }, 0),
++         // +0x28c: checked against 0xFF, jumps forward to store in stack, then backward to copy & hover.
++         step(0x118, Op::Load { reg: rbx, base: r14, offset: 0x28c, size: 1 }, 1 << rbx),
++         step(0x11c, Op::Cmp { reg: rbx, value: 0xFF }, 0),
++         step(0x120, Op::Branch(0x140), 0),
++         step(0x124, Op::Jump(0x144), 0),
++         // Lower-address hover call block (reached via backward branch from 0x148).
++         step(0x128, Op::Load { reg: rax, base: sp, offset: 0x3f8, size: 8 }, 1 << rax),
++         step(0x12c, Op::Store { value: Value::Reg(rax), base: sp, offset: 0x170, size: 8 }, 0),
++         step(0x130, Op::Offset { reg: rdx, base: sp, offset: 0x120 }, 1 << rdx),
++         step(0x134, Op::Call(hover), 0),
++         step(0x138, Op::Ret, 0),
++         // None branch.
++         step(0x140, Op::Ret, 0),
++         // Higher-address Some block storing placement byte then branching back.
++         step(0x144, Op::Store { value: Value::Reg(rbx), base: sp, offset: 0x3fa, size: 1 }, 0),
++         step(0x148, Op::Branch(0x128), 0),
++         step(0x14c, Op::Ret, 0),
++      ];
++      assert!(uses_tooltip_in_steps(isa, &steps, &[hover], 0x28c));
++      assert!(!uses_tooltip_in_steps(isa, &steps, &[hover], 0x28b));
++   }
++
++   #[test]
++   fn select_tooltip_rejects_computed_and_ambiguous_fields() {
++      let computed_only = BTreeMap::from([(0x28b, false)]);
++      assert_eq!(select_tooltip(&computed_only, |_| true), Err(vec![]));
++
++      let ambiguous = BTreeMap::from([(0x28b, true), (0x28c, true)]);
++      assert_eq!(
++         select_tooltip(&ambiguous, |_| true),
++         Err(vec![0x28b, 0x28c])
++      );
++      assert_eq!(select_tooltip(&ambiguous, |field| field == 0x28c), Ok(0x28c));
++
++      let mixed = BTreeMap::from([(0x28b, false), (0x28c, true)]);
++      assert_eq!(select_tooltip(&mixed, |_| true), Ok(0x28c));
++      assert_eq!(select_tooltip(&mixed, |_| false), Err(vec![]));
++   }
++}
+--- a/crates/sigs/src/locate/gpui.rs
++++ b/crates/sigs/src/locate/gpui.rs
+@@ -1245,7 +1245,7 @@
+    })
+ }
+ 
+-pub(super) fn current_view(ix: &Index<'_>) -> Found<usize> {
++pub(crate) fn current_view(ix: &Index<'_>) -> Found<usize> {
+    let frame = ix.func(super::modal::animation_frame(ix)?)?;
+    current_view_in(ix, &frame.calls()).map(|(func, ..)| func)
+ }
+@@ -1401,7 +1401,7 @@
+ }
+ 
+ /// [`composer_window`] for any render taking the composer's arguments.
+-pub(super) fn render_window(ix: &Index<'_>, render: usize, current_view: usize) -> Found<usize> {
++pub(crate) fn render_window(ix: &Index<'_>, render: usize, current_view: usize) -> Found<usize> {
+    let render = ix.func(render)?;
+    let receiver = ix.isa.arg(0).ok_or("composer window ABI")?;
+    let second = ix.isa.arg(1).ok_or("composer window ABI")?;
+--- a/crates/sigs/src/locate/gpui/composer_input.rs
++++ b/crates/sigs/src/locate/gpui/composer_input.rs
+@@ -64,10 +64,9 @@
+    /// Window's `Rc<Cell<bool>>` observing OS window activation.
+    pub active: usize,
+    pub insert: Insert,
+-   /// The render drawing the message box when the button row's render no
+-   /// longer does (2.0.101321), taking the same pane, channel, Window and
+-   /// Context.
+-   pub field:  Option<usize>,
++   /// The main composer render drawing `composer-field`, taking pane, channel,
++   /// one more argument, Window and Context.
++   pub field:  usize,
+ }
+ 
+ /// How the runtime inserts text into the editor.
+@@ -671,12 +670,11 @@
+       render_window(ix, render.start, view).is_ok_and(|slot| slot == 3)
+          && draws_editor(ix, render, editor)
+    };
+-   let bar = ix.func(crate::locate::composer::composer_buttons(ix)?)?;
+-   let field = if draws(&bar) {
+-      None
+-   } else {
+-      Some(ix.literal(b"composer-field").filter(draws).one("message box render")?.start)
+-   };
++   let field = ix
++      .literal(b"composer-field")
++      .filter(draws)
++      .one("message box render")?
++      .start;
+    let wrappers = borrowed_inserts(ix, update_entity, insert_text)?;
+    let insert = if wrappers.is_empty() {
+       update_insert(ix, update_entity, insert_text)?
+--- a/crates/plugin-harness/src/probe.rs
++++ b/crates/plugin-harness/src/probe.rs
+@@ -396,7 +396,7 @@
+       slot:   "composer-actions",
+       hook:   "composer_buttons",
+       prefix: "sunbird-composer-",
+-      anchor: "emoji-tooltip",
++      anchor: "composer-area",
+    },
+    Place {
+       slot:   "header-actions",

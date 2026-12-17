@@ -1,5 +1,5 @@
 // @description Adds a toggle to automatically spoiler everything you send
-// @version 1.2.2
+// @version 1.2.3
 // @author cmdr-chara
 // @permissions messages discord-write
 
@@ -11,10 +11,17 @@ const TINT_ON = 0xff5865f2;
 const stored = phoenix.storage.get<boolean>(KEY);
 let on = typeof stored === "boolean" ? stored : false;
 
+const buttonText = () => ({
+  label: on ? "Spoiler mode (on)" : "Spoiler mode (off)",
+  tooltip: on
+    ? "Spoiler Mode is on. Click to stop adding spoilers."
+    : "Spoiler Mode is off. Click to mark messages as spoilers.",
+});
+
 const syncButton = () => {
   button.update({
     icon: ICON,
-    label: on ? "Spoiler mode (on)" : "Spoiler mode (off)",
+    ...buttonText(),
     tint: on ? TINT_ON : null,
   });
 };
@@ -49,7 +56,7 @@ const wrapText = (text: string): string | undefined => {
 
 const button = phoenix.ui.addComposerButton({
   icon: ICON,
-  label: on ? "Spoiler mode (on)" : "Spoiler mode (off)",
+  ...buttonText(),
   tint: on ? TINT_ON : undefined,
   onPress() {
     on = !on;

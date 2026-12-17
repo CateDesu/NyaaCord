@@ -1261,29 +1261,39 @@ declare namespace Phoenix {
 
   interface ButtonOptions {
     icon: Icon;
-    /// Accessible label, also shown as the hover tooltip on desktop when `tooltip` is omitted.
+    /// Accessible label, also shown as the hover tooltip on desktop.
     label: string;
-    /// Optional hover tooltip text on desktop; defaults to `label`.
-    tooltip?: string;
     /// Optional 32-bit ARGB icon tint.
     tint?: number;
     priority?: number;
     onPress(ctx: UiContext): void;
   }
 
+  interface ComposerButtonOptions extends ButtonOptions {
+    /// Optional hover tooltip text on desktop; defaults to `label`.
+    tooltip?: string;
+    /// Accepted for compatibility; desktop groups plugin buttons left of GIF.
+    placement?: "start";
+  }
+
   interface ButtonPatch {
     icon?: Icon;
     label?: string;
-    /// Optional hover tooltip override on desktop; pass `null` to fall back to `label`.
-    tooltip?: string | null;
     /// 32-bit ARGB icon tint; pass `null` to reset to the default color.
     tint?: number | null;
   }
 
-  interface ButtonRemover {
-    (): void;
-    update(patch: ButtonPatch): void;
+  interface ComposerButtonPatch extends ButtonPatch {
+    /// Optional hover tooltip override on desktop; pass `null` to fall back to `label`.
+    tooltip?: string | null;
   }
+
+  interface ButtonRemover<P extends ButtonPatch = ButtonPatch> {
+    (): void;
+    update(patch: P): void;
+  }
+
+  type ComposerButtonRemover = ButtonRemover<ComposerButtonPatch>;
 
   interface PageButton {
     label: string;
@@ -1324,7 +1334,7 @@ declare namespace Phoenix {
     /// In the chat header, left of search.
     addHeaderButton(options: ButtonOptions): ButtonRemover;
     /// Desktop groups all plugin buttons left of GIF. Older plugins can still pass `placement: "start"`.
-    addComposerButton(options: ButtonOptions & { placement?: "start" }): ButtonRemover;
+    addComposerButton(options: ComposerButtonOptions): ComposerButtonRemover;
     /// A line under each message's content, or after its timestamp with `placement: "header"`.
     /// It runs once per message and place, and the result is kept until `update`.
     addMessageAccessory(options: {
