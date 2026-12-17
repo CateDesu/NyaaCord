@@ -4,7 +4,9 @@ import { stripTypeScriptTypes } from "node:module";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 
-const source = stripTypeScriptTypes(readFileSync(new URL("./index.ts", import.meta.url), "utf8"));
+const source = process.env.NYAACORD_TEST_BUNDLE
+  ? JSON.parse(readFileSync(process.env.NYAACORD_TEST_BUNDLE, "utf8"))["spoiler-mode"]
+  : stripTypeScriptTypes(readFileSync(new URL("./index.ts", import.meta.url), "utf8"));
 
 test("composer toggles agree with saved settings after reload", () => {
   const storage = new Map();
@@ -14,7 +16,10 @@ test("composer toggles agree with saved settings after reload", () => {
     const phoenix = {
       storage,
       settings: { define() { return saved; } },
-      ui: { addComposerButton(options) { button = options; return { update() {} }; }, toast() {} },
+      ui: { addComposerButton(options) {
+        button = options;
+        return { update(patch) { Object.assign(button, patch); } };
+      }, toast() {} },
       messages: { onSend(callback) { send = callback; } },
       discord: { onRequest() {} },
     };
@@ -23,10 +28,14 @@ test("composer toggles agree with saved settings after reload", () => {
   }
   const plugin = load();
   assert.equal(plugin.send("fixture"), "||fixture||");
+  assert.match(plugin.button.tooltip, /Spoiler Mode is on/);
   plugin.button.onPress();
+  assert.match(plugin.button.tooltip, /Spoiler Mode is off/);
   assert.equal(plugin.send("fixture"), undefined);
   assert.equal(saved.enabled, false);
-  assert.equal(load().send("fixture"), undefined);
+  const reloaded = load();
+  assert.equal(reloaded.send("fixture"), undefined);
+  assert.match(reloaded.button.tooltip, /Spoiler Mode is off/);
 });
 
 test("legacy storage migrates and non-boolean storage falls back cleanly", () => {
