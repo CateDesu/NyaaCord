@@ -201,11 +201,11 @@
 +   let (_, release) = check()?;
 +   let update = release.map(|release| Update {
 +      loader: Some(release.version),
-+      loader_crcs: Default::default(),
++      loader_crcs: std::collections::BTreeMap::new(),
 +      plugins: Vec::new(),
-+      plugin_crcs: Default::default(),
-+      wasm: Default::default(),
-+      origins: Default::default(),
++      plugin_crcs: std::collections::BTreeMap::new(),
++      wasm: std::collections::BTreeSet::new(),
++      origins: std::collections::BTreeMap::new(),
 +   });
 +   FOUND
 +      .lock()
@@ -248,16 +248,17 @@
 +}
 --- a/crates/runtime-desktop/src/config.rs
 +++ b/crates/runtime-desktop/src/config.rs
-@@ -27,7 +27,7 @@
+@@ -26,9 +26,6 @@
+    pub start_minimized:    bool,
     /// The launcher downloads a newer loader before each start.
     pub auto_update:        bool,
-    /// The loader rewrites `build_expiry`'s state so the build never reads
+-   /// The loader rewrites `build_expiry`'s state so the build never reads
 -   /// as expired. On by default; an alpha install outlives its build stamp.
-+   /// as expired.
-    pub patch_build_expiry: bool,
+-   pub patch_build_expiry: bool,
     /// Unlocks unsupported developer tools (like installing any Discord build
     /// from manifests on Windows) and marks `/debug` reports accordingly.
-@@ -40,11 +40,11 @@
+    pub developer_mode:     bool,
+@@ -40,11 +37,10 @@
  impl Default for LauncherConfig {
     fn default() -> Self {
        Self {
@@ -267,11 +268,53 @@
           start_minimized:    false,
           auto_update:        true,
 -         patch_build_expiry: true,
-+         patch_build_expiry: false,
           developer_mode:     false,
           channel:            Channel::Stable,
        }
-@@ -196,7 +196,7 @@
+@@ -74,7 +70,6 @@
+             "auto_start" => config.auto_start = value,
+             "start_minimized" => config.start_minimized = value,
+             "auto_update" => config.auto_update = value,
+-            "patch_build_expiry" => config.patch_build_expiry = value,
+             "developer_mode" => config.developer_mode = value,
+             _ => {},
+          }
+@@ -85,12 +80,11 @@
+    #[must_use]
+    pub fn render(self) -> String {
+       let mut text = format!(
+-         "onboarded={}\nauto_start={}\nstart_minimized={}\nauto_update={}\npatch_build_expiry={}\ndeveloper_mode={}\n",
++         "onboarded={}\nauto_start={}\nstart_minimized={}\nauto_update={}\ndeveloper_mode={}\n",
+          self.onboarded,
+          self.auto_start,
+          self.start_minimized,
+          self.auto_update,
+-         self.patch_build_expiry,
+          self.developer_mode
+       );
+       text.push_str("channel=");
+@@ -112,20 +106,6 @@
+    phoenix_runtime::state().map(|state| state.home.join("launcher.conf"))
+ }
+ 
+-/// The config in `home`, for the startup paths that run before the runtime's
+-/// state exists: the defaults when no config exists yet, `None` when one
+-/// exists but cannot be read.
+-#[must_use]
+-pub fn read(home: &std::path::Path) -> Option<LauncherConfig> {
+-   match std::fs::read_to_string(home.join("launcher.conf")) {
+-      Ok(text) => Some(LauncherConfig::parse(&text)),
+-      Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+-         Some(LauncherConfig::default())
+-      },
+-      Err(_) => None,
+-   }
+-}
+-
+ /// The file as last read or written, since the settings page reads it every
+ /// frame.
+ static CURRENT: Mutex<Option<LauncherConfig>> = Mutex::new(None);
+@@ -196,7 +176,7 @@
  pub fn save_or_report() {
     if let Err(err) = save() {
        log::warn!("launcher.conf: {err}");
@@ -280,9 +323,11 @@
     }
  }
  
-@@ -212,11 +212,11 @@
+@@ -211,12 +191,12 @@
+    fn missing_file_means_defaults() {
        assert_eq!(LauncherConfig::parse(""), LauncherConfig::default());
        let defaults = LauncherConfig::default();
++      assert_eq!(LauncherConfig::parse("patch_build_expiry=false"), defaults);
        assert!(
 -         !defaults.onboarded
 +         defaults.onboarded
@@ -290,10 +335,17 @@
              && !defaults.start_minimized
              && defaults.auto_update
 -            && defaults.patch_build_expiry
-+            && !defaults.patch_build_expiry
              && !defaults.developer_mode
              && defaults.channel == Channel::Stable
        );
+@@ -229,7 +209,6 @@
+          auto_start:         false,
+          start_minimized:    true,
+          auto_update:        false,
+-         patch_build_expiry: false,
+          developer_mode:     true,
+          channel:            Channel::Prerelease,
+       };
 --- a/crates/runtime-desktop/src/recovery.rs
 +++ b/crates/runtime-desktop/src/recovery.rs
 @@ -31,7 +31,7 @@
@@ -936,7 +988,17 @@
  }
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -531,7 +531,7 @@
+@@ -488,8 +488,7 @@
+    div_push_any:     Option<DivPushAnyFn>,
+    str_into_any:     Option<StrIntoAnyFn>,
+    text_block:       TextBlockFn,
+-   switch_new:       SwitchNewFn,
+-   switch_into_div:  SwitchIntoDivFn,
++   switch_fns:       Option<(SwitchNewFn, SwitchIntoDivFn)>,
+    button_new:       ButtonNewFn,
+    action_row:       ActionRowFn,
+    alloc_or_oom:     AllocOrOomFn,
+@@ -531,7 +530,7 @@
  
     pub(crate) const fn title(self) -> &'static str {
        match self {
@@ -945,7 +1007,7 @@
           Self::Plugins => "Plugins",
           Self::Themes => "Themes",
           Self::Catalog => "Plugin Catalog",
-@@ -593,7 +593,7 @@
+@@ -593,7 +592,7 @@
  
  /// The release this build belongs to. `update::VERSION` is the build stamp
  /// the site compares, which reads as noise in the header.
@@ -954,7 +1016,7 @@
  
  /// Whether the catalog lists the plugins that are already installed.
  #[derive(Clone, Copy, PartialEq, Eq)]
-@@ -753,7 +753,7 @@
+@@ -753,7 +752,7 @@
              } else {
                 crate::config::update(|config| config.developer_mode = false);
                 std::thread::spawn(crate::config::save_or_report);
@@ -963,7 +1025,7 @@
              }
              crate::settings::refresh();
           },
-@@ -838,13 +838,10 @@
+@@ -838,13 +837,10 @@
  /// Runs a pressed button's or element's action. `window` and `app` are the
  /// live GPUI handles from the callback; actions that do not open a page or
  /// touch GPUI pass null for both.
@@ -978,7 +1040,7 @@
           Action::SetFilter(filter) => {
              let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
              ui.filter = filter;
-@@ -875,7 +872,7 @@
+@@ -875,7 +871,7 @@
           Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
           Action::JoinServer => {
              if let Err(err) = phoenix_ui_desktop::open_url(general::SERVER_INVITE) {
@@ -987,7 +1049,7 @@
              }
           },
           Action::ChannelStep(ChannelStep::Download) => crate::channel_gate::download(),
-@@ -896,7 +893,7 @@
+@@ -896,7 +892,7 @@
           Action::AddRepository => open_add_repository(),
           Action::RemoveRepository(url) => {
              if let Err(err) = phoenix_runtime::repos::remove(&url) {
@@ -996,7 +1058,7 @@
                 phoenix_ui_desktop::toast(&format!("Could not remove repository: {err}"));
              }
           },
-@@ -907,9 +904,7 @@
+@@ -907,9 +903,7 @@
              };
              crate::modal::open_code_editor(name, source);
           },
@@ -1007,7 +1069,7 @@
           Action::InstallFromFile => {
              std::thread::spawn(|| {
                 let Some((file_name, bytes)) = phoenix_ui_desktop::pick_plugin_file() else {
-@@ -917,22 +912,18 @@
+@@ -917,22 +911,18 @@
                 };
                 match phoenix_runtime::install_file(&file_name, bytes) {
                    Ok(installed) => {
@@ -1033,7 +1095,7 @@
           Action::ImportThemeFile => themes::import_file(),
           Action::ImportThemeUrl => themes::import_url(),
           Action::DeleteTheme(file) => themes::confirm_delete(file),
-@@ -962,7 +953,7 @@
+@@ -962,7 +952,7 @@
                 phoenix_ui_desktop::toast(&format!("Added repository {label}"));
              },
              Err(err) => {
@@ -1042,7 +1104,7 @@
                 phoenix_ui_desktop::toast(&format!("Could not add repository: {err}"));
              },
           }
-@@ -986,11 +977,11 @@
+@@ -986,11 +976,11 @@
  ) {
     match result {
        Ok(installed) => {
@@ -1056,7 +1118,283 @@
           phoenix_ui_desktop::toast(&format!("Install failed: {err}"));
        },
     }
-@@ -1941,11 +1932,6 @@
+@@ -1001,8 +991,22 @@
+    SYMBOLS.get().is_some()
+ }
+ 
++fn wrap_switch_builders(
++   sw: phoenix_sigs::locate::gpui::SwitchBuilders,
++) -> Result<phoenix_sigs::locate::gpui::SwitchBuilders, &'static str> {
++   Ok(phoenix_sigs::locate::gpui::SwitchBuilders {
++      switch_new: sret_wrap(sw.switch_new)?,
++      switch_into_div: sret_wrap(sw.switch_into_div)?,
++      ..sw
++   })
++}
++
+ /// Resolves Discord's native GPUI / Mana widget builders from unique string
+ /// anchors. Safe to call from `DllMain` (`prepare()`).
++#[expect(
++   clippy::too_many_lines,
++   reason = "locates and wraps each GPUI builder symbol"
++)]
+ pub fn locate(ix: &crate::located::LazyIndex<'_>) -> bool {
+    if SYMBOLS.get().is_some() {
+       return true;
+@@ -1020,8 +1024,7 @@
+          div_into_any: sret_wrap(gpui.div_into_any)?,
+          str_into_any: gpui.str_into_any.map(sret_wrap).transpose()?,
+          text_block: sret_wrap(gpui.text_block)?,
+-         switch_new: sret_wrap(gpui.switch_new)?,
+-         switch_into_div: sret_wrap(gpui.switch_into_div)?,
++         switch: gpui.switch.map(wrap_switch_builders).transpose()?,
+          button_new: sret_wrap(gpui.button_new)?,
+          action_row: sret_wrap(gpui.action_row)?,
+          ..gpui
+@@ -1057,8 +1060,7 @@
+          div_push_any,
+          str_into_any,
+          text_block,
+-         switch_new,
+-         switch_into_div,
++         switch,
+          button_new,
+          action_row,
+          alloc_or_oom,
+@@ -1092,8 +1094,12 @@
+          str_into_any:     str_into_any
+             .map(|addr| std::mem::transmute::<usize, StrIntoAnyFn>(addr)),
+          text_block:       std::mem::transmute::<usize, TextBlockFn>(text_block),
+-         switch_new:       std::mem::transmute::<usize, SwitchNewFn>(switch_new),
+-         switch_into_div:  std::mem::transmute::<usize, SwitchIntoDivFn>(switch_into_div),
++         switch_fns:       switch.map(|sw| {
++            (
++               std::mem::transmute::<usize, SwitchNewFn>(sw.switch_new),
++               std::mem::transmute::<usize, SwitchIntoDivFn>(sw.switch_into_div),
++            )
++         }),
+          button_new:       std::mem::transmute::<usize, ButtonNewFn>(button_new),
+          action_row:       std::mem::transmute::<usize, ActionRowFn>(action_row),
+          alloc_or_oom:     std::mem::transmute::<usize, AllocOrOomFn>(alloc_or_oom),
+@@ -1103,9 +1109,10 @@
+       }
+    };
+    let _ = SYMBOLS.set(symbols);
++   let switch_addr = switch.map(|sw| sw.switch_new);
+    log::info!(
+       "desktop gpui: resolved native Mana builders (div={div_new:#x}, style={div_style_mut:#x}, \
+-       switch={switch_new:#x}, button={button_new:#x}, row={action_row:#x}, \
++       switch={switch_addr:#x?}, button={button_new:#x}, row={action_row:#x}, \
+        push_any={div_push_any:#x?}, str_any={str_into_any:#x?})"
+    );
+    log::info!("desktop gpui: {found_layout:x?}");
+@@ -1445,7 +1452,7 @@
+       checked: bool,
+       action: Action,
+    ) -> RawDiv {
+-      let rc_ptr = rc_u64(self.sym, register_action(action));
++      let action_id = register_action(action);
+       new_switch(
+          self.sym,
+          id,
+@@ -1453,7 +1460,7 @@
+          description,
+          checked,
+          &raw const SWITCH_FN_VTBL,
+-         rc_ptr,
++         action_id,
+       )
+    }
+ 
+@@ -1848,7 +1855,6 @@
+    action_id: u64,
+ ) -> Option<RawDiv> {
+    let sym = SYMBOLS.get()?;
+-   let rc_ptr = alloc_rc_u64(action_id)?;
+    Some(new_switch(
+       sym,
+       id,
+@@ -1856,27 +1862,164 @@
+       description,
+       checked,
+       vtbl,
+-      rc_ptr,
++      action_id,
+    ))
+ }
+ 
++static FALLBACK_SWITCH_VTBL: RcFnVtbl = RcFnVtbl::zst(fallback_switch_press as *const c_void);
++
++unsafe fn fallback_switch_press(
++   data: *const u8,
++   _event: *mut u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   app: *mut u8,
++) {
++   let _ = std::panic::catch_unwind(|| {
++      if phase != crate::modal::PHASE_BUBBLE || !crate::modal::hovered(hitbox, window) {
++         return;
++      }
++      // SAFETY: GPUI passes the live `&mut App` to mouse-down listeners.
++      let _ = unsafe { crate::modal::stop_propagation(app) };
++      let key = data.addr();
++      let Some(id) = (key >> 2).checked_sub(1) else { return };
++      let id = id as u64;
++      let checked = u8::from(key & 1 != 0);
++      let callback = if key & 2 == 0 {
++         switch_callback
++      } else {
++         crate::modal::modal_switch_callback
++      };
++      // SAFETY: both callbacks read the action id synchronously.
++      unsafe { callback(&raw const id, checked, window.cast_mut(), app.cast()) };
++   });
++}
++
++/// Native GPUI toggle-pill row used on builds where Discord replaced Mana's
++/// standalone `Switch` component with `SwitchIndicator`.
++fn fallback_switch_row(
++   sym: &'static GpuiSymbols,
++   label: &str,
++   description: Option<&str>,
++   checked: bool,
++   vtbl: *const RcFnVtbl,
++   action_id: u64,
++) -> RawDiv {
++   const ALIGN_CENTER: u8 = 4;
++   const JUSTIFY_BETWEEN: u8 = 7;
++   const JUSTIFY_END: u8 = 2;
++   const JUSTIFY_START: u8 = 1;
++   const SEMIBOLD: f32 = 500.0;
++
++   let b = Builder::new(sym);
++   let pal = crate::mana_theme::sunbird_palette();
++   let text_color = crate::mana_theme::color_to_hsla(pal.text, None);
++   let muted_color = crate::mana_theme::color_to_hsla(pal.text_muted, None);
++   let track_bg = if checked {
++      crate::mana_theme::color_to_hsla(pal.accent, None)
++   } else {
++      crate::mana_theme::color_to_hsla(pal.bg_surface, None)
++   };
++   let border_color = crate::mana_theme::color_to_hsla(pal.border, None);
++   let thumb_color = argb_to_hsla(0xFFFF_FFFF);
++
++   let mut text_col = b.v_stack(2.0);
++   b.style_div(&mut text_col, |s| {
++      if let Some(grow) = s.at.flex_grow {
++         s.float(grow, 1.0);
++      }
++      s.float(s.at.flex_shrink, 1.0);
++   });
++   if !label.is_empty()
++      && let Some(title) = b.text_line_sized(
++         label,
++         text_color,
++         gpui_px(14.0),
++         gpui_px(20.0),
++         Some(SEMIBOLD),
++      )
++   {
++      text_col = b.push_div(text_col, title);
++   }
++   if let Some(desc) = description
++      && !desc.is_empty()
++      && let Some(sub) = b.text_line_sized(desc, muted_color, gpui_px(12.0), gpui_px(16.0), None)
++   {
++      text_col = b.push_div(text_col, sub);
++   }
++
++   let mut thumb = b.raw_div();
++   b.style_div(&mut thumb, |s| {
++      s.length(s.at.size[0], gpui_px(18.0));
++      s.length(s.at.size[1], gpui_px(18.0));
++      s.lengths(&s.at.corner_radii, gpui_px(9.0));
++      s.solid_background(thumb_color);
++   });
++
++   let mut track = b.h_row_gap(gpui_px(0.0), false);
++   b.style_div(&mut track, |s| {
++      s.length(s.at.size[0], gpui_px(40.0));
++      s.length(s.at.size[1], gpui_px(24.0));
++      s.float(s.at.flex_shrink, 0.0);
++      s.lengths(&s.at.padding, gpui_px(3.0));
++      s.lengths(&s.at.corner_radii, gpui_px(12.0));
++      s.set(s.at.align_items, ALIGN_CENTER);
++      s.set(
++         s.at.justify_content,
++         if checked { JUSTIFY_END } else { JUSTIFY_START },
++      );
++      s.solid_background(track_bg);
++      if !checked {
++         s.lengths(&s.at.border_widths, gpui_px(1.0));
++         s.hsla(s.at.border_color, border_color);
++      }
++      s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
++   });
++   track = b.push_div(track, thumb);
++
++   let mut row = b.h_row_gap(gpui_px(12.0), false);
++   b.style_div(&mut row, |s| {
++      s.set(s.at.align_items, ALIGN_CENTER);
++      s.set(s.at.justify_content, JUSTIFY_BETWEEN);
++      s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
++   });
++   if !label.is_empty() || description.is_some_and(|d| !d.is_empty()) {
++      row = b.push_div(row, text_col);
++   }
++   row = b.push_div(row, track);
++   // The zero-sized listener carries a one-based row index and two flags.
++   let modal = !ptr::eq(vtbl, &raw const SWITCH_FN_VTBL);
++   let Ok(key) = usize::try_from(action_id) else { return row };
++   if key >= usize::MAX >> 2 {
++      return row;
++   }
++   let key = ((key + 1) << 2) | (usize::from(modal) << 1) | usize::from(!checked);
++   let data = ptr::without_provenance_mut::<u8>(key);
++   crate::modal::listen_mouse_down(&mut row, data, &FALLBACK_SWITCH_VTBL);
++   row
++}
++
+ /// A native Mana `Switch` in its `Div`, with our `Rc<dyn Fn(bool)>`
+-/// `on_change`.
++/// `on_change`, or a GPUI toggle pill when `Switch` was replaced.
+ fn new_switch(
+-   sym: &GpuiSymbols,
++   sym: &'static GpuiSymbols,
+    id: &str,
+    label: &str,
+    description: Option<&str>,
+    checked: bool,
+    vtbl: *const RcFnVtbl,
+-   rc_ptr: *mut RcInner,
++   action_id: u64,
+ ) -> RawDiv {
+-   let at = &sym.layout.switch;
++   let (Some((switch_new, switch_into_div)), Some(at)) = (sym.switch_fns, sym.layout.switch) else {
++      return fallback_switch_row(sym, label, description, checked, vtbl, action_id);
++   };
++   let rc_ptr = rc_u64(sym, action_id);
+    let id_static = intern(id);
+    let mut sw = RawSwitch::zeroed();
+    // SAFETY: creates a native Mana `Switch` in a buffer that fits it.
+    unsafe {
+-      (sym.switch_new)(
++      switch_new(
+          &raw mut sw,
+          id_static.as_ptr(),
+          id_static.len(),
+@@ -1896,7 +2039,7 @@
+ 
+    let mut out = RawDiv::zeroed();
+    // SAFETY: moves the `Switch` into its `Div`.
+-   unsafe { (sym.switch_into_div)(&raw mut out, &raw mut sw) };
++   unsafe { switch_into_div(&raw mut out, &raw mut sw) };
+    out
+ }
+ 
+@@ -1941,11 +2084,6 @@
     out
  }
  
@@ -1068,7 +1406,7 @@
  /// An SVG registered at `path`, `size` square (a [`gpui_px`] or
  /// [`gpui_rems`] length) in `color`, or `None` where SVGs cannot be drawn.
  pub fn svg_any(path: &'static str, size: u64, color: [f32; 4]) -> Option<RawAnyElement> {
-@@ -2321,7 +2307,7 @@
+@@ -2321,7 +2459,7 @@
     let found = match located {
        Ok(found) => found,
        Err(err) => {
@@ -1077,7 +1415,7 @@
           return;
        },
     };
-@@ -2936,6 +2922,12 @@
+@@ -2936,6 +3074,12 @@
     use super::matches_query;
  
     #[test]
@@ -1324,6 +1662,27 @@
        name:     "favorite media",
        families: DESKTOP,
        run:      |ix| {
+@@ -2112,13 +2120,13 @@
+ /// GPUI's Windows restart script.
+ #[cfg(desktop_locators)]
+ pub const WINDOWS_RESTART_SCRIPT: &str = r#"
+-            $pidToWaitFor = $env:ZED_RESTART_PID
+-            $exePath = $env:ZED_RESTART_EXECUTABLE
+-            $argumentList = $env:ZED_RESTART_ARGUMENTS
+-
+-            [Environment]::SetEnvironmentVariable("ZED_RESTART_PID", $null)
+-            [Environment]::SetEnvironmentVariable("ZED_RESTART_EXECUTABLE", $null)
+-            [Environment]::SetEnvironmentVariable("ZED_RESTART_ARGUMENTS", $null)
++            $pidToWaitFor = $env:GPUI_RESTART_PID
++            $exePath = $env:GPUI_RESTART_EXECUTABLE
++            $argumentList = $env:GPUI_RESTART_ARGUMENTS
++
++            [Environment]::SetEnvironmentVariable("GPUI_RESTART_PID", $null)
++            [Environment]::SetEnvironmentVariable("GPUI_RESTART_EXECUTABLE", $null)
++            [Environment]::SetEnvironmentVariable("GPUI_RESTART_ARGUMENTS", $null)
+ 
+             while ($true) {
+                 $process = Get-Process -Id $pidToWaitFor -ErrorAction SilentlyContinue
 --- /dev/null
 +++ b/crates/sigs/src/locate/typing.rs
 @@ -0,0 +1,36 @@
@@ -1382,7 +1741,29 @@
  mod markup;
  mod members;
  mod message;
-@@ -518,6 +521,8 @@
+@@ -449,17 +452,11 @@
+    located::load(&image, home);
+    let ix = located::LazyIndex::new(&image);
+    located::prefetch(&ix);
+-   critical("access_gate", open_access_gate(&image, &ix));
++   feature("access_gate", || {
++      let _ = open_access_gate(&image, &ix);
++   });
+    open_gate_extras(&image, &ix);
+-   match config::read(home) {
+-      Some(config) if config.patch_build_expiry => {
+-         feature("build_expiry", || remove_build_expiry(&image, &ix));
+-      },
+-      Some(_) => {},
+-      None => log::warn!(
+-         "launcher.conf exists but cannot be read, leaving build expiry as shipped"
+-      ),
+-   }
++   feature("build_expiry", || remove_build_expiry(&image, &ix));
+    settings::install(&image, &ix);
+    critical(
+       "gpui",
+@@ -518,6 +515,8 @@
     feature("server_list", || server_list::install(&image, &ix));
     feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
     #[cfg(x86_desktop)]
@@ -1391,7 +1772,31 @@
     feature("favorite_media", || favorite_media::install(&image, &ix));
     feature("icons", || icons::install(&image, &ix));
     feature("composer", || composer::install(&ix));
-@@ -650,7 +655,7 @@
+@@ -605,21 +604,13 @@
+ }
+ 
+ /// Opens the access gate for testing Discord without the plugin runtime.
+-pub fn open_gate_only(home: &Path) -> Result<(), Error> {
++pub fn open_gate_only(_home: &Path) -> Result<(), Error> {
+    phoenix_runtime::set_platform(&Desktop);
+    let image = phoenix_runtime::target()?;
+    let ix = located::LazyIndex::new(&image);
+    let _ = open_access_gate(&image, &ix);
+    open_gate_extras(&image, &ix);
+-   match config::read(home) {
+-      Some(config) if config.patch_build_expiry => {
+-         remove_build_expiry(&image, &ix);
+-      },
+-      Some(_) => {},
+-      None => log::warn!(
+-         "launcher.conf exists but cannot be read, leaving build expiry as shipped"
+-      ),
+-   }
++   remove_build_expiry(&image, &ix);
+    #[cfg(windows)]
+    restart::install(&image);
+    Ok(())
+@@ -650,7 +641,7 @@
     // Without a runtime `started` never runs, so the offer to update is made
     // here.
     if started.is_err() && !health::snapshot().critical_failures().is_empty() {
@@ -1400,7 +1805,7 @@
     }
     started
  }
-@@ -917,6 +922,7 @@
+@@ -917,6 +908,7 @@
              buttons::set(place, buttons::Button {
                 id,
                 label,
@@ -1408,7 +1813,7 @@
                 tint,
                 background,
                 icon,
-@@ -939,6 +945,7 @@
+@@ -939,6 +931,7 @@
              buttons::Button {
                 id,
                 label,
@@ -1416,7 +1821,7 @@
                 tint,
                 background,
                 icon: button.icon.as_ref().and_then(icons::path),
-@@ -1362,36 +1369,47 @@
+@@ -1362,36 +1355,47 @@
        // it only listens once DevTools is opened, and only for holders of this
        // start's token. `SUNBIRD_DEVTOOLS` starts it at launch, for `dev.ps1`.
        remote::require_token(&state.plugins_dir().with_file_name("debug-shell-token"));
@@ -1475,7 +1880,7 @@
        std::thread::spawn(discord_version::check);
        match phoenix_ui_desktop::claim_links() {
           Ok(()) | Err(phoenix_ui_desktop::Error::Unsupported) => {},
-@@ -1411,7 +1429,7 @@
+@@ -1411,7 +1415,7 @@
           });
        }
        if !health::snapshot().critical_failures().is_empty() {
@@ -1484,7 +1889,7 @@
        } else if !config.onboarded {
           onboarding::start();
        }
-@@ -1473,25 +1491,25 @@
+@@ -1473,25 +1477,25 @@
                    && !loader_is_installed(version)
                 {
                    parts.push(format!(
@@ -1514,7 +1919,7 @@
              } else {
                 parts.join(" · ")
              };
-@@ -1513,7 +1531,7 @@
+@@ -1513,7 +1517,7 @@
              let notice = notices::Notice {
                 duration: actions.is_empty().then_some(notices::DURATION),
                 actions,
@@ -1523,7 +1928,7 @@
              };
              // The startup check usually beats the overlay hook, and waiting for
              // it here would hold up the launcher refresh that follows the check.
-@@ -1531,7 +1549,7 @@
+@@ -1531,7 +1535,7 @@
                    if let Some((notice, body)) = pending
                       && notices::show(notice).is_none()
                    {
@@ -1532,7 +1937,7 @@
                    }
                 });
              }
-@@ -1545,6 +1563,9 @@
+@@ -1545,6 +1549,9 @@
     }
  
     fn loader_updates(&self) -> phoenix_runtime::update::LoaderUpdates {
@@ -1542,7 +1947,7 @@
        managed::loader().updates()
     }
  
-@@ -1712,7 +1733,7 @@
+@@ -1712,7 +1719,7 @@
           ("Patches", patches),
        ];
        if config::load().developer_mode {
@@ -1551,7 +1956,7 @@
        }
        info
     }
-@@ -1738,7 +1759,7 @@
+@@ -1738,7 +1745,7 @@
              }
           })
           .collect();
@@ -1560,7 +1965,7 @@
        let picked = modal::ask(title, body, items, Duration::from_secs(600));
        Ok(u32::try_from(picked).ok())
     }
-@@ -2063,7 +2084,7 @@
+@@ -2063,7 +2070,7 @@
           },
        );
     }
@@ -1569,7 +1974,7 @@
     let index = modal::ask(title, content, options, Duration::from_secs(120));
     remote::ok_json(&DialogAnswer { index })
  }
-@@ -2106,12 +2127,12 @@
+@@ -2106,12 +2113,12 @@
  }
  
  fn restart_after_update() {
@@ -1584,7 +1989,7 @@
           slot.finish(Some(msg.clone()));
           phoenix_ui_desktop::toast(&msg);
        }
-@@ -2125,7 +2146,10 @@
+@@ -2125,7 +2132,10 @@
  ) -> Result<String, String> {
     use phoenix_runtime::update;
  
@@ -1596,7 +2001,7 @@
     if update_is_staged(update) {
        return Ok(ready);
     }
-@@ -2134,7 +2158,7 @@
+@@ -2134,7 +2144,7 @@
        // restart installs together with it.
        #[cfg(any(windows, target_os = "linux"))]
        discord_update::stage_for_loader(&|step| slot.step(step))?;
@@ -1605,7 +2010,7 @@
        recovery::install_loader(version, update)?;
        *INSTALLED_UPDATE
           .lock()
-@@ -2166,8 +2190,8 @@
+@@ -2166,8 +2176,8 @@
        ready
     } else {
        format!(
@@ -2210,7 +2615,16 @@
        accent: None,
 --- a/crates/runtime-desktop/src/builtins.rs
 +++ b/crates/runtime-desktop/src/builtins.rs
-@@ -104,7 +104,7 @@
+@@ -79,6 +79,8 @@
+ type CollectFn = unsafe extern "C" fn(*mut u8, *mut usize) -> *mut u8;
+ type ConvertFn = unsafe extern "C" fn(*mut u8, Word, *const u8, Word, Word) -> *mut u8;
+ type LookupFn = unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, Word) -> *mut u8;
++type Matcher9Fn =
++   unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, Word, Word, Word) -> *mut u8;
+ type SubmitFn = unsafe extern "C" fn(*mut u8, Word, u64, *const u8, usize, Word) -> *mut u8;
+ type ExecuteFn =
+    unsafe extern "C" fn(*mut u8, Word, Word, *const u8, usize, Word, *mut u8) -> *mut u8;
+@@ -104,7 +106,7 @@
  const RC_COUNTS: usize = 2 * WORD;
  /// An intl key that doesn't exist, so Discord shows the description itself.
  const KEY: &str = "SUNBIRD_PLUGIN_COMMAND";
@@ -2219,7 +2633,134 @@
  /// No app has it, and the list looks nothing up by it.
  const SECTION_APP: usize = 1;
  /// Built-in ids are `-{kind}`, which this never parses as.
-@@ -2002,7 +2002,7 @@
+@@ -145,6 +147,7 @@
+ 
+ static COLLECT: OnceLock<CollectFn> = OnceLock::new();
+ static MATCHER: OnceLock<LookupFn> = OnceLock::new();
++static MATCHER_9: OnceLock<Matcher9Fn> = OnceLock::new();
+ static BY_ID: OnceLock<LookupFn> = OnceLock::new();
+ static SUBMIT: OnceLock<SubmitFn> = OnceLock::new();
+ static EXECUTE: OnceLock<ExecuteFn> = OnceLock::new();
+@@ -520,11 +523,16 @@
+    lookup: BuiltinLookup,
+    analytics: Callee,
+ ) -> bool {
++   let matcher_hooked = match code.matcher_args {
++      7 => unsafe { hook!(image, code.matcher => matcher, &MATCHER) },
++      9 => unsafe { hook!(image, code.matcher => matcher_9, &MATCHER_9) },
++      _ => false,
++   };
+    // SAFETY: forwarded from the caller.
+    let hooked = unsafe {
+       [
+          hook!(image, code.collect => collect, &COLLECT),
+-         hook!(image, code.matcher => matcher, &MATCHER),
++         matcher_hooked,
+          hook!(image, code.by_id => by_id, &BY_ID),
+          hook!(image, submit => submit_detour, &SUBMIT),
+          hook!(image, run.execute => execute, &EXECUTE),
+@@ -1356,18 +1364,21 @@
+    std::str::from_utf8(unsafe { std::slice::from_raw_parts(text, len) }).ok()
+ }
+ 
+-/// Matches the composer's text to a plugin command, so it shows its options,
+-/// and asks for fresh suggestions as an option is typed.
+-unsafe extern "C" fn matcher(
++/// Attempts to match `text` to a plugin command and write the matched result
++/// into `out`. Returns `true` when matched.
++///
++/// # Safety
++///
++/// `out` holds a whole match and `text`/`len`, `state`, `intl`, `intl_vtable`
++/// are a matcher call's.
++unsafe fn try_match_plugin(
+    out: *mut u8,
+    state: Word,
+-   channel: Word,
+    text: *const u8,
+    len: usize,
+    intl: Word,
+    intl_vtable: Word,
+-) -> *mut u8 {
+-   let orig = orig(&MATCHER);
++) -> bool {
+    // SAFETY: the composer's text, `len` bytes.
+    let typed = unsafe { text_at(text, len) };
+    let found = std::panic::catch_unwind(|| {
+@@ -1389,8 +1400,7 @@
+       Some((located, entry, command, rest, section))
+    });
+    let Ok(Some((located, entry, command, rest, section))) = found else {
+-      // SAFETY: forwards the matcher's arguments.
+-      return unsafe { orig(out, state, channel, text, len, intl, intl_vtable) };
++      return false;
+    };
+    let tail = located.code.command_size;
+    // SAFETY: `out` holds a whole match: the command, the section's `String`
+@@ -1404,7 +1414,61 @@
+       write_word(out, tail + 4 * WORD, rest.as_ptr() as usize);
+       write_word(out, tail + 5 * WORD, rest.len());
+    }
+-   out
++   true
++}
++
++/// Matches the composer's text to a plugin command, so it shows its options,
++/// and asks for fresh suggestions as an option is typed.
++unsafe extern "C" fn matcher(
++   out: *mut u8,
++   state: Word,
++   channel: Word,
++   text: *const u8,
++   len: usize,
++   intl: Word,
++   intl_vtable: Word,
++) -> *mut u8 {
++   let orig = orig(&MATCHER);
++   // SAFETY: forwarded from the matcher detour.
++   if unsafe { try_match_plugin(out, state, text, len, intl, intl_vtable) } {
++      return out;
++   }
++   // SAFETY: forwards the matcher's arguments.
++   unsafe { orig(out, state, channel, text, len, intl, intl_vtable) }
++}
++
++/// 9-argument matcher variant introduced in 2.0.101989: two extra eligibility
++/// words sit before `(intl, intl_vtable)`.
++unsafe extern "C" fn matcher_9(
++   out: *mut u8,
++   state: Word,
++   channel: Word,
++   text: *const u8,
++   len: usize,
++   extra_a: Word,
++   extra_b: Word,
++   intl: Word,
++   intl_vtable: Word,
++) -> *mut u8 {
++   let orig = orig(&MATCHER_9);
++   // SAFETY: forwarded from the matcher detour.
++   if unsafe { try_match_plugin(out, state, text, len, intl, intl_vtable) } {
++      return out;
++   }
++   // SAFETY: forwards all 9 arguments to the original matcher.
++   unsafe {
++      orig(
++         out,
++         state,
++         channel,
++         text,
++         len,
++         extra_a,
++         extra_b,
++         intl,
++         intl_vtable,
++      )
++   }
+ }
+ 
+ /// What is typed for option `name`: Discord writes `name:value` pills, so the
+@@ -2002,7 +2066,7 @@
        // SAFETY: `out` is the `Vec` of sections the listing just built.
        let split = std::panic::catch_unwind(|| unsafe { split(state, sections, out) });
        if matches!(split, Ok(false) | Err(_)) {
@@ -2228,6 +2769,14 @@
        }
     }
     listed
+@@ -2479,6 +2543,7 @@
+          collect:      callee,
+          convert:      callee,
+          matcher:      callee,
++         matcher_args: 7,
+          by_id:        callee,
+          command_size: 0x238,
+          id_at:        0x190,
 --- a/crates/runtime-desktop/src/channel_gate.rs
 +++ b/crates/runtime-desktop/src/channel_gate.rs
 @@ -45,8 +45,6 @@
@@ -2732,6 +3281,60 @@
        }
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
+@@ -79,6 +79,7 @@
+          Dismiss,
+          ListenerPush,
+          ModalLayout,
++         OverlayHook,
+       },
+       scale_fade::ScaleFadeLayout,
+       settings,
+@@ -1580,7 +1581,7 @@
+ 
+ /// A modal `Switch`'s `on_change`, with the Rust ABI of the `Fn::call` slot
+ /// it fills, like `gpui::switch_callback`.
+-unsafe fn modal_switch_callback(
++pub unsafe fn modal_switch_callback(
+    self_ptr: *const u64,
+    checked: u8,
+    _window: *mut c_void,
+@@ -2369,23 +2370,22 @@
+       return;
+    }
+    OVERLAY_ARGS.store(args, Ordering::Release);
+-   if let Some(scope) = found.overlay_scope {
++   if let OverlayHook::Scoped(scope) = found.overlay_hook {
+       let _ = OVERLAY_SCOPE.set(scope);
+    }
+-   // SAFETY: runs from `prepare` before Discord threads execute;
+-   // `overlay_render_detour` forwards every argument of
+-   // `Workspace::render_overlays`'s sret ABI returning `Vec<AnyElement>` (via
+-   // `sret_callee`/`sret_caller` on arm64).
+-   let Some(orig) = (unsafe {
+-      crate::hook_sret::<OverlayRenderFn>(
+-         image,
+-         found.overlay_render,
+-         overlay_render_detour as *const () as usize,
+-         "desktop modal: overlay render hook failed",
+-      )
+-   }) else {
+-      return;
++   let detour = overlay_render_detour as *const () as usize;
++   let what = "desktop modal: overlay render hook failed";
++   // SAFETY: before Discord starts, the detour forwards the located render's
++   // arguments including its return slot. Only x86 redirects a single call.
++   let original: Option<OverlayRenderFn> = unsafe {
++      match found.overlay_hook {
++         OverlayHook::Call(site) => crate::hook_call(image, site, detour, what),
++         OverlayHook::Entry | OverlayHook::Scoped(_) => {
++            crate::hook_sret(image, found.overlay_render, detour, what)
++         },
++      }
+    };
++   let Some(orig) = original else { return };
+    let _ = ORIG_OVERLAY_RENDER.set(orig);
+    install_settings_layer(image, ix);
+    install_transitions(ix);
 @@ -4662,7 +4662,7 @@
                 (
                    "Install Plugin from URL".to_owned(),
@@ -2853,6 +3456,22 @@
              shell.as_ptr().cast_mut(),
 --- a/crates/runtime-desktop/src/restart.rs
 +++ b/crates/runtime-desktop/src/restart.rs
+@@ -28,11 +28,11 @@
+ /// GPUI's restart script, relaunching through the launcher that started this
+ /// Discord so Sunbird loads again. Without one it restarts Discord as GPUI
+ /// would.
+-const RESTART_SCRIPT: &str = r#"$oldPid = $env:ZED_RESTART_PID
+-$exePath = $env:ZED_RESTART_EXECUTABLE
+-$arguments = $env:ZED_RESTART_ARGUMENTS
++const RESTART_SCRIPT: &str = r#"$oldPid = $env:GPUI_RESTART_PID
++$exePath = $env:GPUI_RESTART_EXECUTABLE
++$arguments = $env:GPUI_RESTART_ARGUMENTS
+ foreach ($name in 'PID','EXECUTABLE','ARGUMENTS') {
+-    Remove-Item "Env:ZED_RESTART_$name" -ErrorAction SilentlyContinue
++    Remove-Item "Env:GPUI_RESTART_$name" -ErrorAction SilentlyContinue
+ }
+ $launcher = $env:SUNBIRD_RESTART_EXE
+ if ($launcher -and (Test-Path -LiteralPath $launcher -PathType Leaf)) {
 @@ -189,7 +189,7 @@
        .map(PathBuf::from)
        .filter(|path| path.is_file());
@@ -3102,7 +3721,7 @@
     /// The plugin imports a function or type this host lacks: one added after
 -   /// this Sunbird, or one removed since the plugin was built.
 -   #[error("{name}: built for another Sunbird, check for updates ({detail})")]
-+   /// this NyaaCord, or one removed since the plugin was built.
++   /// this version of `NyaaCord`, or one removed since the plugin was built.
 +   #[error("{name}: built for another NyaaCord, check for updates ({detail})")]
     Outdated { name: String, detail: String },
     #[error("{name}: {message}")]
@@ -3390,9 +4009,161 @@
  const CALL_REACH: usize = 40;
  const CHILD_REACH: usize = 400;
  const ENV_REACH: isize = 0x80;
+@@ -888,7 +888,7 @@
+          .take_while(|step| step.writes & 1 << tag == 0)
+          .find_map(|step| frame_slot(store(step)).filter(|&(reg, _)| reg == tag))
+          .map(|(_, some)| some)?;
+-      let tested = steps.iter().any(|step| {
++      let mut tested = steps.iter().any(|step| {
+          step.op
+             == Op::CmpMem {
+                base,
+@@ -897,6 +897,29 @@
+                value: 0,
+             }
+       });
++      if !tested {
++         // 2.0.101989 tests the tag in a register (`test r12, r12` before its
++         // spill or `test r13, r13` after reloading `[frame+some]`).
++         let is_self_test = |step: &Step, reg: Reg| {
++            matches!(
++               step.op,
++               Op::Test { lhs, rhs: Value::Reg(rhs), size: 8 } if lhs == reg && rhs == reg
++            )
++         };
++         let tested_live = steps[tag_at + 1..]
++            .iter()
++            .take_while(|step| step.writes & 1 << tag == 0)
++            .any(|step| is_self_test(step, tag));
++         let tested_reloaded = steps.iter().enumerate().any(|(reload_at, step)| {
++            matches!(frame_slot(load(step)), Some((reg, off)) if off == some
++               && steps[reload_at + 1..]
++                  .iter()
++                  .take_while(|next| next.writes & 1 << reg == 0)
++                  .take(8)
++                  .any(|next| is_self_test(next, reg)))
++         });
++         tested = tested_live || tested_reloaded;
++      }
+       (props == from && tested)
+          .then_some((usize::try_from(some).ok()?, usize::try_from(user).ok()?))
+    })
 --- a/crates/sigs/src/locate/favorite_media.rs
 +++ b/crates/sigs/src/locate/favorite_media.rs
-@@ -1808,7 +1808,7 @@
+@@ -558,6 +558,45 @@
+    )
+ }
+ 
++/// 101989 passes null when the favorite's first word is the None niche.
++/// A separate return path reuses the component register before this block.
++fn optional_favorite(body: &Body, call: &flow::Call, abi: Abi) -> Option<i64> {
++   let arg = abi.reg(2);
++   let before = &body.code[..call.index];
++   let start = before.iter().rposition(flow::is_call)? + 1;
++   let [addr, _, test, _] = before[start..].windows(4).find(|ops| {
++      let [addr, zero, test, select] = *ops else {
++         return false;
++      };
++      addr.mnemonic() == Mnemonic::Lea
++         && addr.memory_index() == Register::None
++         && zero.mnemonic() == Mnemonic::Xor
++         && zero.op0_register().full_register() == arg
++         && zero.op1_register() == zero.op0_register()
++         && test.mnemonic() == Mnemonic::Cmp
++         && test.try_immediate(1).ok() == Some(u64::MAX)
++         && select.mnemonic() == Mnemonic::Cmovne
++         && select.op0_register() == arg
++         && select.op1_register() == addr.op0_register()
++   })?
++   else {
++      return None;
++   };
++   let base = addr.memory_base();
++   let saved = before.iter().take(24).any(|i| {
++      i.mnemonic() == Mnemonic::Mov
++         && i.op0_register() == base
++         && i.op1_register() == abi.reg(COMPONENT)
++   });
++   let checked = before[..start].iter().rev().take(24).any(|i| {
++      i.mnemonic() == Mnemonic::Mov
++         && i.op0_register() == test.op0_register()
++         && i.memory_base() == base
++         && i.memory_displacement64() == addr.memory_displacement64()
++   });
++   (saved && checked).then_some(addr.memory_displacement64().cast_signed())
++}
++
+ /// The parts both renders share, from their accessory `call`.
+ fn video_parts(
+    ix: &Index<'_>,
+@@ -567,8 +606,11 @@
+    no_accessory: u32,
+    props: Option<(usize, usize)>,
+ ) -> Found<VideoStar> {
+-   let Some(Val::FieldAddr(COMPONENT, favorite)) = call.int(2) else {
+-      return Err("video accessory has no metadata".to_owned());
++   let favorite = match call.int(2) {
++      Some(Val::FieldAddr(COMPONENT, at)) => at,
++      _ => {
++         optional_favorite(body, call, Abi::of(ix.isa)?).ok_or("video accessory has no metadata")?
++      },
+    };
+    let Some(Val::Frame(out)) = call.int(0) else {
+       return Err("video accessory has no slot".to_owned());
+@@ -576,7 +618,7 @@
+    let Some(Val::Field(COMPONENT, id)) = call.int(3) else {
+       return Err("video accessory id is not a field".to_owned());
+    };
+-   let (finish, children) = player_finish(body, flow, out)?;
++   let (finish, children) = player_finish(body, flow, out, call.index)?;
+    let (src, size) = match props {
+       Some(props) => props,
+       None => media_args(flow, id)?,
+@@ -645,10 +687,13 @@
+ /// The render's `into_any(out, root)` calls on its return slot each follow
+ /// a `children` call. The animated branch's pushes the accessory from the
+ /// selector's `out` slot; the player branch's never reads it.
+-fn player_finish(body: &Body, flow: &Flow, out: i64) -> Found<(usize, usize)> {
++fn player_finish(body: &Body, flow: &Flow, out: i64, accessory: usize) -> Found<(usize, usize)> {
+    let mut player = Vec::new();
+    let mut animated = 0;
+    for (at, call) in flow.calls.iter().enumerate() {
++      if call.index <= accessory {
++         continue;
++      }
+       if call.int(0) != Some(Val::Arg(SRET)) || !matches!(call.int(1), Some(Val::Frame(_))) {
+          continue;
+       }
+@@ -833,13 +878,13 @@
+    only(found, "attachment media click wrappers")
+ }
+ 
+-/// The renderer takes seventeen arguments, three of them floats: it reads the
++/// The renderer takes eighteen arguments, three of them floats: it reads the
+ /// last from the stack, a byte from the thirteenth (the playback flag) and
+ /// tests the `MediaItem`'s optional animation.
+ fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> bool {
+    let (ints, play) = match ix.isa {
+-      Isa::X86_64 { win64: true } => (17, 0x68),
+-      _ => (14, 0x20),
++      Isa::X86_64 { win64: true } => (18, 0x68),
++      _ => (15, 0x20),
+    };
+    let steps = func.steps();
+    let mut reads_play = false;
+@@ -1323,7 +1368,10 @@
+       .filter_map(|helper| {
+          let body = Body::at(ix, abi, helper)?;
+          let flow = body.flow(ix);
+-         cover(&body, &flow, cover_id(ix, abi, &flow, shared).ok()?).ok()
++         let id = cover_id(ix, abi, &flow, shared).ok()?;
++         let site = cover(&body, &flow, id).ok()?;
++         // The click target names the same group but adds no child nodes.
++         (site != at_usize(body.code[flow.calls[id].index].ip()).ok()?).then_some(site)
+       })
+       .collect::<Vec<_>>();
+    if sites.is_empty() {
+@@ -1808,7 +1856,7 @@
        .collect::<Vec<_>>();
     let abi = Abi::of(ix.isa)?;
     if let [constructor] = twice[..]
@@ -3401,7 +4172,7 @@
     {
        return Ok(constructor);
     }
-@@ -1818,13 +1818,9 @@
+@@ -1818,13 +1866,9 @@
        .ok_or_else(|| format!("twice-called String constructor matched {} times", twice.len()))
  }
  
@@ -3418,7 +4189,7 @@
  }
  
  /// The lowest of the small `(out, ptr, len) -> out` functions that allocate
-@@ -1840,14 +1836,9 @@
+@@ -1840,14 +1884,9 @@
        .collect::<Vec<_>>();
     found.sort_unstable();
     found.dedup();
@@ -3436,7 +4207,7 @@
  }
  
  /// The media `Vec`'s stride: an `imul reg, reg, size` in a small callee of the
-@@ -1918,9 +1909,299 @@
+@@ -1918,9 +1957,299 @@
  #[cfg(test)]
  mod tests {
     use super::{
@@ -4917,7 +5688,7 @@
 +      ));
 +   }
 +   if let Some(hover) = hover
-+      && !uses_tooltip_in_hover(ix, hover, tooltip)
++      && !uses_tooltip_in_hover(ix, hover, tooltip, toolbar.button_size)
 +   {
        return Err(format!(
 -         "the tooltip placement +{tooltip:#x} sits past the {:#x}-byte Clickable",
@@ -4980,7 +5751,7 @@
           Ok((tooltip, _)) => {
              found = Some((new.start, tooltip));
              break;
-@@ -271,83 +362,389 @@
+@@ -271,83 +362,409 @@
     let (new, tooltip) = found.ok_or_else(|| {
        first.unwrap_or_else(|| "no caller of Clickable::into_any builds one".to_owned())
     })?;
@@ -5066,7 +5837,7 @@
 +      }
 +   }
 +   select_tooltip(&found, |field| {
-+      hover.is_none_or(|hover| uses_tooltip_in_hover(ix, hover, field))
++      hover.is_none_or(|hover| uses_tooltip_in_hover(ix, hover, field, size))
 +   })
 +   .map_err(|validated| {
 +      format!(
@@ -5192,9 +5963,9 @@
 +/// Verifies `Clickable::render_once` reads `field` from `self`, tests it
 +/// against `0xFF`, and passes the byte (directly or through a stack options
 +/// struct) into a hover tooltip helper.
-+fn uses_tooltip_in_hover(ix: &Index<'_>, hover: &HoverUse<'_>, field: usize) -> bool {
++fn uses_tooltip_in_hover(ix: &Index<'_>, hover: &HoverUse<'_>, field: usize, size: usize) -> bool {
 +   let steps = hover.render_once.flat_steps();
-+   uses_tooltip_in_steps(ix.isa, &steps, &hover.helpers, field)
++   uses_tooltip_in_steps(ix.isa, &steps, &hover.helpers, field, size)
 +}
 +
 +#[derive(Clone, Default)]
@@ -5314,7 +6085,13 @@
 -   let constant = placements
 +}
 +
-+fn uses_tooltip_in_steps(isa: Isa, steps: &[Step], helpers: &[usize], field: usize) -> bool {
++fn uses_tooltip_in_steps(
++   isa: Isa,
++   steps: &[Step],
++   helpers: &[usize],
++   field: usize,
++   size: usize,
++) -> bool {
 +   let this_slot = usize::from(isa.arg(0) == Some(isa.sret()));
 +   let Some(this_arg) = isa.arg(this_slot) else {
 +      return false;
@@ -5345,7 +6122,18 @@
 +      .map(|(idx, step)| (step.at, idx))
 +      .collect::<HashMap<_, _>>();
 +   let args = (0..6).filter_map(|slot| isa.arg(slot)).collect::<Vec<_>>();
++   // 101989 moves the whole Clickable to the stack before reading the tooltip.
++   let mut copied = None;
 +   steps.iter().enumerate().any(|(start, step)| {
++      let regs = &regs_at[start];
++      if flow::calls(step)
++         && let (Some(dst), Some(src), Some(len)) = (isa.arg(0), isa.arg(1), isa.arg(2))
++         && this_at[start] & (1 << src) != 0
++         && regs[usize::from(len)] == Val::Imm(size as u64)
++         && let Val::Stack(slot) = regs[usize::from(dst)]
++      {
++         copied = Some(slot);
++      }
 +      let Op::Load {
 +         reg,
 +         base,
@@ -5355,8 +6143,11 @@
 +      else {
 +         return false;
 +      };
-+      this_at[start] & (1 << base) != 0
-+         && usize::try_from(offset).ok() == Some(field)
++      let from_self =
++         this_at[start] & (1 << base) != 0 && usize::try_from(offset).ok() == Some(field);
++      let from_copy = matches!((copied, regs[usize::from(base)]), (Some(slot), Val::Stack(at))
++         if usize::try_from(at + offset - slot).ok() == Some(field));
++      (from_self || from_copy)
 +         && trace_hover_load(isa, steps, &regs_at, &addr_to_idx, helpers, &args, start, reg)
 +   })
 +}
@@ -5433,7 +6224,7 @@
  }
  
  /// The placements `new`'s callers set through byte setters, which macOS x64
-@@ -388,129 +785,136 @@
+@@ -388,129 +805,136 @@
              && let Some(field) = setter(callee)
           {
              *placements.entry(field).or_default() |=
@@ -5670,7 +6461,7 @@
     let mut unset = Vec::new();
     let mut set = |offset: isize, value: u64, size: u8| {
        unset.extend((0..usize::from(size)).filter_map(|byte| {
-@@ -518,11 +922,63 @@
+@@ -518,11 +942,63 @@
           (shifted & 0xFF == 0xFF).then(|| usize::try_from(offset).ok()?.checked_add(byte))?
        }));
     };
@@ -5691,7 +6482,7 @@
 +            {
 +               set(off, value, 8);
 +            }
-+         },
+          },
 +         Op::Store {
 +            value,
 +            base,
@@ -5706,7 +6497,7 @@
 +            {
 +               set(off, value, size);
 +            }
-          },
++         },
 +         _ => {},
 +      }
 +      let next_moved = match step.op {
@@ -5737,7 +6528,7 @@
           Op::VecGlobal { reg, target, size } => {
              let value = ix
                 .image
-@@ -542,45 +998,10 @@
+@@ -542,45 +1018,10 @@
                 vectors.remove(&reg);
              }
           },
@@ -5784,7 +6575,7 @@
     unset
  }
  
-@@ -733,3 +1154,99 @@
+@@ -733,3 +1174,148 @@
     }
     pieces
  }
@@ -5863,8 +6654,57 @@
 +         step(0x148, Op::Branch(0x128), 0),
 +         step(0x14c, Op::Ret, 0),
 +      ];
-+      assert!(uses_tooltip_in_steps(isa, &steps, &[hover], 0x28c));
-+      assert!(!uses_tooltip_in_steps(isa, &steps, &[hover], 0x28b));
++      assert!(uses_tooltip_in_steps(isa, &steps, &[hover], 0x28c, 0x290));
++      assert!(!uses_tooltip_in_steps(isa, &steps, &[hover], 0x28b, 0x290));
++   }
++
++   #[test]
++   fn tooltip_read_from_a_full_stack_copy() {
++      let isa = Isa::X86_64 { win64: false };
++      let sp = isa.sp();
++      let dst = isa.arg(0).unwrap();
++      let len = isa.arg(2).unwrap();
++      let steps = [
++         step(
++            0x10,
++            Op::Offset {
++               reg: dst,
++               base: sp,
++               offset: 0x40,
++            },
++            1 << dst,
++         ),
++         step(
++            0x14,
++            Op::Imm {
++               reg: len,
++               value: 0x80,
++            },
++            1 << len,
++         ),
++         step(0x18, Op::Call(0x1000), 0),
++         step(
++            0x1c,
++            Op::Load {
++               reg: len,
++               base: sp,
++               offset: 0x88,
++               size: 1,
++            },
++            1 << len,
++         ),
++         step(
++            0x20,
++            Op::Cmp {
++               reg: len,
++               value: 0xFF,
++            },
++            0,
++         ),
++         step(0x24, Op::Call(0x2000), 0),
++      ];
++      assert!(uses_tooltip_in_steps(isa, &steps, &[0x2000], 0x48, 0x80));
++      assert!(!uses_tooltip_in_steps(isa, &steps, &[0x2000], 0x48, 0x90));
 +   }
 +
 +   #[test]
@@ -5886,7 +6726,135 @@
 +}
 --- a/crates/sigs/src/locate/gpui.rs
 +++ b/crates/sigs/src/locate/gpui.rs
-@@ -1245,7 +1245,7 @@
+@@ -48,6 +48,17 @@
+ /// How far into a merged literal blob a function's other keys sit.
+ const BLOB: usize = 0x400;
+ 
++/// Optional Mana `Switch` builders (absent on builds where `Switch` was replaced
++/// by `SwitchIndicator` / composite switch rows).
++#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
++pub struct SwitchBuilders {
++   pub switch_new: usize,
++   pub switch_into_div: usize,
++   pub switch_label: usize,
++   pub switch_desc: usize,
++   pub switch_on_change: usize,
++}
++
+ /// Discord's own GPUI and Mana builders the settings page calls.
+ #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+ pub struct Gpui {
+@@ -63,16 +74,11 @@
+    pub div_push_any:     Option<usize>,
+    pub str_into_any:     Option<usize>,
+    pub text_block:       usize,
+-   pub switch_new:       usize,
+-   pub switch_into_div:  usize,
++   pub switch:           Option<SwitchBuilders>,
+    pub button_new:       usize,
+    pub action_row:       usize,
+    pub alloc_or_oom:     usize,
+-   /// Discord's `Switch` label, description and `on_change` setters, and a
+-   /// `Button::on_click`, which the layouts are read from.
+-   pub switch_label:     usize,
+-   pub switch_desc:      usize,
+-   pub switch_on_change: usize,
++   /// `Button::on_click`, which the button layout is read from.
+    pub button_on_click:  usize,
+ }
+ 
+@@ -250,14 +256,7 @@
+    let (logs, logs_anchor, _) = anchored(ix, b"phoenix-upload-logs")?;
+    let (caller_loc, div_new, div_flex, div_flex_col) = div_builders(ix, &logs)?;
+ 
+-   let SwitchRow {
+-      switch_new,
+-      switch_label,
+-      switch_desc,
+-      switch_on_change,
+-      switch_into_div,
+-      alloc_or_oom,
+-   } = first_switch_row(ix)?;
++   let switch_row = first_switch_row(ix).ok();
+ 
+    let after_btn = logs
+       .calls_at()
+@@ -279,15 +278,19 @@
+       .ok_or("ActionRow no longer calls div_new and flex first")?
+       + 1;
+    let action_row = after_btn[row_at];
+-   let alloc = ix.func(alloc_or_oom)?;
+-   let alloc_calls = alloc.calls();
++   let alloc_meta = switch_row.as_ref().and_then(|row| {
++      let alloc = ix.func(row.alloc_or_oom).ok()?;
++      Some((row.alloc_or_oom, alloc.size(), alloc.calls()))
++   });
+    // macOS arm64 2233 boxes the handler through an outlined stub that jumps
+    // to a byte-identical copy of `alloc_or_oom`.
+    let allocates = |callee: usize| {
+-      callee == alloc_or_oom
+-         || ix
+-            .func(callee)
+-            .is_ok_and(|func| func.size() == alloc.size() && func.calls() == alloc_calls)
++      alloc_meta.as_ref().is_some_and(|(addr, size, calls)| {
++         callee == *addr
++            || ix
++               .func(callee)
++               .is_ok_and(|func| func.size() == *size && func.calls() == *calls)
++      })
+    };
+    // 2.0.101557 boxes the click handler through an `Rc::new` that no longer
+    // calls `alloc_or_oom`, so the handler's store is what's left to find.
+@@ -310,6 +313,10 @@
+             })
+       })
+       .ok_or("Button::on_click not found before ActionRow")?;
++   let alloc_or_oom = match &switch_row {
++      Some(row) => row.alloc_or_oom,
++      None => alloc_or_oom(ix, button_on_click)?,
++   };
+    // The logs row goes into `div_child_div`, other rows into
+    // `into_any_element`, so the callee most `ActionRow` calls lead into wins.
+    // macOS 2.0.100825 reaches the row through outlined stubs, and the
+@@ -453,8 +460,19 @@
+    Abi::sret(&[Ptr, Ptr]).check(ix, "Div::child<Button>", div_child_button)?;
+    Abi::sret(&[Ptr]).check(ix, "Div::into_any", div_into_any)?;
+    Abi::sret(&[Ptr, Ptr]).check(ix, "text block", text_block)?;
+-   Abi::sret(&[Ptr, Scalar, Scalar]).check(ix, "Switch::new", switch_new)?;
+-   Abi::sret(&[Ptr]).check(ix, "Switch into Div", switch_into_div)?;
++   let switch = if let Some(row) = switch_row {
++      Abi::sret(&[Ptr, Scalar, Scalar]).check(ix, "Switch::new", row.switch_new)?;
++      Abi::sret(&[Ptr]).check(ix, "Switch into Div", row.switch_into_div)?;
++      Some(SwitchBuilders {
++         switch_new: row.switch_new,
++         switch_into_div: row.switch_into_div,
++         switch_label: row.switch_label,
++         switch_desc: row.switch_desc,
++         switch_on_change: row.switch_on_change,
++      })
++   } else {
++      None
++   };
+    Abi::sret(&[Ptr, Scalar, Ptr]).check(ix, "Button::new", button_new)?;
+    Abi::sret(&[Ptr, Ptr, Ptr]).check(ix, "action row", action_row)?;
+    Abi::plain(&[Scalar, Scalar]).check(ix, "alloc_or_oom", alloc_or_oom)?;
+@@ -477,14 +495,10 @@
+       div_push_any,
+       str_into_any,
+       text_block,
+-      switch_new,
+-      switch_into_div,
++      switch,
+       button_new,
+       action_row,
+       alloc_or_oom,
+-      switch_label,
+-      switch_desc,
+-      switch_on_change,
+       button_on_click,
+    })
+ }
+@@ -1245,7 +1259,7 @@
     })
  }
  
@@ -5895,7 +6863,7 @@
     let frame = ix.func(super::modal::animation_frame(ix)?)?;
     current_view_in(ix, &frame.calls()).map(|(func, ..)| func)
  }
-@@ -1401,7 +1401,7 @@
+@@ -1401,7 +1415,7 @@
  }
  
  /// [`composer_window`] for any render taking the composer's arguments.
@@ -5949,3 +6917,1416 @@
     },
     Place {
        slot:   "header-actions",
+--- a/crates/runtime-desktop/src/completions.rs
++++ b/crates/runtime-desktop/src/completions.rs
+@@ -45,6 +45,8 @@
+    Word,
+    Word,
+    Word,
++   Word,
++   Word,
+ ) -> *mut u8;
+ 
+ /// Discord's emoji search keeps its first 20 matches (gbd95647), and plugin
+@@ -102,8 +104,8 @@
+    let target = found.build;
+    let _ = FOUND.set(found);
+    // SAFETY: the x64 locator verifies the first argument is the return slot and
+-   // exactly twelve integer words include it. The native C ABI forwards the
+-   // Win64 shadow space and eight stack arguments, or the six SysV stack
++   // exactly fourteen integer words include it. The native C ABI forwards the
++   // Win64 shadow space and ten stack arguments, or the eight SysV stack
+    // arguments, before inspecting out.
+    let Some(orig) = (unsafe {
+       crate::hook::<BuildFn>(
+@@ -181,11 +183,13 @@
+    a9: Word,
+    a10: Word,
+    a11: Word,
++   a12: Word,
++   a13: Word,
+ ) -> *mut u8 {
+    // The jump is written just before `BUILD` is set, all before Discord runs.
+    let original = *BUILD.wait();
+    // SAFETY: forwards Discord's arguments to the original builder.
+-   let ret = unsafe { original(out, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
++   let ret = unsafe { original(out, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) };
+    if ACTIVE.load(Ordering::Acquire)
+       && !out.is_null()
+       && let Some(found) = FOUND.get()
+--- a/crates/runtime-desktop/src/context_menu.rs
++++ b/crates/runtime-desktop/src/context_menu.rs
+@@ -174,6 +174,8 @@
+    [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+ /// Which argument after the return slot each builder takes its id in.
+ static TARGET_ID_ARG: [OnceLock<usize>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
++static TARGET_ID_DEREF: [OnceLock<Option<usize>>; 3] =
++   [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+ /// The item type each rows step walks, when it isn't the message menu's.
+ static ROWS_ITEMS: [OnceLock<ItemMenu>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+ static SELECT_ORIG: OnceLock<(ItemSelectFn, u64)> = OnceLock::new();
+@@ -909,6 +911,7 @@
+       } {
+          let _ = TARGET_ROWS_SLOT[kind_idx].set(rows_slot);
+          let _ = TARGET_ID_ARG[kind_idx].set(menu.id_arg);
++         let _ = TARGET_ID_DEREF[kind_idx].set(menu.id_deref);
+          let _ = TARGET_ORIG[kind_idx].set(build_fn);
+          log::info!("desktop context menu: hooked the {what} menu @ {:#x}", menu.build);
+       }
+@@ -949,11 +952,36 @@
+    else {
+       return sret;
+    };
+-   let id = match TARGET_ID_ARG[KIND].get() {
++   let raw = match TARGET_ID_ARG[KIND].get() {
+       Some(1) => a2 as u64,
+       Some(2) => a3 as u64,
++      Some(3) => s0,
++      Some(4) => s1,
++      Some(5) => s2,
++      Some(6) => s3,
+       _ => a1,
+    };
++   let id = match TARGET_ID_DEREF[KIND].get().copied().flatten() {
++      Some(off) => {
++         let Some(addr) = usize::try_from(raw)
++            .ok()
++            .and_then(|base| base.checked_add(off))
++         else {
++            // SAFETY: forwards all arguments verbatim to the original builder.
++            return unsafe { build(sret, a1, a2, a3, s0, s1, s2, s3) };
++         };
++         let Some(bytes) = <crate::os::Os as crate::os::DesktopOs>::read_memory(addr, 8) else {
++            // SAFETY: forwards all arguments verbatim to the original builder.
++            return unsafe { build(sret, a1, a2, a3, s0, s1, s2, s3) };
++         };
++         let Ok(arr) = <[u8; 8]>::try_from(bytes.as_slice()) else {
++            // SAFETY: forwards all arguments verbatim to the original builder.
++            return unsafe { build(sret, a1, a2, a3, s0, s1, s2, s3) };
++         };
++         u64::from_ne_bytes(arr)
++      },
++      None => raw,
++   };
+    let target = match KIND {
+       0 => Target::User(id),
+       1 => Target::Channel(id),
+--- a/crates/runtime-desktop/src/favorite_media.rs
++++ b/crates/runtime-desktop/src/favorite_media.rs
+@@ -78,6 +78,7 @@
+    usize,
+    usize,
+    u8,
++   std::mem::MaybeUninit<usize>,
+    usize,
+ ) -> usize;
+ /// `(builder, clickable, captures)`, the captures holding the `MediaItem`
+@@ -163,7 +164,7 @@
+    let _ = FOUND.set(found);
+    // Installation runs before Discord starts its threads, and each locator
+    // checks the ABI its detour below takes.
+-   // SAFETY: the renderer reads exactly seventeen arguments, three of them
++   // SAFETY: the renderer reads exactly eighteen arguments, three of them
+    // floats, a byte flag in the thirteenth, and the MediaItem animation.
+    if let Some(orig) = unsafe {
+       crate::hook_sret(
+@@ -728,6 +729,7 @@
+    a14: usize,
+    a15: usize,
+    a16: u8,
++   a17: std::mem::MaybeUninit<usize>,
+    context: usize,
+ ) -> usize {
+    let play = if play == 0
+@@ -752,7 +754,7 @@
+    let result = unsafe {
+       RENDER.wait()(
+          message, index, item, width, height, scale, a7, a8, a9, a10, a11, a12, play, a14, a15,
+-         a16, context,
++         a16, a17, context,
+       )
+    };
+    RENDERING_MEDIA.set(outer);
+--- a/crates/runtime-desktop/src/ready.rs
++++ b/crates/runtime-desktop/src/ready.rs
+@@ -25,8 +25,10 @@
+ use phoenix_runtime::gateway;
+ use phoenix_sigs::locate::ready;
+ 
+-/// The session's READY handler, a future's poll `fn(out, self, cx) -> out`.
+-type HandlerFn = unsafe extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8;
++/// The session's READY handler, a future's poll `fn(out, self, cx, ..) -> out`.
++/// Forwards up to 8 arguments to match `ready::ready_source`'s arity bound.
++type HandlerFn =
++   unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, usize, usize, usize) -> *mut u8;
+ /// `serde_json::from_slice::<ReadySupplemental>`, `fn(out, ptr, len) -> out`.
+ type SupplementalFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
+ /// The gateway frame's text accessor, `fn(&Arc<Frame>) -> &str`, a Rust-ABI
+@@ -185,13 +187,22 @@
+    Some(at)
+ }
+ 
+-extern "C" fn handler_ready(out: *mut u8, this: usize, cx: usize, rest: usize) -> *mut u8 {
++extern "C" fn handler_ready(
++   out: *mut u8,
++   a1: usize,
++   a2: usize,
++   a3: usize,
++   a4: usize,
++   a5: usize,
++   a6: usize,
++   a7: usize,
++) -> *mut u8 {
+    // The jump is written just before `HANDLER` is set, all before Discord
+    // runs.
+    let original = *HANDLER.wait();
+    let outer = IN_HANDLER.replace(true);
+    // SAFETY: the trampoline runs the original poll with Phoenix's arguments.
+-   let polled = unsafe { original(out, this, cx, rest) };
++   let polled = unsafe { original(out, a1, a2, a3, a4, a5, a6, a7) };
+    IN_HANDLER.set(outer);
+    polled
+ }
+--- a/crates/sigs/src/index/mod.rs
++++ b/crates/sigs/src/index/mod.rs
+@@ -1327,17 +1327,19 @@
+       }
+    }
+ 
++   /// Synthetic Mach-O function boundaries, encoded as byte deltas from BASE - 1.
++   pub fn macho(mut code: Vec<u8>, starts: &[u8]) -> Image<'static> {
++      let end = BASE + code.len();
++      code.extend_from_slice(starts);
++      let mut image = image(Format::MachO, code);
++      image.function_starts = Some(FunctionStarts::new(end, starts.len(), BASE - 1));
++      image
++   }
++
+    /// `read` over one arm64 function of `words` with the index it is in.
+    pub fn arm64<T>(words: &[u32], read: impl Fn(&Index<'_>) -> T) -> T {
+-      let mut code = words
+-         .iter()
+-         .flat_map(|word| word.to_le_bytes())
+-         .collect::<Vec<_>>();
+-      // The list of function starts: one, a byte past `BASE - 1`.
+-      code.push(1);
+-      let mut image = image(Format::MachO, code);
+-      image.function_starts = Some(FunctionStarts::new(BASE + 4 * words.len(), 1, BASE - 1));
+-      read(&Index::new(&image, Isa::Aarch64))
++      let code = words.iter().flat_map(|word| word.to_le_bytes()).collect();
++      read(&Index::new(&macho(code, &[1]), Isa::Aarch64))
+    }
+ }
+ 
+--- a/crates/sigs/src/locate/autocomplete.rs
++++ b/crates/sigs/src/locate/autocomplete.rs
+@@ -98,13 +98,13 @@
+          .any(|step| step.op == Op::Move { dst: ret, src: slot })
+ }
+ 
+-/// Both x64 builders take twelve integer-class words, including the return
++/// Both x64 builders take fourteen integer-class words, including the return
+ /// slot. The original slot is saved in the prologue and receives the final
+ /// state copy.
+ pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
+    let func = builder(ix)?;
+    let build = func.start;
+-   if crate::locate::stack_arity(ix, &func) != Some(12) {
++   if crate::locate::stack_arity(ix, &func) != Some(14) {
+       return Err("autocomplete builder argument count changed".into());
+    }
+    let first = ix.isa.arg(0).ok_or("no return slot")?;
+--- a/crates/sigs/src/locate/channel.rs
++++ b/crates/sigs/src/locate/channel.rs
+@@ -444,17 +444,61 @@
+    pub on_click:     usize,
+ }
+ 
++/// Finds the `tb-members` load in `nav/toolbar.rs`, handling builds where
++/// `tb-members-host` or Leyline field helpers also load the same prefix.
++fn toolbar_members_load<'ix>(
++   ix: &'ix Index<'_>,
++   id_arg: Reg,
++   len_arg: Reg,
++) -> Found<(usize, usize, Func<'ix>)> {
++   if let Ok((load, members_id)) = exact_load(ix, TOOLBAR_MEMBERS_ID) {
++      let toolbar = ix
++         .function(load)
++         .ok_or_else(|| format!("the members button id load at {load:#x} is in no function"))?;
++      return Ok((load, members_id, toolbar));
++   }
++   let toolbar_funcs = ix.source("nav/toolbar.rs");
++   let len = u64::try_from(TOOLBAR_MEMBERS_ID.len()).unwrap_or(0);
++   let mut hits = Vec::new();
++   for at in ix.text(TOOLBAR_MEMBERS_ID) {
++      for (load, members_id) in ix.loads_of(at..at + 1) {
++         let Some(func) = ix.function(load) else {
++            continue;
++         };
++         if !toolbar_funcs.iter().any(|it| it.start == func.start) {
++            continue;
++         }
++         let steps = func.flat_steps();
++         let mut loaded = false;
++         let mut matched = false;
++         flow::walk(ix.isa, &steps, |_, step, regs| {
++            loaded |= step.at == load;
++            if let Op::Call(_) = step.op
++               && loaded
++               && !matched
++               && regs[usize::from(id_arg)] == Val::Addr(members_id)
++               && regs[usize::from(len_arg)] == Val::Imm(len)
++            {
++               matched = true;
++            }
++         });
++         if matched {
++            hits.push((load, members_id, func));
++         }
++      }
++   }
++   one("tb-members load", &hits)
++}
++
+ /// Finds [`ChannelToolbar`] from the member list button's id.
+ ///
+ /// The function loading the id builds the button with the first call that
+ /// takes the id, sets its click handler, and appends it to the toolbar it
+ /// returns with the last call before its first return past the build.
+ pub fn channel_toolbar(ix: &Index<'_>) -> Found<ChannelToolbar> {
+-   let (load, members_id) = exact_load(ix, TOOLBAR_MEMBERS_ID)?;
+-   let toolbar = ix
+-      .function(load)
+-      .ok_or_else(|| format!("the members button id load at {load:#x} is in no function"))?;
+    let id_arg = ix.isa.slot_arg(0).ok_or("no id argument register")?;
++   let len_arg = ix.isa.slot_arg(1).ok_or("no id length argument register")?;
++   let (load, members_id, toolbar) = toolbar_members_load(ix, id_arg, len_arg)?;
+    let steps = toolbar.flat_steps();
+ 
+    let mut builds = Vec::new();
+--- a/crates/sigs/src/locate/chat.rs
++++ b/crates/sigs/src/locate/chat.rs
+@@ -67,8 +67,17 @@
+       .max_by_key(|func| func.flat_callers().iter().count())
+       .copied()
+       .ok_or("message command runner has no callers")?;
+-   // 101557 also runs reply from a second closure, so the menu's item picks
+-   // between them.
++   let in_context_menu = |run: usize| {
++      let menus = ix.source("chat/context_menu.rs");
++      item_sites(ix, run)
++         .into_iter()
++         .filter(|(builder, _)| menus.iter().any(|m| m.start == builder.start))
++         .map(|(builder, _)| builder.start)
++         .collect::<Vec<_>>()
++   };
++   // 101557 also runs reply from a second closure, so the menu's item (or the
++   // `chat/context_menu.rs` builder when 2.0.101989 outlines item naming into
++   // a shared tail) picks between them.
+    let callback = |via: usize, command, id: &[u8]| {
+       let mut found = ix
+          .func(via)?
+@@ -78,7 +87,23 @@
+          .copied()
+          .collect::<Vec<_>>();
+       if found.len() > 1 {
+-         found.retain(|func| handler(ix, func).is_ok_and(|run| menu_item_runs(ix, id, run)));
++         let by_id: Vec<_> = found
++            .iter()
++            .copied()
++            .filter(|func| handler(ix, func).is_ok_and(|run| menu_item_runs(ix, id, run)))
++            .collect();
++         if by_id.is_empty() {
++            let by_menu: Vec<_> = found
++               .iter()
++               .copied()
++               .filter(|func| handler(ix, func).is_ok_and(|run| !in_context_menu(run).is_empty()))
++               .collect();
++            if !by_menu.is_empty() {
++               found = by_menu;
++            }
++         } else {
++            found = by_id;
++         }
+       }
+       match found.as_slice() {
+          [func] => Ok(*func),
+@@ -92,18 +117,23 @@
+       ))
+    };
+    // 101557 inlines the shim, so each callback calls the runner itself.
+-   let (reply, edit) = both(shim.start).or_else(|err| both(runner.start).map_err(|_| err))?;
++   let (reply, edit) = both(shim.start)
++      .or_else(|err| both(runner.start).map_err(|direct| format!("{err}; direct: {direct}")))?;
+    let pane_type = pane_type(ix, &edit)?;
+    if pane_type != self::pane_type(ix, &reply)? {
+       return Err("reply and edit check different pane types".to_owned());
+    }
+    let (reply, edit) = (handler(ix, &reply)?, handler(ix, &edit)?);
+    // The numbers are the enum's order, so the menu's own items confirm them.
+-   for (id, handler) in [(&b"reply"[..], reply), (b"edit", edit)] {
+-      if !menu_item_runs(ix, id, handler) {
++   // On 2.0.101989 where the builder delegates item naming to a shared tail,
++   // confirm both handlers come from the same `chat/context_menu.rs` builder.
++   let named_both = menu_item_runs(ix, b"reply", reply) && menu_item_runs(ix, b"edit", edit);
++   if !named_both {
++      let reply_menus = in_context_menu(reply);
++      let edit_menus = in_context_menu(edit);
++      if !reply_menus.iter().any(|m| edit_menus.contains(m)) {
+          return Err(format!(
+-            "the menu's {:?} item does not run {handler:#x}",
+-            String::from_utf8_lossy(id)
++            "the menu's reply ({reply:#x}) and edit ({edit:#x}) items share no context_menu builder"
+          ));
+       }
+    }
+--- a/crates/sigs/src/locate/commands.rs
++++ b/crates/sigs/src/locate/commands.rs
+@@ -310,10 +310,12 @@
+    pub collect:      Callee,
+    /// `convert(out, state, entry, intl, intl_vtable) -> Command`.
+    pub convert:      Callee,
+-   /// `matcher(out, state, channel, text, len, intl, intl_vtable) ->
++   /// `matcher(out, state, channel, text, len, [extra_u64, extra_u8,] intl, intl_vtable) ->
+    /// Option<Matched>`, `Matched` being the command, the section's `String`,
+    /// a flag byte, then the `&str` after the name.
+    pub matcher:      Callee,
++   /// How many arguments `matcher` takes (7 through 2.0.101652, 9 from 2.0.101989).
++   pub matcher_args: usize,
+    /// `by_id(out, state, channel, id, len, intl, intl_vtable) ->
+    /// Option<Command>` for a `-{kind}` id.
+    pub by_id:        Callee,
+@@ -353,10 +355,21 @@
+          ![collect.start, matcher.func].contains(&func.start) && !collected.contains(&func.start)
+       })
+       .one("built-in command by id")?;
++   let matcher_arity = reached_arity(ix, &ix.func(matcher.func)?);
++   let matcher_args = match matcher_arity {
++      None => 7,
++      Some(arity) if arity <= 7 => 7,
++      Some(9) => 9,
++      Some(arity) => {
++         return Err(format!(
++            "the built-in command matcher at {:#x} takes {arity} arguments, not 7 or 9",
++            matcher.func
++         ));
++      },
++   };
+    for (func, most, what) in [
+       (collect.start, 2, "collect"),
+       (convert.start, 5, "convert"),
+-      (matcher.func, 7, "matcher"),
+       (by_id.start, 7, "lookup by id"),
+    ] {
+       at_most(ix, func, most, what)?;
+@@ -365,6 +378,7 @@
+       collect: Callee::of(ix, &collect),
+       convert: Callee::of(ix, &convert),
+       matcher,
++      matcher_args,
+       by_id: Callee::of(ix, &by_id),
+       command_size,
+       id_at,
+--- a/crates/sigs/src/locate/gpui_layout.rs
++++ b/crates/sigs/src/locate/gpui_layout.rs
+@@ -160,7 +160,7 @@
+ pub struct GpuiLayout {
+    pub style:  StyleOffsets,
+    pub div:    DivLayout,
+-   pub switch: SwitchLayout,
++   pub switch: Option<SwitchLayout>,
+    pub button: ButtonLayout,
+ }
+ 
+@@ -1060,23 +1060,25 @@
+ pub fn gpui_layouts(ix: &Index<'_>, gpui: &Gpui) -> Found<GpuiLayout> {
+    let div = div_layout(ix, gpui)?;
+ 
+-   let (on_change, switch_size) =
+-      handler_store(ix, gpui.switch_on_change).ok_or("Switch::on_change Rc store not found")?;
+-   let switch_size = fits("Switch", switch_size, layout::SCRATCH_CAP)?;
+-   let label = option_string_field(ix, gpui.switch_label).ok_or("Switch::label not found")?;
+-   let description =
+-      option_string_field(ix, gpui.switch_desc).ok_or("Switch::description not found")?;
+-   if label.max(description) + 24 > switch_size || on_change + 16 > switch_size {
+-      return Err("Switch fields sit past the Switch".to_owned());
+-   }
+-   check(ix, "Switch::new", gpui.switch_new, switch_size, &[
+-      on_change,
+-   ])?;
+-   let switch = SwitchLayout {
+-      size: switch_size,
+-      label,
+-      description,
+-      on_change,
++   let switch = if let Some(sw) = gpui.switch {
++      let (on_change, switch_size) =
++         handler_store(ix, sw.switch_on_change).ok_or("Switch::on_change Rc store not found")?;
++      let switch_size = fits("Switch", switch_size, layout::SCRATCH_CAP)?;
++      let label = option_string_field(ix, sw.switch_label).ok_or("Switch::label not found")?;
++      let description =
++         option_string_field(ix, sw.switch_desc).ok_or("Switch::description not found")?;
++      if label.max(description) + 24 > switch_size || on_change + 16 > switch_size {
++         return Err("Switch fields sit past the Switch".to_owned());
++      }
++      check(ix, "Switch::new", sw.switch_new, switch_size, &[on_change])?;
++      Some(SwitchLayout {
++         size: switch_size,
++         label,
++         description,
++         on_change,
++      })
++   } else {
++      None
+    };
+ 
+    let (on_click, button_size) =
+--- a/crates/sigs/src/locate/mana_theme.rs
++++ b/crates/sigs/src/locate/mana_theme.rs
+@@ -123,7 +123,7 @@
+       return Err(format!("ManaTheme TypeId not found in {global:?}"));
+    }
+    let (set_global, drop_in_place, size) = locate_set_global(ix, &type_ids)?;
+-   let sync_theme = locate_sync_theme(ix, set_global)?;
++   let sync_theme = locate_sync_theme(ix, set_global, readers)?;
+    let sync_pool = locate_sync_pool(ix, set_global, sync_theme, readers)?;
+    let get_mut = locate_get_mut(ix)?;
+    let colors_size = decode_colors_size(ix, get_mut)?;
+@@ -683,25 +683,61 @@
+ /// `App::set_global::<ManaTheme>` invokes immediately afterwards to rebuild
+ /// Discord's GPUI component `Theme` global (colors, fonts, shadows) from the
+ /// newly installed `ManaTheme`.
+-fn locate_sync_theme(ix: &Index<'_>, set_global: usize) -> Found<usize> {
++fn locate_sync_theme(ix: &Index<'_>, set_global: usize, readers: &[usize]) -> Found<usize> {
+    let func = ix.func(set_global)?;
+-   let shadow_loaders: Vec<usize> = ix
++   let mut shadow_loaders: Vec<usize> = ix
+       .literal(b"shadow-low")
+       .iter()
+       .map(|f| f.start)
+       .collect();
++   shadow_loaders.sort_unstable();
++   shadow_loaders.dedup();
++   let loads_shadow = |callee: usize| shadow_loaders.binary_search(&callee).is_ok();
+    let mut next_callees = Vec::new();
+    for caller in func.callers() {
+       let calls = caller.calls();
+       for pair in calls.windows(2) {
+-         if pair[0] == set_global && shadow_loaders.binary_search(&pair[1]).is_ok() {
++         if pair[0] == set_global && loads_shadow(pair[1]) {
+             next_callees.push(pair[1]);
+          }
+       }
+    }
+    next_callees.sort_unstable();
+    next_callees.dedup();
+-   one("ManaTheme sync_theme", &next_callees)
++   if !next_callees.is_empty() {
++      return one("ManaTheme sync_theme", &next_callees);
++   }
++   // Builds since 2.0.101989 move the `"shadow-low"` load into a theme reader
++   // called by `sync_theme` (which is still called right after `set_global`).
++   let mut via_helper = Vec::new();
++   for caller in func.callers() {
++      let calls = caller.calls();
++      for pair in calls.windows(2) {
++         if pair[0] != set_global {
++            continue;
++         }
++         let callee = pair[1];
++         if ix.func(callee).is_ok_and(|cf| {
++            cf.calls().iter().any(|call| {
++               loads_shadow(*call)
++                  || readers.contains(call)
++                  || ix.func(*call).is_ok_and(|f| {
++                     f.calls()
++                        .iter()
++                        .any(|c| loads_shadow(*c) || readers.contains(c))
++                  })
++            })
++         }) && crate::locate::abi::Abi::plain(&[crate::locate::abi::Arg::Ptr])
++            .check(ix, "ManaTheme sync_theme", callee)
++            .is_ok()
++         {
++            via_helper.push(callee);
++         }
++      }
++   }
++   via_helper.sort_unstable();
++   via_helper.dedup();
++   one("ManaTheme sync_theme", &via_helper)
+ }
+ 
+ /// Locates the `fn(*const c_void, *mut c_void) -> bool` pool sync helper
+--- a/crates/sigs/src/locate/menu.rs
++++ b/crates/sigs/src/locate/menu.rs
+@@ -1014,8 +1014,13 @@
+    /// step for all three menus and Linux one per menu, so the addresses
+    /// repeat with the build.
+    pub rows:  usize,
+-   /// Which argument after the return slot holds the id.
++   /// Which argument after the return slot holds the id (or a pointer to the
++   /// options struct holding the id when [`Self::id_deref`] is `Some`).
+    pub id_arg: usize,
++   /// Byte offset to dereference from `id_arg` when the menu takes an options
++   /// struct pointer (e.g. `user_menu` outer wrapper in 2.0.101989).
++   #[serde(default)]
++   pub id_deref: Option<usize>,
+    /// `None` when the menu is built from the message menu's `MenuItem`s.
+    pub items: Option<ItemMenu>,
+ }
+@@ -1260,10 +1265,15 @@
+                build,
+                rows,
+                id_arg: 0,
++               id_deref: None,
+                items: None,
+             })
+          },
+-         Err(err) => item_menu(ix, build).map_err(|other| format!("{what} menu: {err}; {other}")),
++         Err(err) => {
++            item_menu(ix, build)
++               .or_else(|_| caller_options_menu(ix, build, item_size))
++               .map_err(|other| format!("{what} menu: {err}; {other}"))
++         },
+       }
+    };
+    let menus = TargetMenus {
+@@ -1330,6 +1340,7 @@
+       build,
+       rows,
+       id_arg,
++      id_deref: None,
+       items: Some(ItemMenu {
+          size,
+          push,
+@@ -1341,6 +1352,72 @@
+    })
+ }
+ 
++/// From 2.0.101989 the user menu builder emits 0x28-byte descriptors that its
++/// sole caller converts into `Vec<MenuItem>` and passes to the rows step, while
++/// reading the target id from `[options + 8]` of an options pointer argument.
++#[cfg(desktop_locators)]
++fn caller_options_menu(ix: &Index<'_>, build: usize, item_size: usize) -> Found<TargetMenu> {
++   let caller = ix.func(build)?.callers().one("menu outer builder")?;
++   crate::locate::hookable(ix, caller.start)?;
++   if crate::locate::stack_arity(ix, &caller).is_some_and(|args| args > 8) {
++      return Err(format!(
++         "menu outer builder {:#x} takes more than 8 args",
++         caller.start
++      ));
++   }
++   let rows = menu_rows(ix, caller.start, item_size)?;
++   let steps = caller.flat_steps();
++   let head = &steps[..steps.len().min(MENU_HEAD)];
++   let regs = regs_of(ix, head);
++   let sret_slots = usize::from(ix.isa.arg(0) == Some(ix.isa.sret()));
++   let mut found = Vec::new();
++   let options = |steps: &[Step], reg| {
++      let mut tag = false;
++      let mut id = false;
++      flow::follow(ix.isa, steps, reg, |step, holds| {
++         if matches!(step.op, Op::CmpMem { base, offset: 0, size: 1, value: 0 } if holds(base)) {
++            tag = true;
++         }
++         if matches!(step.op, Op::Load { base, offset: 8, size: 8, .. } if holds(base)) {
++            id = true;
++         }
++      });
++      tag && id
++   };
++   // SysV passes the options pointer in a register, Win64 on the stack.
++   for index in 0..=6 {
++      if ix.isa.slot_arg(index).is_some_and(|arg| options(head, arg)) {
++         found.push(index);
++      }
++   }
++   for (at, step) in head.iter().enumerate() {
++      if let Op::Load {
++         reg,
++         base,
++         offset,
++         size: 8,
++      } = step.op
++         && let Val::Stack(slot) = regs[at][usize::from(base)]
++         && let Some(arg) = crate::locate::stack_arg(ix, slot + offset)
++         && let Some(index) = arg.checked_sub(sret_slots)
++         && index <= 6
++         && options(&head[at + 1..], reg)
++      {
++         found.push(index);
++      }
++   }
++   found.sort_unstable();
++   found.dedup();
++   let id_arg = one("menu options argument", &found)?;
++   Ok(TargetMenu {
++      build: caller.start,
++      rows,
++      id_arg,
++      id_deref: Some(8),
++      items: None,
++   })
++}
++
+ /// The server menu's push when `callee` is one: `grow_one` where 2.0.101557
+ /// inlines it, else a push whose head copies a fixed item size. The builder's
+ /// most-called callee there is `_Unwind_Resume`, which neither matches.
+--- a/crates/sigs/src/locate/modal.rs
++++ b/crates/sigs/src/locate/modal.rs
+@@ -58,9 +58,7 @@
+    /// How many arguments the overlay render takes, the window and its
+    /// context last: five, four from build 2383.
+    pub overlay_args:        usize,
+-   /// Set when the hooked render is the overlay list itself, which other
+-   /// windows call too, and only calls with this scope are the main window's.
+-   pub overlay_scope:       Option<Scope>,
++   pub overlay_hook:        OverlayHook,
+    pub vec_push_any:        VecPush,
+    pub modal_new:           usize,
+    pub modal_into_any:      usize,
+@@ -86,6 +84,14 @@
+    pub scale:    usize,
+ }
+ 
++/// Where the workspace reaches the overlay renderer.
++#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
++pub enum OverlayHook {
++   Entry,
++   Call(usize),
++   Scoped(Scope),
++}
++
+ /// The scope argument the main window's overlay thunk passes the overlay list.
+ #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+ pub struct Scope {
+@@ -160,7 +166,7 @@
+       .filter_map(|setter| ix.func(setter).ok())
+       .filter(|func| func.size() <= 0x180 && copies(ix.isa, &func.flat_steps(), size))
+       .collect::<Vec<_>>();
+-   let (overlay, overlay_args, overlay_scope) = overlay_render(ix)?;
++   let (overlay, overlay_args, overlay_hook) = overlay_render(ix)?;
+    if !OVERLAY_ARGS.contains(&overlay_args) {
+       return Err(format!(
+          "Workspace::render_overlays takes {overlay_args} arguments"
+@@ -175,7 +181,7 @@
+    Ok(Modal {
+       overlay_render: overlay.start,
+       overlay_args,
+-      overlay_scope,
++      overlay_hook,
+       vec_push_any,
+       modal_new,
+       modal_into_any,
+@@ -302,15 +308,12 @@
+ /// detour forwards.
+ const OVERLAY_ARGS: std::ops::RangeInclusive<usize> = 4..=12;
+ 
+-/// The overlay render that runs every frame, how many arguments it takes, and
+-/// the scope that picks out the main window's calls when that render is shared.
+-/// Before 2383 that is [`overlay_draw`], which drew every overlay. From 2383 a
+-/// list render calls it per open overlay that is not a profile and returns the
+-/// `Vec<AnyElement>`, and the main window reaches the list through a thunk that
+-/// sets the scope argument, so the thunk takes one argument fewer. From 101321
+-/// the arm64 thunk is a 16-byte tail call too short for sunhook's jump, so the
+-/// list is hooked and told the main window's calls by the scope the thunk sets.
+-fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize, Option<Scope>)> {
++/// The overlay render that runs every frame, its argument count and hook.
++///
++/// A workspace can call the shared overlay list directly while a call popout
++/// still uses the short thunk with the same scope. Only hooking the thunk
++/// misses the workspace. On arm64 the hook backend only supports entries.
++fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize, OverlayHook)> {
+    const THUNK: usize = 0x40;
+    let draw = overlay_draw(ix)?;
+    let arity = |func: &Func<'_>| stack_arity(ix, func).unwrap_or(5);
+@@ -319,22 +322,60 @@
+       .callers()
+       .filter(|caller| caller.loads().iter().any(|target| dialogs.contains(target)));
+    if lists.is_empty() {
+-      return Ok((draw, arity(&draw), None));
++      return Ok((draw, arity(&draw), OverlayHook::Entry));
+    }
+    let list = lists.one("overlay list render")?;
+    let thunk = list
+       .callers()
+       .filter(|caller| caller.size() <= THUNK)
+-      .one("main window overlay render")?;
++      .one("overlay scope thunk")?;
+    let args = stack_arity(ix, &list)
+       .map_or_else(|| shifted_args(ix, &thunk), |arity| arity.checked_sub(1))
+       .ok_or("overlay list render's arguments did not decode")?;
++   let scope = thunk_scope(ix, &thunk);
++   if matches!(ix.isa, Isa::X86_64 { .. })
++      && let Some(scope) = scope
++      && let Some(site) = workspace_call(ix, &list, scope)?
++   {
++      return Ok((list, args + 1, OverlayHook::Call(site)));
++   }
+    if entry_hookable(ix, thunk.start).is_ok() {
+-      return Ok((thunk, args, None));
++      return Ok((thunk, args, OverlayHook::Entry));
+    }
+-   let scope = thunk_scope(ix, &thunk).ok_or("the main window overlay thunk sets no scope")?;
++   let scope = scope.ok_or("the overlay thunk sets no scope")?;
+    entry_hookable(ix, list.start)?;
+-   Ok((list, args + 1, Some(scope)))
++   Ok((list, args + 1, OverlayHook::Scoped(scope)))
++}
++
++/// The workspace swaps in its overlay state, renders the list, then restores
++/// the previous state with the same helper. The root's fallback render and
++/// the call popout also pass this scope but do not bracket the call.
++fn workspace_call(ix: &Index<'_>, list: &Func<'_>, scope: Scope) -> Found<Option<usize>> {
++   let arg = ix
++      .isa
++      .arg(scope.arg)
++      .ok_or("overlay scope is not in a register")?;
++   let mut sites = Vec::new();
++   for caller in list.callers() {
++      for &[(_, save), (site, render), (_, restore)] in caller.calls_at().array_windows() {
++         if render != list.start || save != restore || save == render {
++            continue;
++         }
++         walk(ix.isa, &caller.steps(), |_, step, regs| {
++            if step.at == site
++               && regs[usize::from(arg)] == Val::Imm(u64::from(scope.value))
++               && super::rows::hookable(ix, step)
++            {
++               sites.push(site);
++            }
++         });
++      }
++   }
++   match sites.as_slice() {
++      [] => Ok(None),
++      [site] => Ok(Some(*site)),
++      _ => Err("ambiguous workspace overlay call".to_owned()),
++   }
+ }
+ 
+ /// The constant a thunk passes in an argument register before it tails into
+@@ -960,7 +1001,6 @@
+ /// `on_next_frame_notify` (which boxes a 12-byte closure) reached from the
+ /// `modal-layer-scrim` calls.
+ pub fn animation_frame(ix: &Index<'_>) -> Found<usize> {
+-   const ROOT_STEPS: usize = 56;
+    const DEPTH: usize = 4;
+    const VISITS: usize = 96;
+    let scrim = one("modal-layer-scrim", &ix.text(b"modal-layer-scrim"))?;
+@@ -969,16 +1009,18 @@
+       .into_iter()
+       .filter_map(|(site, _)| Some((ix.function(site)?.steps(), site)))
+       .flat_map(|(steps, site)| {
+-         let after = steps
++         // The scrim's animation is one of the first two calls. Inlining
++         // the element ID hash can put dozens of instructions between them.
++         steps
+             .into_iter()
+             .skip_while(move |step| step.at != site)
+-            .skip(1);
+-         after.take(ROOT_STEPS).filter_map(|step| {
+-            match step.op {
++            .skip(1)
++            .take_while(|step| step.op != Op::Ret)
++            .filter_map(|step| match step.op {
+                Op::Call(callee) => Some(callee),
+                _ => None,
+-            }
+-         })
++            })
++            .take(2)
+       })
+       .filter(|&callee| ix.func(callee).is_ok())
+       .collect::<BTreeSet<usize>>();
+@@ -1090,3 +1132,26 @@
+    };
+    boxes && steps.iter().any(indirect)
+ }
++
++#[test]
++fn only_the_workspace_brackets_the_scoped_overlay_call() {
++   use crate::index::test_image::{BASE, macho};
++
++   let find = |scope, restore| {
++      // render at +0, swap at +1 and a decoy at +2. A popout calls render
++      // with the same scope but does not swap the workspace state.
++      let code = vec![
++         0xC3, 0xC3, 0xC3, 0xB9, 0xFF, 0, 0, 0, // mov ecx, 255
++         0xE8, 0xF3, 0xFF, 0xFF, 0xFF, // call render
++         0xC3, 0xE8, 0xEE, 0xFF, 0xFF, 0xFF, // call swap
++         0xB9, scope, 0, 0, 0, 0xE8, 0xE3, 0xFF, 0xFF, 0xFF, // call render
++         0xE8, restore, 0xFF, 0xFF, 0xFF, 0xC3,
++      ];
++      let image = macho(code, &[1, 1, 1, 1, 11]);
++      let ix = Index::new(&image, Isa::X86_64 { win64: false });
++      workspace_call(&ix, &ix.func(BASE).unwrap(), Scope { arg: 3, value: 255 })
++   };
++   assert_eq!(find(255, 0xDF), Ok(Some(BASE + 24)));
++   assert_eq!(find(2, 0xDF), Ok(None));
++   assert_eq!(find(255, 0xE0), Ok(None));
++}
+--- a/crates/sigs/src/locate/profile_roles.rs
++++ b/crates/sigs/src/locate/profile_roles.rs
+@@ -334,21 +334,27 @@
+ /// the flag at the byte, select every role, and always select 2.
+ fn split_toggle(ix: &Index<'_>, label: &Func<'_>) -> Found<Vec<CodePatch>> {
+    let list = label.callers().one("profile roles list")?;
+-   let section = list.callers().one("profile roles section")?;
++   let sections = list.callers();
++   if sections.is_empty() {
++      return Err("profile roles section matched 0 times".into());
++   }
+    let mut found = Vec::new();
+-   for caller in section.callers().iter() {
+-      let steps = caller.flat_steps();
+-      let mut helper = None;
+-      for (at, step) in steps.iter().enumerate() {
+-         let Op::Call(target) = step.op else {
+-            continue;
+-         };
+-         if target == section.start {
+-            if let Some((from, shown)) = helper.take() {
+-               found.push((shown, no_toggle(ix, &steps[from..at])));
++   for section in sections.iter() {
++      for caller in section.callers().iter() {
++         let steps = caller.flat_steps();
++         let mut helper = None;
++         for (at, step) in steps.iter().enumerate() {
++            let Op::Call(target) = step.op else {
++               continue;
++            };
++            if target == section.start {
++               if let Some((from, shown)) = helper.take() {
++                  found.push((shown, no_toggle(ix, &steps[from..at])));
++               }
++            } else if let Some(shown) = ix.function(target).and_then(|func| shown_roles(ix, &func))
++            {
++               helper = Some((at, shown));
+             }
+-         } else if let Some(shown) = ix.function(target).and_then(|func| shown_roles(ix, &func)) {
+-            helper = Some((at, shown));
+          }
+       }
+    }
+--- a/crates/sigs/src/locate/ready.rs
++++ b/crates/sigs/src/locate/ready.rs
+@@ -26,7 +26,7 @@
+       .ok_or_else(|| format!("READY handler at {ready:#x} makes no call"))?;
+    let parse = ix.func(first)?;
+    let callers = parse.callers().len();
+-   if callers < 3 {
++   if callers < 2 {
+       return Err(format!(
+          "READY's first call at {first:#x} has {callers} callers, too few for its parse"
+       ));
+@@ -55,16 +55,47 @@
+    Ok(first)
+ }
+ 
+-/// The session's READY parse for text under 2 MB, `fn(out, ptr, len) -> out`:
+-/// the caller of [`ready_parse`] that stores the text it takes into its reader
+-/// as it opens.
++/// The session's READY parse for text under 2 MB.
++///
++/// Takes `fn(out, ptr, len) -> out` (or `fn(out, state, ptr, len, ..) -> out`
++/// from 2.0.101989): the caller of [`ready_parse`] that stores the text it
++/// takes into its reader.
+ pub fn ready_text(ix: &Index<'_>, parse: &Func<'_>) -> Found<usize> {
+    let ptr = ix.isa.slot_arg(0).ok_or("no text argument register")?;
+    let len = ix.isa.slot_arg(1).ok_or("no length argument register")?;
+-   parse
++   let direct = parse
+       .callers()
+       .filter(|func| stores_text(func, ptr, len))
+       .one("READY text parse")
++      .map(|func| func.start);
++   if direct.is_ok() {
++      return direct;
++   }
++   // From 2.0.101989, `ready_text` takes `(out, state, ptr, len, ..)` and
++   // copies `(ptr, len)` into callee-saved registers before storing them into
++   // the `SliceRead` deeper in the body.
++   let (Some(ptr2), Some(len2)) = (ix.isa.slot_arg(1), ix.isa.slot_arg(2)) else {
++      return direct;
++   };
++   let callers = parse.callers();
++   // Linux outlines the reader setup. Its caller stores the text pair.
++   if matches!(ix.isa, crate::index::Isa::X86_64 { win64: false }) {
++      return callers.callers().filter(|func| {
++         ix.call_sites(func.start).into_iter().any(|site| {
++            let Some(caller) = ix.function(site) else { return false };
++            let steps = caller.steps();
++            let Some(at) = steps.iter().position(|step| step.at == site) else { return false };
++            let Some(call) = steps[..at].iter().rposition(flow::calls) else { return false };
++            let tail = &steps[call + 1..at];
++            // The frame accessor returns the slice in rax and rdx.
++            matches!(tail.first().map(|s| s.op), Some(Op::Move { dst, src }) if dst == len2 && src == ptr2)
++               && tail.iter().any(|s| s.op == Op::Move { dst: ptr2, src: ix.isa.ret() })
++         })
++      }).one("READY text parse").map(|func| func.start);
++   }
++   callers
++      .filter(|func| stores_text_tracked(ix, func, ptr2, len2))
++      .one("READY text parse")
+       .map(|func| func.start)
+ }
+ 
+@@ -75,7 +106,7 @@
+    /// The handler, a future's poll `fn(out, self, cx) -> out` that passes the
+    /// text to [`ready_text`].
+    pub handler: usize,
+-   /// `fn(&Arc<Frame>) -> &str`. Discord reads READY's text through it again
++   /// `fn(&Frame) -> &str`. Discord reads READY's text through it again
+    /// after the parse to hydrate guilds from the spans the parse recorded.
+    pub text:    usize,
+ }
+@@ -83,37 +114,119 @@
+ /// The caller of [`ready_text`] at `text` and the call whose result it passes
+ /// as the text.
+ pub fn ready_source(ix: &Index<'_>, text: usize) -> Found<ReadySource> {
+-   let ptr = ix.isa.slot_arg(0).ok_or("no text argument register")?;
++   let ptr0 = ix.isa.slot_arg(0).ok_or("no text argument register")?;
++   let ptr1 = ix.isa.slot_arg(1);
+    let ret = ix.isa.ret();
+-   let mut found = Vec::new();
+-   for site in ix.call_sites(text) {
+-      let Some(caller) = ix.function(site) else {
+-         continue;
+-      };
+-      let steps = caller.steps();
+-      let Some(at) = steps.iter().position(|step| step.at == site) else {
+-         continue;
+-      };
+-      let Some(call) = steps[..at].iter().rposition(flow::calls) else {
+-         continue;
+-      };
+-      let Op::Call(source) = steps[call].op else {
+-         continue;
+-      };
+-      let mut fed = false;
+-      flow::follow(ix.isa, &steps[call + 1..=at], ret, |step, holds| {
+-         if step.at == site {
+-            fed = holds(ptr);
++   let find = |ptr: Reg| {
++      let mut found = Vec::new();
++      for site in ix.call_sites(text) {
++         let Some(caller) = ix.function(site) else {
++            continue;
++         };
++         let steps = caller.steps();
++         let Some(at) = steps.iter().position(|step| step.at == site) else {
++            continue;
++         };
++         let Some(call) = steps[..at].iter().rposition(flow::calls) else {
++            continue;
++         };
++         let Op::Call(source) = steps[call].op else {
++            continue;
++         };
++         let mut fed = false;
++         flow::follow(ix.isa, &steps[call + 1..=at], ret, |step, holds| {
++            if step.at == site {
++               fed = holds(ptr);
++            }
++         });
++         if fed {
++            found.push((caller.start, source));
+          }
+-      });
+-      if fed {
+-         found.push((caller.start, source));
+       }
++      found
++   };
++   let mut found = find(ptr0);
++   if found.is_empty()
++      && let Some(ptr1) = ptr1
++   {
++      found = find(ptr1);
+    }
+    let (handler, text) = crate::only(found, "READY text source")?;
++   if crate::locate::stack_arity(ix, &ix.func(handler)?).is_some_and(|args| args > 8) {
++      return Err(format!(
++         "READY handler {handler:#x} takes more than 8 arguments"
++      ));
++   }
+    Ok(ReadySource { handler, text })
+ }
+ 
++/// Whether `func` stores `ptr` and `len` (tracked through CFG branches and
++/// callee-saved register copies across its body) to adjacent words.
++fn stores_text_tracked(ix: &Index<'_>, func: &Func<'_>, ptr: Reg, len: Reg) -> bool {
++   const PTR_SEED: isize = 1 << 40;
++   const LEN_SEED: isize = 2 << 40;
++   let mut steps = func.steps();
++   let Some(&first) = steps.first() else {
++      return false;
++   };
++   let sp = ix.isa.sp();
++   steps.splice(
++      0..0,
++      [(ptr, PTR_SEED), (len, LEN_SEED)]
++         .into_iter()
++         .map(|(reg, offset)| crate::index::Step {
++            at: first.at.wrapping_sub(1),
++            len: 0,
++            op: Op::Offset {
++               reg,
++               base: sp,
++               offset,
++            },
++            writeback: None,
++            writes: 0,
++            ..first
++         }),
++   );
++   let mut ptr_stores = Vec::<(Reg, isize)>::new();
++   let mut len_stores = Vec::<(Reg, isize)>::new();
++   flow::walk(ix.isa, &steps, |_, step, regs| {
++      let is_ptr = |reg: Reg| regs[usize::from(reg)] == flow::Val::Stack(PTR_SEED);
++      let is_len = |reg: Reg| regs[usize::from(reg)] == flow::Val::Stack(LEN_SEED);
++      match step.op {
++         Op::Store {
++            value: Value::Reg(value),
++            base,
++            offset,
++            size: 8,
++         } => {
++            if is_ptr(value) {
++               ptr_stores.push((base, offset));
++            }
++            if is_len(value) {
++               len_stores.push((base, offset));
++            }
++         },
++         Op::StorePair {
++            values: [first, second],
++            base,
++            offset,
++            size: 8,
++         } => {
++            if is_ptr(first) {
++               ptr_stores.push((base, offset));
++            }
++            if is_len(second) {
++               len_stores.push((base, offset + 8));
++            }
++         },
++         _ => {},
++      }
++   });
++   ptr_stores
++      .iter()
++      .any(|&(base, offset)| len_stores.contains(&(base, offset + 8)))
++}
++
+ /// Whether `func` stores `ptr` and `len` as it got them to adjacent words.
+ fn stores_text(func: &Func<'_>, ptr: Reg, len: Reg) -> bool {
+    let mut live = 1_u32 << ptr | 1 << len;
+--- a/crates/sigs/src/locate/settings.rs
++++ b/crates/sigs/src/locate/settings.rs
+@@ -354,9 +354,18 @@
+ pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
+    const HEAD: usize = 96;
+ 
+-   let func = ix
+-      .literal(b"privacy-loading")
+-      .one("settings page loading ids load")?;
++   let func = [
++      b"privacy-loading".as_slice(),
++      b"accessibility-loading",
++      b"overlay-loading",
++   ]
++   .into_iter()
++   .find_map(|needle| {
++      ix.literal(needle)
++         .one("settings page loading ids load")
++         .ok()
++   })
++   .ok_or_else(|| "settings page loading ids load matched 0 times".to_owned())?;
+    // The hidden return pointer takes the first argument register on x86-64
+    // and x8 on arm64, so `self` arrives second or first.
+    let this = ix.isa.slot_arg(0).ok_or("no self register")?;
+@@ -1084,8 +1093,13 @@
+          .iter()
+          .any(|step| matches!(step.op, Op::Load { offset: at, size: 1, .. } if at == offset))
+    };
+-   let stores =
++   let stores_direct =
+       |step: &Step| matches!(step.op, Op::Store { offset: at, size: 1, .. } if at == offset);
++   let stores_or_helper = |step: &Step| {
++      stores_direct(step)
++         || matches!(step.op, Op::Call(callee)
++            if ix.func(callee).is_ok_and(|helper| helper.steps().iter().any(stores_direct)))
++   };
+    let found = ix
+       .source("settings/user/host/load.rs")
+       .into_iter()
+@@ -1099,7 +1113,9 @@
+                .filter(|&(_, callee)| callee == handler.start)
+                .any(|(site, _)| {
+                   let call = steps.partition_point(|step| step.at < site);
+-                  steps[call.saturating_sub(REACH)..call].iter().any(stores)
++                  steps[call.saturating_sub(REACH)..call]
++                     .iter()
++                     .any(stores_or_helper)
+                })
+          });
+          setters.count() >= SETTERS
+@@ -1124,9 +1140,10 @@
+ /// Discord's page setter and the select its callers gate it on.
+ ///
+ /// The setter is the one caller of the page-changed handler (`changed`) that
+-/// stores its second argument into its first at the page offset and that a
+-/// select gates. The select is the last call before a call of the setter,
+-/// followed by a compare and a branch.
++/// stores its second argument into its first at the page offset (directly or
++/// through a small helper in 2.0.101989+) and that a select gates. The select
++/// is the last call before a call of the setter, followed by a compare and a
++/// branch.
+ pub fn settings_page_select(
+    ix: &Index<'_>,
+    page_offset: usize,
+@@ -1142,15 +1159,27 @@
+       ix.isa.arg(0).ok_or("no state register")?,
+       ix.isa.arg(1).ok_or("no page register")?,
+    );
++   let stores_page = |steps: &[Step], limit: usize| {
++      steps.iter().take(limit).any(|step| {
++         matches!(step.op, Op::Store { value: Value::Reg(value), base, offset: at, size: 1 }
++            if value == page && base == state && at == offset)
++      })
++   };
+    let mut setters = ix
+       .func(changed)?
+       .callers()
+       .iter()
+       .filter(|func| {
+-         func.flat_steps().iter().take(HEAD).any(|step| {
+-            matches!(step.op, Op::Store { value: Value::Reg(value), base, offset: at, size: 1 }
+-               if value == page && base == state && at == offset)
+-         })
++         let flat = func.flat_steps();
++         stores_page(&flat, HEAD)
++            || flat.iter().take(HEAD).any(|step| {
++               matches!(step.op, Op::Call(callee)
++               if ix.func(callee).is_ok_and(|helper| {
++                  helper.steps().iter().any(|s| {
++                     matches!(s.op, Op::Store { offset: at, size: 1, .. } if at == offset)
++                  })
++               }))
++            })
+       })
+       .map(|func| func.start)
+       .collect::<Vec<_>>();
+--- a/crates/sigs/src/locate/svg.rs
++++ b/crates/sigs/src/locate/svg.rs
+@@ -34,7 +34,7 @@
+ const BUNDLED_SVG: &[u8] = b"features_ui/platform-spotify.svg";
+ 
+ /// GPUI's `Svg` element builders.
+-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+ pub struct SvgBuilders {
+    /// `svg()`: `(sret, &caller_location) -> Svg`.
+    pub new:       usize,
+@@ -54,13 +54,6 @@
+ /// and `into_any` the last call writing the function's own return slot. A
+ /// style setter on the way loads the style box from the `Svg` it takes.
+ pub fn svg_builders(ix: &Index<'_>) -> Found<SvgBuilders> {
+-   /// How many calls after `path` a style setter comes.
+-   const SETTERS: usize = 6;
+-   const HEAD: usize = 16;
+-   let isa = ix.isa;
+-   let (Some(first), Some(second), Some(size_arg)) = (isa.arg(0), isa.arg(1), isa.arg(2)) else {
+-      return Err("no argument registers".to_owned());
+-   };
+    let mut draws = ix
+       .text(BUNDLED_SVG)
+       .into_iter()
+@@ -68,7 +61,37 @@
+       .filter_map(|(site, _)| Some((ix.function(site)?, site)))
+       .collect::<Vec<_>>();
+    draws.dedup_by_key(|(func, _)| func.start);
+-   let (func, load) = one("bundled SVG draw", &draws)?;
++   if draws.is_empty() {
++      return Err("bundled SVG draw matched 0 times".to_owned());
++   }
++   let mut matched = Vec::new();
++   let mut first_err = None;
++   for (func, load) in draws {
++      match svg_builders_in(ix, func, load) {
++         Ok(svg) => {
++            if !matched.contains(&svg) {
++               matched.push(svg);
++            }
++         },
++         Err(err) => {
++            first_err.get_or_insert(err);
++         },
++      }
++   }
++   if matched.is_empty() {
++      return Err(first_err.unwrap_or_else(|| "bundled SVG draw matched 0 times".to_owned()));
++   }
++   one("bundled SVG draw", &matched)
++}
++
++fn svg_builders_in(ix: &Index<'_>, func: Func<'_>, load: usize) -> Found<SvgBuilders> {
++   /// How many calls after `path` a style setter comes.
++   const SETTERS: usize = 6;
++   const HEAD: usize = 16;
++   let isa = ix.isa;
++   let (Some(first), Some(second), Some(size_arg)) = (isa.arg(0), isa.arg(1), isa.arg(2)) else {
++      return Err("no argument registers".to_owned());
++   };
+    // macOS arm64 sets up a call's return slot and arguments in outlined stubs,
+    // so a stub can be the first call after the path load.
+    let steps = func.flat_steps();
+@@ -92,15 +115,21 @@
+       .into_iter()
+       .any(|builder| ix.outlined(builder, 12).is_some())
+    {
+-      return Err(format!("Svg builders resolved to an outlined stub: {new:#x}, {path:#x}"));
++      return Err(format!(
++         "Svg builders resolved to an outlined stub: {new:#x}, {path:#x}"
++      ));
+    }
+    let style_box = after
+       .iter()
+       .skip(1)
+       .take(SETTERS)
+       .find_map(|&setter| {
+-         ix.func(setter).ok()?.flat_steps().iter().take(HEAD).find_map(|step| {
+-            match step.op {
++         ix.func(setter)
++            .ok()?
++            .flat_steps()
++            .iter()
++            .take(HEAD)
++            .find_map(|step| match step.op {
+                Op::Load {
+                   base,
+                   offset,
+@@ -110,8 +139,7 @@
+                   usize::try_from(offset).ok()
+                },
+                _ => None,
+-            }
+-         })
++            })
+       })
+       .ok_or("Svg style box not found")?;
+    // ELF arm64 builds call it from an outlined stub, and ELF builds place
+@@ -171,7 +199,7 @@
+          .filter(|_| (3..=200).contains(&len) && index < 100_000)?;
+       path
+          .iter()
+-         .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(byte))
++         .all(|byte| byte.is_ascii_alphanumeric() || b"/._-:".contains(byte))
+          .then_some(())
+    };
+    let mut slots = ix
+--- a/crates/sigs/src/locate/user_panel.rs
++++ b/crates/sigs/src/locate/user_panel.rs
+@@ -116,6 +116,35 @@
+ /// The most arguments the runtime's detour forwards.
+ pub const MOST_ARGS: usize = 8;
+ 
++/// Registers holding the address of a frame local at each step, tracked across
++/// calls so callee-saved aliases (`lea rsi, [rbp+off]; ...; mov rdx, rsi`) stay
++/// recognized.
++fn track_frame_locals(isa: Isa, steps: &[Step], frames: &[Option<Reg>]) -> Vec<u32> {
++   let mut local_regs = vec![0_u32; steps.len()];
++   let mut mask = 0_u32;
++   for (at, step) in steps.iter().enumerate() {
++      local_regs[at] = mask;
++      if flow::calls(step) {
++         mask &= !isa.caller_saved();
++         continue;
++      }
++      let sets = match step.op {
++         Op::Offset { reg, base, .. }
++            if frames.contains(&Some(base)) || (mask & (1_u32 << base)) != 0 =>
++         {
++            Some(reg)
++         },
++         Op::Move { dst, src } if (mask & (1_u32 << src)) != 0 => Some(dst),
++         _ => None,
++      };
++      mask &= !step.writes;
++      if let Some(reg) = sets {
++         mask |= 1_u32 << reg;
++      }
++   }
++   local_regs
++}
++
+ /// The one call that takes the render's return slot and two of the render's
+ /// locals, the stack `Div` and the `Rc`, as its arguments, set up by the steps
+ /// just before it.
+@@ -175,24 +204,35 @@
+          }
+       }
+    };
+-   let sites = steps
+-      .iter()
+-      .enumerate()
+-      .filter(|&(at, call)| {
+-         let setup = setup(at);
+-         matches!(call.op, Op::Call(_))
+-            && (isa == Isa::Aarch64 || CALL_LENS.contains(&call.len))
+-            && held[at]
+-            && local(setup, div_reg)
+-            && local(setup, rc_reg)
+-      })
+-      .filter_map(|(_, call)| {
+-         match call.op {
++   let local_regs = track_frame_locals(isa, steps, &frames);
++   let collect_sites = |allow_alias: bool| {
++      steps
++         .iter()
++         .enumerate()
++         .filter(|&(at, call)| {
++            let setup = setup(at);
++            let has = |reg: Reg| {
++               local(setup, reg)
++                  || (allow_alias
++                     && last_write(setup, reg).is_some()
++                     && (local_regs[at] & (1_u32 << reg)) != 0)
++            };
++            matches!(call.op, Op::Call(_))
++               && (isa == Isa::Aarch64 || CALL_LENS.contains(&call.len))
++               && held[at]
++               && has(div_reg)
++               && has(rc_reg)
++         })
++         .filter_map(|(_, call)| match call.op {
+             Op::Call(target) => Some((call.at, target)),
+             _ => None,
+-         }
+-      })
+-      .collect::<Vec<_>>();
++         })
++         .collect::<Vec<_>>()
++   };
++   let mut sites = collect_sites(false);
++   if sites.is_empty() {
++      sites = collect_sites(true);
++   }
+    match sites[..] {
+       [site] => Ok(site),
+       _ => Err(format!("{} wrap calls, not 1", sites.len())),
+--- a/crates/sigscan/src/main.rs
++++ b/crates/sigscan/src/main.rs
+@@ -1291,7 +1291,7 @@
+        footer {:#x}, div_id {:#x}, {:x?}, {:x?}",
+       found.overlay_render,
+       found.overlay_args,
+-      found.overlay_scope,
++      found.overlay_hook,
+       found.vec_push_any,
+       found.modal_new,
+       found.modal_into_any,

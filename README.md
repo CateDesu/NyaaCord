@@ -28,14 +28,14 @@ On Windows, download and run `NyaaCord-x86_64.exe`. It extracts itself and Disco
 
 **Linux AppImage (`NyaaCord-x86_64.AppImage`)**
 
-- Discord Phoenix Linux x86-64 stable 2.0.101652
+- Discord Phoenix Linux x86-64 stable 2.0.101989
 - NyaaCord launcher and whole-AppImage updater: `AppRun` and `nyaacord-updater`
 - NyaaCord native runtime `libphoenix.so` with native plugin settings and one tray by default
 - 16 bundled default desktop plugins: `clear-urls`, `dearrow`, `fakenitro`, `favorite-media`, `fix-embeds`, `global-badges`, `message-latency`, `message-logger`, `no-gift-button`, `no-profile-themes`, `no-reply-mention`, `silent-typing`, `spoiler-mode`, `text-replace`, `translate`, `view-raw`
 
 **Windows executable (`NyaaCord-x86_64.exe`)**
 
-- Discord Phoenix Windows x86-64 stable 2.0.101652
+- Discord Phoenix Windows x86-64 stable 2.0.101989
 - Self-contained launcher, updater, and app icon in one static-CRT executable
 - NyaaCord native runtime `phoenix.dll` with native plugin settings and one tray by default
 - Same 16 bundled default desktop plugins (`libplm.plugins.so`)
@@ -49,6 +49,8 @@ Favorite Media adds Discord’s favorite star to still images, inline videos and
 To uninstall a plugin you added, open **Settings → NyaaCord → Plugins**, select **Remove** on its card and confirm. You can leave it enabled. If you replaced a bundled plugin, removing your copy restores the bundled version.
 
 ## Updates
+
+NyaaCord disables the Phoenix build expiration countdown and the block that would prevent you from using an expired build. Update checks still work as usual.
 
 Installed Linux and Windows launchers check `CateDesu/NyaaCord` GitHub Releases automatically on startup, while the standalone AppImage checks on startup when `NYAACORD_AUTO_UPDATE=1` is set. Both platforms support manual updates in **Settings → NyaaCord → Updater** and on the command line.
 
@@ -66,6 +68,8 @@ Updates replace the whole package so the client, launcher, runtime, and default 
 Run the package scripts from the checkout. They download the pinned Discord stable packages and verify Discord’s SHA256 values. They no longer pick up old installers from Downloads.
 
 Desktop builds use [upstream runtime 4d6be2c7](https://github.com/sunbird-tools/sunbird/tree/4d6be2c7050f12cef43c08d5af02c4fddac1b4fb) under [EUPL 1.2](https://github.com/sunbird-tools/sunbird/blob/4d6be2c7050f12cef43c08d5af02c4fddac1b4fb/LICENSE). `scripts/desktop.py` applies `scripts/desktop.patch` in a temporary directory and includes the local updater. The older runtime in `crates/` still serves legacy builds. Running Cargo on that directory alone will not produce the stable desktop runtime.
+
+The desktop patch adapts [Phoenix 101989 support from Venix](https://github.com/socram03/venix/commit/2898ae99ef6c9551a378721f2e10d30eb23210f8) and [workspace dialog handling from Sunbird](https://github.com/sunbird-tools/sunbird/commit/115f782b0add721d2d93dfa3f1b9820428c7152c).
 
 Use Python 3.11 or newer, Git, patch, curl, Brotli, tar, Node, esbuild, Rust 1.99.0 and SquashFS tools. Windows builds also need cargo-xwin, llvm-rc and the Rust MSVC target.
 
