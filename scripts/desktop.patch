@@ -3169,6 +3169,14 @@
           notices::show_when_ready(notice, Duration::from_secs(30));
        });
     });
+@@ -905,6 +905,7 @@
+ 
+    #[test]
+    fn a_recording_counts_each_path_most_often_first_up_to_its_limit_and_lights_one() {
++      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+       let clear = || super::SEEN.lock().unwrap_or_else(PoisonError::into_inner).clear();
+       clear();
+       super::RECORDING.store(true, std::sync::atomic::Ordering::Release);
 --- a/crates/runtime-desktop/src/fetch/curl.rs
 +++ b/crates/runtime-desktop/src/fetch/curl.rs
 @@ -295,7 +295,7 @@
@@ -6956,7 +6964,15 @@
        && let Some(found) = FOUND.get()
 --- a/crates/runtime-desktop/src/context_menu.rs
 +++ b/crates/runtime-desktop/src/context_menu.rs
-@@ -174,6 +174,8 @@
+@@ -83,6 +83,7 @@
+    s1: u64,
+    s2: u64,
+    s3: u64,
++   #[cfg(not(windows))] f0: f32,
+ ) -> *mut RawMenuVec;
+ 
+ /// The menu builders that take one id: `fn(sret, id, ..) -> Vec<MenuItem>`'s
+@@ -174,6 +175,8 @@
     [OnceLock::new(), OnceLock::new(), OnceLock::new()];
  /// Which argument after the return slot each builder takes its id in.
  static TARGET_ID_ARG: [OnceLock<usize>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
@@ -6965,7 +6981,35 @@
  /// The item type each rows step walks, when it isn't the message menu's.
  static ROWS_ITEMS: [OnceLock<ItemMenu>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
  static SELECT_ORIG: OnceLock<(ItemSelectFn, u64)> = OnceLock::new();
-@@ -909,6 +911,7 @@
+@@ -692,7 +695,7 @@
+    };
+ 
+    // SAFETY: runs from `prepare` before Discord threads execute;
+-   // `build_context_menu_detour` matches `MessageContextMenu`'s 8-arg sret ABI.
++   // The menu takes a separate float register on System V.
+    let Some(orig_build) = (unsafe {
+       crate::hook::<BuildMenuFn>(
+          image,
+@@ -751,6 +754,7 @@
+    s1: u64,
+    s2: u64,
+    s3: u64,
++   #[cfg(not(windows))] f0: f32,
+ ) -> *mut RawMenuVec {
+    let Some(syms) = MENU_SYMS.get() else {
+       return sret;
+@@ -788,7 +792,9 @@
+       return sret;
+    };
+    // SAFETY: forwards all arguments verbatim to the original menu builder.
+-   let out = unsafe { orig_build(sret, input, a2, a3, s0, s1, s2, s3) };
++   let out = unsafe {
++      orig_build(sret, input, a2, a3, s0, s1, s2, s3, #[cfg(not(windows))] f0)
++   };
+ 
+    if !sret.is_null()
+       && let Some(press) = double_click::take_press(message_id)
+@@ -909,6 +915,7 @@
        } {
           let _ = TARGET_ROWS_SLOT[kind_idx].set(rows_slot);
           let _ = TARGET_ID_ARG[kind_idx].set(menu.id_arg);
@@ -6973,7 +7017,7 @@
           let _ = TARGET_ORIG[kind_idx].set(build_fn);
           log::info!("desktop context menu: hooked the {what} menu @ {:#x}", menu.build);
        }
-@@ -949,11 +952,36 @@
+@@ -949,10 +956,35 @@
     else {
        return sret;
     };
@@ -6986,7 +7030,7 @@
 +      Some(5) => s2,
 +      Some(6) => s3,
        _ => a1,
-    };
++   };
 +   let id = match TARGET_ID_DEREF[KIND].get().copied().flatten() {
 +      Some(off) => {
 +         let Some(addr) = usize::try_from(raw)
@@ -7007,10 +7051,9 @@
 +         u64::from_ne_bytes(arr)
 +      },
 +      None => raw,
-+   };
+    };
     let target = match KIND {
        0 => Target::User(id),
-       1 => Target::Channel(id),
 --- a/crates/runtime-desktop/src/favorite_media.rs
 +++ b/crates/runtime-desktop/src/favorite_media.rs
 @@ -78,6 +78,7 @@
@@ -8330,3 +8373,480 @@
        found.vec_push_any,
        found.modal_new,
        found.modal_into_any,
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -51,10 +51,6 @@
+    },
+ };
+ 
+-/// Offset of the pending/sending message text color inside `RowColors`
+-/// (verified at `0x14a741c1f`: `mov edx, [r12 + 0x34]`).
+-const ROW_COLORS_MUTED_DELTA: usize = 0x34;
+-
+ /// Three arguments before build 2383, six from it and nine, the return slot
+ /// first, from 2.0.100825 ([`settings::DeleteIds`]). Passing nine to older
+ /// builds only hands them registers and stack slots they never read, and the
+@@ -71,8 +67,7 @@
+    a8: u64,
+ ) -> u64;
+ 
+-/// Six arguments up to build 2383, which adds a seventh. Passing it to older
+-/// builds only hands them a stack slot they never read.
++/// Phoenix 2.0.101989 passes the app context in an eighth argument.
+ type BuildMessageBodyFn = unsafe extern "C" fn(
+    msg: *const c_void,
+    config: *mut c_void,
+@@ -81,6 +76,7 @@
+    s0: u64,
+    s1: u64,
+    s2: u64,
++   app: *mut c_void,
+ ) -> *mut c_void;
+ 
+ type RenderRowFn = unsafe extern "C" fn(
+@@ -241,8 +237,7 @@
+ /// `[row + ROW_RC] + ROW_VALUE` is the row's live `Message`.
+ static ROW_RC: AtomicUsize = AtomicUsize::new(0);
+ static ROW_VALUE: AtomicUsize = AtomicUsize::new(0);
+-static BODY_MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
+-static ROW_COLORS_OFFSET: AtomicUsize = AtomicUsize::new(0);
++static ROW_COLORS: OnceLock<(usize, usize)> = OnceLock::new();
+ /// Whether the hooked render returns an `AnyElement` that rows may be wrapped
+ /// in. Wrapping any other element corrupts it
+ /// ([`phoenix_sigs::locate::message::MessageRow::any_element`]).
+@@ -746,9 +741,8 @@
+          return;
+       },
+    };
+-   let (body_fn, msg_id_off, colors_off) = (body.func, body.message_id, body.row_colors);
+-   BODY_MSG_ID_OFFSET.store(msg_id_off, Ordering::Release);
+-   ROW_COLORS_OFFSET.store(colors_off, Ordering::Release);
++   let (body_fn, colors_off) = (body.func, body.row_colors);
++   let _ = ROW_COLORS.set((colors_off, body.muted_color));
+    if !crate::X86_CODE {
+       #[cfg(arm64_desktop)]
+       arm64::install_body_tint(image, body_fn);
+@@ -756,8 +750,7 @@
+    }
+ 
+    // SAFETY: runs from `prepare` before Discord threads execute;
+-   // `build_body_detour` forwards all of `build_message_body`'s arguments
+-   // (six, or seven from build 2383).
++   // `build_body_detour` forwards all eight arguments to the body builder.
+    let Some(orig) = (unsafe {
+       crate::hook::<BuildMessageBodyFn>(
+          image,
+@@ -770,8 +763,7 @@
+    };
+    let _ = ORIG_BUILD_BODY.set(orig);
+    log::info!(
+-      "desktop accessories: hooked message body tint @ {body_fn:#x} (msg_id +{msg_id_off:#x}, \
+-       row_colors +{colors_off:#x})"
++      "desktop accessories: hooked message body tint @ {body_fn:#x} (row_colors +{colors_off:#x})"
+    );
+ }
+ 
+@@ -783,12 +775,13 @@
+    s0: u64,
+    s1: u64,
+    s2: u64,
++   app: *mut c_void,
+ ) -> *mut c_void {
+    let Some(orig) = ORIG_BUILD_BODY.get().copied() else {
+       return ptr::null_mut();
+    };
+    // SAFETY: these are the body builder's own arguments, forwarded verbatim.
+-   unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2)) }
++   unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2, app)) }
+ }
+ 
+ /// Runs `build` with the body text colors plugins asked for the message
+@@ -803,10 +796,8 @@
+       return build();
+    }
+ 
+-   let msg_off = BODY_MSG_ID_OFFSET.load(Ordering::Relaxed);
+-   // SAFETY: `msg` is Discord's live `&MessageViewData` and `msg_off` was
+-   // decoded from `build_message_body`'s own `message_id` read.
+-   let message_id = unsafe { ptr::read_unaligned(msg.cast::<u8>().add(msg_off).cast::<u64>()) };
++   // The row owns the id. The first wide load in the body can be a pointer.
++   let message_id = current_rendering_message_id();
+    let Some(color) = (message_id != 0)
+       .then(|| cached_body_color(message_id))
+       .flatten()
+@@ -814,14 +805,14 @@
+       return build();
+    };
+ 
+-   let base_off = ROW_COLORS_OFFSET.load(Ordering::Relaxed);
+-   // SAFETY: `config` lives on `MessageRow::render`'s thread-local stack frame;
+-   // we temporarily override the two POD `u32` `0xRRGGBBAA` body text color
+-   // slots (`row_colors + 0x00` default and `+ 0x34` pending/muted) and restore
+-   // them on return.
++   let Some(&(base_off, muted)) = ROW_COLORS.get() else {
++      return build();
++   };
++   // SAFETY: the builder owns the config during this call. Both color slots
++   // were decoded from its text helpers and are restored before returning.
+    unsafe {
+       let default_ptr = config.cast::<u8>().add(base_off);
+-      let muted_ptr = config.cast::<u8>().add(base_off + ROW_COLORS_MUTED_DELTA);
++      let muted_ptr = config.cast::<u8>().add(base_off + muted);
+       let saved_default = default_ptr.cast::<u32>().read_unaligned();
+       let saved_muted = muted_ptr.cast::<u32>().read_unaligned();
+       default_ptr
+@@ -1100,6 +1091,60 @@
+ #[cfg(test)]
+ mod tests {
+    use super::*;
++
++   #[test]
++   fn message_body_forwards_app_context_and_restores_row_colors() {
++      unsafe extern "C" fn builder(
++         _: *const c_void,
++         config: *mut c_void,
++         _: u64,
++         _: u64,
++         _: u64,
++         _: u64,
++         _: u64,
++         app: *mut c_void,
++      ) -> *mut c_void {
++         // SAFETY: the test supplies both color slots.
++         let colors = unsafe { &*config.cast::<[u32; WORDS]>() };
++         if colors[0] == TINT && colors[WORDS - 1] == TINT {
++            app
++         } else {
++            ptr::null_mut()
++         }
++      }
++
++      const WORDS: usize = 5;
++      const TINT: u32 = 0x1234_56FF;
++      const ID: u64 = 42;
++      ORIG_BUILD_BODY.set(builder).unwrap();
++      ROW_COLORS.set((0, (WORDS - 1) * 4)).unwrap();
++      let mut context = 0_u8;
++      let app = ptr::from_mut(&mut context).cast();
++      let view = 0_u64;
++      let mut colors = [0_u32; WORDS];
++      colors[0] = 1;
++      colors[WORDS - 1] = 2;
++      let before = colors;
++      let item = RenderedAccessory {
++         tint: Some(0xFF12_3456),
++         ..RenderedAccessory::default()
++      };
++      CACHE
++         .write()
++         .unwrap()
++         .insert(ID, CacheEntry::Ready(vec![item]));
++      let previous = RENDERING.replace(ID);
++      let saved = ACTIVE_COUNT.swap(1, Ordering::Relaxed);
++      let msg = ptr::from_ref(&view).cast();
++      let config = colors.as_mut_ptr().cast();
++      // SAFETY: the test color block starts at offset zero and spans both slots.
++      let result = unsafe { build_body_detour(msg, config, 0, 0, 0, 0, 0, app) };
++      ACTIVE_COUNT.store(saved, Ordering::Relaxed);
++      RENDERING.set(previous);
++      CACHE.write().unwrap().remove(ID);
++      assert_eq!(result, app);
++      assert_eq!(colors, before);
++   }
+ 
+    #[test]
+    fn argb_to_rgba_preserves_channels_and_alpha() {
+--- a/crates/runtime-desktop/src/elements/layout.rs
++++ b/crates/runtime-desktop/src/elements/layout.rs
+@@ -1141,6 +1141,10 @@
+          CALLS.set(calls);
+          7
+       }
++      // Recording would make the hook dereference the dummy registers.
++      let _guard = crate::mana_theme::tests::TEST_LOCK
++         .lock()
++         .unwrap_or_else(std::sync::PoisonError::into_inner);
+       let original = hook!("original", note).detour as *mut std::ffi::c_void;
+       let passed = Call {
+          x: [1, 2, 3, 4, 5, 6, 7, 8],
+--- a/crates/sigs/src/locate/message.rs
++++ b/crates/sigs/src/locate/message.rs
+@@ -224,75 +224,42 @@
+    })
+ }
+ 
+-/// `build_message_body(&MessageViewData, &mut config, ..)`, and where the
+-/// message keeps its id and the config its text colors.
++/// The body builder and the text colors it reads from the config.
+ #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+ pub struct MessageBody {
+-   pub func:       usize,
+-   pub message_id: usize,
++   pub func:        usize,
+    /// `&config.row_colors`, a block of `u32` colors.
+-   pub row_colors: usize,
++   pub row_colors:  usize,
++   /// Offset of the pending text color within the block.
++   pub muted_color: usize,
+ }
+ 
+ /// The function `render_row` calls that loads the `message-edited-` template.
+ ///
+-/// Its head loads the id off the first argument, and the colors' address is
+-/// taken off the second, or a copy of it reloaded from the stack.
++/// The colors' address comes from the second argument or a copy reloaded from the stack.
+ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
+    const HEAD: usize = 0x60;
+    const BLOCK: usize = 0x100;
+    const COLORS: Range<u64> = 0x80..0x400;
+-   let (message, config) = (
+-      ix.isa.arg(0).ok_or("no first argument register")?,
+-      ix.isa.arg(1).ok_or("no second argument register")?,
+-   );
++   let config = ix.isa.arg(1).ok_or("no second argument register")?;
+    let func = body_builder(ix, render_row)?;
+    let flat = func.flat_steps();
+    // From build 101557 Linux calls the body through a wrapper that packs its
+    // arguments, the message first and the config second, into one struct.
+-   let packed = packed_args(ix, &func, &flat, config, HEAD);
+-   // Each read is followed from where its register gets the argument.
+-   let from = |at: usize| {
+-      let next = flat
+-         .iter()
+-         .position(|step| step.at == at)
+-         .map_or(0, |at| at + 1);
+-      &flat[next..]
+-   };
+-   let (hooked, message_steps, message, config_steps, config) = match packed {
++   let (hooked, config_steps, config) = match packed_args(ix, &func, &flat, config, HEAD) {
+       Some(Packed {
+          wrapper,
+-         message: (message_at, message),
+-         config: (config_at, config),
++         config: (at, reg),
+       }) => {
+-         (
+-            wrapper.start,
+-            from(message_at),
+-            message,
+-            from(config_at),
+-            config,
+-         )
++         let next = flat
++            .iter()
++            .position(|step| step.at == at)
++            .ok_or("missing config load")?
++            + 1;
++         (wrapper.start, &flat[next..], reg)
+       },
+-      None => (func.start, &flat[..], message, &flat[..], config),
+-   };
+-   let head = &message_steps[..message_steps.len().min(HEAD)];
+-
+-   let mut message_id = None;
+-   flow::follow(ix.isa, &without_restores(ix.isa, head), message, |step, holds| {
+-      if let Op::Load {
+-         base,
+-         offset,
+-         size: 8,
+-         ..
+-      } = step.op
+-         && message_id.is_none()
+-         && holds(base)
+-         && (0x100..0x800).contains(&offset)
+-      {
+-         message_id = usize::try_from(offset).ok();
+-      }
+-   });
+-   let message_id = message_id.ok_or("message body id load not found")?;
++      None => (func.start, &flat[..], config),
++   };
+ 
+    let mut row_colors = None;
+    // arm64 101056 steps a copy of the config with `ldr x8, [x11, #0xc0]!` and
+@@ -324,11 +291,114 @@
+          }
+       },
+    );
++   body_arguments(ix, &ix.func(hooked)?)?;
+    Ok(MessageBody {
+-      func: hooked,
+-      message_id,
+-      row_colors: row_colors.ok_or("message body colors not found")?,
++      func:        hooked,
++      row_colors:  row_colors.ok_or("message body colors not found")?,
++      muted_color: muted_color(ix, &func)?,
+    })
++}
++
++/// The x86 detour forwards eight integer slots and no vector arguments.
++fn body_arguments(ix: &Index<'_>, target: &Func<'_>) -> Found<()> {
++   let Isa::X86_64 { win64 } = ix.isa else {
++      return Ok(());
++   };
++   super::passes_on(ix, target)?;
++   if super::stack_arity(ix, target) != Some(8) {
++      return Err("message body does not read eight arguments".into());
++   }
++   let code = ix
++      .image
++      .read(target.start, target.end - target.start)
++      .ok_or("missing body code")?;
++   if reads_float_arg(code, win64) {
++      return Err("message body reads a float argument".into());
++   }
++   Ok(())
++}
++
++/// A float argument must be used or saved before the first call clobbers it.
++fn reads_float_arg(code: &[u8], win64: bool) -> bool {
++   use iced_x86::{Decoder, DecoderOptions, InstructionInfoFactory, Mnemonic, OpAccess};
++   let mut info = InstructionInfoFactory::new();
++   let mut live = [true; 8];
++   let count = if win64 { 4 } else { 8 };
++   for insn in Decoder::new(64, code, DecoderOptions::NONE) {
++      if matches!(insn.mnemonic(), Mnemonic::Call | Mnemonic::Ret) {
++         break;
++      }
++      for used in info.info(&insn).used_registers() {
++         let reg = used.register();
++         let n = reg.number();
++         if !reg.is_vector_register() || n >= count || !live[n] {
++            continue;
++         }
++         match used.access() {
++            OpAccess::Write => live[n] = false,
++            OpAccess::Read | OpAccess::ReadWrite | OpAccess::ReadCondWrite | OpAccess::CondRead => {
++               return true;
++            },
++            _ => {},
++         }
++      }
++   }
++   false
++}
++
++/// The two body branches call the same text helper. Its child converts the
++/// pending color and the default color from the same block, in that order.
++fn muted_color(ix: &Index<'_>, body: &Func<'_>) -> Found<usize> {
++   let arg = ix.isa.arg(1).ok_or("no color argument register")?;
++   let mut calls = body.calls();
++   calls.sort_unstable();
++   let mut found = Vec::new();
++   for group in calls.chunk_by(|a, b| a == b) {
++      if group.len() != 2 {
++         continue;
++      }
++      let Ok(helper) = ix.func(group[0]) else {
++         continue;
++      };
++      for child in helper.calls() {
++         if let Ok(candidate) = ix.func(child)
++            && let Some(offset) = color_pair(&candidate.head(48), arg)
++         {
++            found.push((child, offset));
++         }
++      }
++   }
++   crate::only(found, "message pending color").map(|(_, offset)| offset)
++}
++
++fn color_pair(steps: &[Step], arg: Reg) -> Option<usize> {
++   let mut calls = steps
++      .iter()
++      .enumerate()
++      .filter(|(_, step)| flow::calls(step));
++   let mut next = || {
++      let (at, call) = calls.next()?;
++      let Op::Call(target) = call.op else {
++         return None;
++      };
++      let load = steps[..at]
++         .iter()
++         .rev()
++         .find(|s| s.writes & (1 << arg) != 0)?;
++      let Op::Load {
++         reg,
++         base,
++         offset,
++         size: 4,
++      } = load.op
++      else {
++         return None;
++      };
++      (reg == arg).then_some((target, base, usize::try_from(offset).ok()?))
++   };
++   let (convert, base, delta) = next()?;
++   (next()? == (convert, base, 0) && (4..=0x40).contains(&delta) && delta.is_multiple_of(4))
++      .then_some(delta)
+ }
+ 
+ /// The loader of the `message-edited-` template that `render_row` calls.
+@@ -365,11 +435,9 @@
+    }
+ }
+ 
+-/// A wrapper packing the body's arguments into a struct, and where the body
+-/// takes each back out, as the step's address and the register it loads.
++/// The wrapper packing the arguments and the instruction that reloads the config.
+ struct Packed<'ix> {
+    wrapper: Func<'ix>,
+-   message: (usize, Reg),
+    config:  (usize, Reg),
+ }
+ 
+@@ -404,9 +472,9 @@
+       });
+       at
+    };
++   unpacked(0)?;
+    Some(Packed {
+       wrapper,
+-      message: unpacked(0)?,
+       config: unpacked(8)?,
+    })
+ }
+@@ -645,3 +713,43 @@
+       }
+    })
+ }
++
++#[cfg(test)]
++mod body_tests {
++   use super::*;
++   use crate::index::test_image::{BASE, macho};
++
++   #[test]
++   fn rejects_unforwarded_body_arguments() {
++      let accepts = |slot, float| {
++         let mut code = vec![0x48, 0x8B, 0x44, 0x24, slot]; // mov rax, [rsp+slot]
++         if float {
++            code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x07]); // movss [rdi], xmm0
++         }
++         code.push(0xC3);
++         let image = macho(code, &[1]);
++         let ix = Index::new(&image, Isa::X86_64 { win64: false });
++         body_arguments(&ix, &ix.func(BASE).unwrap()).is_ok()
++      };
++      assert!(accepts(16, false));
++      assert!(!accepts(24, false));
++      assert!(!accepts(16, true));
++   }
++
++   #[test]
++   fn colors_require_the_same_block_and_converter() {
++      let pair = |base, rel| {
++         let code = vec![
++            0x8B, 0x73, 0x20, 0xE8, 7, 0, 0, 0, // mov esi, [rbx+32]; call converter
++            0x8B, base, 0xE8, rel, 0, 0, 0, // mov esi, [base]; call converter
++            0xC3, 0xC3,
++         ];
++         let image = macho(code, &[1]);
++         let ix = Index::new(&image, Isa::X86_64 { win64: false });
++         color_pair(&ix.func(BASE).unwrap().steps(), ix.isa.arg(1).unwrap())
++      };
++      assert_eq!(pair(0x33, 0), Some(32));
++      assert_eq!(pair(0x37, 0), None);
++      assert_eq!(pair(0x33, 1), None);
++   }
++}
