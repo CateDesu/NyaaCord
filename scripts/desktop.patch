@@ -1683,6 +1683,50 @@
  
              while ($true) {
                  $process = Get-Process -Id $pidToWaitFor -ErrorAction SilentlyContinue
+@@ -3174,25 +3182,35 @@
+ /// stack is read by an SSE instruction, which [`stack_arity`] leaves out.
+ #[cfg(desktop_locators)]
+ pub(crate) fn passes_on(ix: &Index<'_>, func: &Func<'_>) -> Found<()> {
+-   const PASSED: usize = 8;
+-   let mut floats = None::<usize>;
++   passes_slots(ix, func, 8)
++}
++
++#[cfg(desktop_locators)]
++fn passes_slots(ix: &Index<'_>, func: &Func<'_>, slots: usize) -> Found<()> {
++   let mut memory = None::<usize>;
+    if matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+       crate::index::flow::walk(ix.isa, &framed_steps(func), |_, step, vals| {
+          let Some(code) = ix.image.read(step.at, usize::from(step.len)) else {
+             return;
+          };
+          let insn = iced_x86::Decoder::new(64, code, iced_x86::DecoderOptions::NONE).decode();
+-         if step.op == Op::Other
+-            && (0..insn.op_count()).any(|op| insn.op_kind(op) == iced_x86::OpKind::Memory)
+-            && let Some((base, offset, _)) = memory_operand(&insn)
++         if insn.mnemonic() != iced_x86::Mnemonic::Nop
++            && let Some((base, offset, size)) = memory_operand(&insn)
++            && let Ok(width) = isize::try_from(size)
++            && width > 0
+             && let Val::Stack(at) = vals[usize::from(base)]
+          {
+-            floats = floats.max(stack_arg(ix, at + offset).map(|arg| arg + 1));
++            // A single unaligned or vector access can span two argument slots.
++            let Some(end) = at.checked_add(offset).and_then(|p| p.checked_add(width - 1)) else {
++               memory = Some(slots + 1);
++               return;
++            };
++            memory = memory.max(stack_arg(ix, end & !7).map(|arg| arg + 1));
+          }
+       });
+    }
+-   match stack_arity(ix, func).max(floats) {
+-      Some(arity) if arity > PASSED => {
++   match stack_arity(ix, func).max(memory) {
++      Some(arity) if arity > slots => {
+          Err(format!(
+             "{func:?} takes {arity} arguments, more than a hook passes on"
+          ))
 --- /dev/null
 +++ b/crates/sigs/src/locate/typing.rs
 @@ -0,0 +1,36 @@
@@ -3169,6 +3213,14 @@
           notices::show_when_ready(notice, Duration::from_secs(30));
        });
     });
+@@ -905,6 +905,7 @@
+ 
+    #[test]
+    fn a_recording_counts_each_path_most_often_first_up_to_its_limit_and_lights_one() {
++      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+       let clear = || super::SEEN.lock().unwrap_or_else(PoisonError::into_inner).clear();
+       clear();
+       super::RECORDING.store(true, std::sync::atomic::Ordering::Release);
 --- a/crates/runtime-desktop/src/fetch/curl.rs
 +++ b/crates/runtime-desktop/src/fetch/curl.rs
 @@ -295,7 +295,7 @@
@@ -6956,61 +7008,42 @@
        && let Some(found) = FOUND.get()
 --- a/crates/runtime-desktop/src/context_menu.rs
 +++ b/crates/runtime-desktop/src/context_menu.rs
-@@ -174,6 +174,8 @@
-    [OnceLock::new(), OnceLock::new(), OnceLock::new()];
- /// Which argument after the return slot each builder takes its id in.
- static TARGET_ID_ARG: [OnceLock<usize>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
-+static TARGET_ID_DEREF: [OnceLock<Option<usize>>; 3] =
-+   [OnceLock::new(), OnceLock::new(), OnceLock::new()];
- /// The item type each rows step walks, when it isn't the message menu's.
- static ROWS_ITEMS: [OnceLock<ItemMenu>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
- static SELECT_ORIG: OnceLock<(ItemSelectFn, u64)> = OnceLock::new();
-@@ -909,6 +911,7 @@
-       } {
-          let _ = TARGET_ROWS_SLOT[kind_idx].set(rows_slot);
-          let _ = TARGET_ID_ARG[kind_idx].set(menu.id_arg);
-+         let _ = TARGET_ID_DEREF[kind_idx].set(menu.id_deref);
-          let _ = TARGET_ORIG[kind_idx].set(build_fn);
-          log::info!("desktop context menu: hooked the {what} menu @ {:#x}", menu.build);
-       }
-@@ -949,11 +952,36 @@
-    else {
+@@ -83,6 +83,7 @@
+    s1: u64,
+    s2: u64,
+    s3: u64,
++   #[cfg(not(windows))] f0: f32,
+ ) -> *mut RawMenuVec;
+ 
+ /// The menu builders that take one id: `fn(sret, id, ..) -> Vec<MenuItem>`'s
+@@ -692,7 +693,7 @@
+    };
+ 
+    // SAFETY: runs from `prepare` before Discord threads execute;
+-   // `build_context_menu_detour` matches `MessageContextMenu`'s 8-arg sret ABI.
++   // The menu takes a separate float register on System V.
+    let Some(orig_build) = (unsafe {
+       crate::hook::<BuildMenuFn>(
+          image,
+@@ -751,6 +752,7 @@
+    s1: u64,
+    s2: u64,
+    s3: u64,
++   #[cfg(not(windows))] f0: f32,
+ ) -> *mut RawMenuVec {
+    let Some(syms) = MENU_SYMS.get() else {
+       return sret;
+@@ -788,7 +790,9 @@
        return sret;
     };
--   let id = match TARGET_ID_ARG[KIND].get() {
-+   let raw = match TARGET_ID_ARG[KIND].get() {
-       Some(1) => a2 as u64,
-       Some(2) => a3 as u64,
-+      Some(3) => s0,
-+      Some(4) => s1,
-+      Some(5) => s2,
-+      Some(6) => s3,
-       _ => a1,
-    };
-+   let id = match TARGET_ID_DEREF[KIND].get().copied().flatten() {
-+      Some(off) => {
-+         let Some(addr) = usize::try_from(raw)
-+            .ok()
-+            .and_then(|base| base.checked_add(off))
-+         else {
-+            // SAFETY: forwards all arguments verbatim to the original builder.
-+            return unsafe { build(sret, a1, a2, a3, s0, s1, s2, s3) };
-+         };
-+         let Some(bytes) = <crate::os::Os as crate::os::DesktopOs>::read_memory(addr, 8) else {
-+            // SAFETY: forwards all arguments verbatim to the original builder.
-+            return unsafe { build(sret, a1, a2, a3, s0, s1, s2, s3) };
-+         };
-+         let Ok(arr) = <[u8; 8]>::try_from(bytes.as_slice()) else {
-+            // SAFETY: forwards all arguments verbatim to the original builder.
-+            return unsafe { build(sret, a1, a2, a3, s0, s1, s2, s3) };
-+         };
-+         u64::from_ne_bytes(arr)
-+      },
-+      None => raw,
+    // SAFETY: forwards all arguments verbatim to the original menu builder.
+-   let out = unsafe { orig_build(sret, input, a2, a3, s0, s1, s2, s3) };
++   let out = unsafe {
++      orig_build(sret, input, a2, a3, s0, s1, s2, s3, #[cfg(not(windows))] f0)
 +   };
-    let target = match KIND {
-       0 => Target::User(id),
-       1 => Target::Channel(id),
+ 
+    if !sret.is_null()
+       && let Some(press) = double_click::take_press(message_id)
 --- a/crates/runtime-desktop/src/favorite_media.rs
 +++ b/crates/runtime-desktop/src/favorite_media.rs
 @@ -78,6 +78,7 @@
@@ -7138,6 +7171,15 @@
     let first = ix.isa.arg(0).ok_or("no return slot")?;
 --- a/crates/sigs/src/locate/channel.rs
 +++ b/crates/sigs/src/locate/channel.rs
+@@ -429,7 +429,7 @@
+ #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+ pub struct ChannelToolbar {
+    /// `button(out, id, id_len, icon: u16, tooltip: &mut SharedString,
+-   /// selected, _, cx) -> out`, the toolbar icon button builder.
++   /// selected, cx) -> out`, the toolbar icon button builder.
+    pub button:       usize,
+    /// `append(out, &mut toolbar, &mut button) -> out`, which pushes the button
+    /// into the toolbar in place and then moves the toolbar to `out`.
 @@ -444,17 +444,61 @@
     pub on_click:     usize,
  }
@@ -7204,6 +7246,73 @@
     let steps = toolbar.flat_steps();
  
     let mut builds = Vec::new();
+@@ -470,6 +514,7 @@
+       }
+    });
+    let (built, button) = one("members toolbar button builder", &builds)?;
++   toolbar_arguments(ix, &ix.func(button)?)?;
+ 
+    let returned = built
+       + steps[built..]
+@@ -550,6 +595,31 @@
+    })
+ }
+ 
++/// The last slot is the App pointer. Older builders took a byte flag there.
++fn toolbar_arguments(ix: &Index<'_>, button: &Func<'_>) -> Found<()> {
++   if !matches!(ix.isa, Isa::X86_64 { .. }) {
++      return Err("unsupported toolbar calling convention".into());
++   }
++   super::passes_slots(ix, button, 7)?;
++   super::message::check_vector_args(ix, button, false)?;
++   let mut app = false;
++   flow::walk(ix.isa, &super::framed_steps(button), |_, step, regs| {
++      if let Op::Load {
++         base,
++         offset,
++         size: 8,
++         ..
++      } = step.op
++         && let Val::Stack(at) = regs[usize::from(base)]
++         && super::stack_arg(ix, at + offset) == Some(6)
++      {
++         app = true;
++      }
++   });
++   app.then_some(())
++      .ok_or_else(|| "no toolbar App pointer in argument seven".to_owned())
++}
++
+ /// Where a click handler setter stores the handler in the button it takes,
+ /// and the button's bytes it then copies out: the `Rc` data word and the
+ /// vtable address after it, both stored off the button.
+@@ -1341,3 +1411,26 @@
+    fields.dedup();
+    one("list item label field", &fields).ok()
+ }
++
++#[cfg(test)]
++mod toolbar_tests {
++   use super::*;
++   use crate::index::test_image::{BASE, macho};
++
++   #[test]
++   fn toolbar_needs_a_full_pointer_in_the_last_slot() {
++      for (win64, slot) in [(false, 8), (true, 56)] {
++         let accepts = |mut code: Vec<u8>| {
++            code.push(0xC3);
++            let image = macho(code, &[1]);
++            let ix = Index::new(&image, Isa::X86_64 { win64 });
++            toolbar_arguments(&ix, &ix.func(BASE).unwrap()).is_ok()
++         };
++         let mut code = vec![0x48, 0x8B, 0x44, 0x24, slot];
++         assert!(accepts(code.clone()));
++         assert!(!accepts(vec![0x8A, 0x44, 0x24, slot]));
++         code.extend_from_slice(&[0x48, 0x8B, 0x4C, 0x24, slot + 8]);
++         assert!(!accepts(code));
++      }
++   }
++}
 --- a/crates/sigs/src/locate/chat.rs
 +++ b/crates/sigs/src/locate/chat.rs
 @@ -67,8 +67,17 @@
@@ -7460,119 +7569,116 @@
  /// Locates the `fn(*const c_void, *mut c_void) -> bool` pool sync helper
 --- a/crates/sigs/src/locate/menu.rs
 +++ b/crates/sigs/src/locate/menu.rs
-@@ -1014,8 +1014,13 @@
-    /// step for all three menus and Linux one per menu, so the addresses
-    /// repeat with the build.
-    pub rows:  usize,
--   /// Which argument after the return slot holds the id.
-+   /// Which argument after the return slot holds the id (or a pointer to the
-+   /// options struct holding the id when [`Self::id_deref`] is `Some`).
-    pub id_arg: usize,
-+   /// Byte offset to dereference from `id_arg` when the menu takes an options
-+   /// struct pointer (e.g. `user_menu` outer wrapper in 2.0.101989).
-+   #[serde(default)]
-+   pub id_deref: Option<usize>,
-    /// `None` when the menu is built from the message menu's `MenuItem`s.
-    pub items: Option<ItemMenu>,
- }
-@@ -1260,10 +1265,15 @@
-                build,
-                rows,
-                id_arg: 0,
-+               id_deref: None,
+@@ -784,6 +784,9 @@
+    if let Some(func) = with_color {
+       Abi::plain(&[Ptr, Ptr, Scalar]).check(ix, "MenuItem::with_color", func)?;
+    }
++   super::hookable(ix, build.start)?;
++   super::passes_on(ix, &build)?;
++   super::message::check_vector_args(ix, &build, true)?;
+    Ok(MessageMenu {
+       build_fn: build.start,
+       message: usize::try_from(message).map_err(|err| err.to_string())?,
+@@ -1263,7 +1266,11 @@
                 items: None,
              })
           },
 -         Err(err) => item_menu(ix, build).map_err(|other| format!("{what} menu: {err}; {other}")),
 +         Err(err) => {
 +            item_menu(ix, build)
-+               .or_else(|_| caller_options_menu(ix, build, item_size))
++               .or_else(|_| outer_menu(ix, build, item_size))
 +               .map_err(|other| format!("{what} menu: {err}; {other}"))
 +         },
        }
     };
     let menus = TargetMenus {
-@@ -1330,6 +1340,7 @@
-       build,
-       rows,
-       id_arg,
-+      id_deref: None,
-       items: Some(ItemMenu {
-          size,
-          push,
-@@ -1341,6 +1352,72 @@
+@@ -1341,6 +1348,52 @@
     })
  }
  
-+/// From 2.0.101989 the user menu builder emits 0x28-byte descriptors that its
-+/// sole caller converts into `Vec<MenuItem>` and passes to the rows step, while
-+/// reading the target id from `[options + 8]` of an options pointer argument.
++/// The outer builder forwards the user id by value. Its options hold an optional channel id.
 +#[cfg(desktop_locators)]
-+fn caller_options_menu(ix: &Index<'_>, build: usize, item_size: usize) -> Found<TargetMenu> {
++fn outer_menu(ix: &Index<'_>, build: usize, item_size: usize) -> Found<TargetMenu> {
 +   let caller = ix.func(build)?.callers().one("menu outer builder")?;
 +   crate::locate::hookable(ix, caller.start)?;
-+   if crate::locate::stack_arity(ix, &caller).is_some_and(|args| args > 8) {
-+      return Err(format!(
-+         "menu outer builder {:#x} takes more than 8 args",
-+         caller.start
-+      ));
++   super::passes_on(ix, &caller)?;
++   if !forwards_id(ix, &caller, build) {
++      return Err("menu wrapper does not forward its first id argument".into());
 +   }
-+   let rows = menu_rows(ix, caller.start, item_size)?;
-+   let steps = caller.flat_steps();
-+   let head = &steps[..steps.len().min(MENU_HEAD)];
-+   let regs = regs_of(ix, head);
-+   let sret_slots = usize::from(ix.isa.arg(0) == Some(ix.isa.sret()));
-+   let mut found = Vec::new();
-+   let options = |steps: &[Step], reg| {
-+      let mut tag = false;
-+      let mut id = false;
-+      flow::follow(ix.isa, steps, reg, |step, holds| {
-+         if matches!(step.op, Op::CmpMem { base, offset: 0, size: 1, value: 0 } if holds(base)) {
-+            tag = true;
-+         }
-+         if matches!(step.op, Op::Load { base, offset: 8, size: 8, .. } if holds(base)) {
-+            id = true;
-+         }
-+      });
-+      tag && id
-+   };
-+   // SysV passes the options pointer in a register, Win64 on the stack.
-+   for index in 0..=6 {
-+      if ix.isa.slot_arg(index).is_some_and(|arg| options(head, arg)) {
-+         found.push(index);
-+      }
-+   }
-+   for (at, step) in head.iter().enumerate() {
-+      if let Op::Load {
-+         reg,
-+         base,
-+         offset,
-+         size: 8,
-+      } = step.op
-+         && let Val::Stack(slot) = regs[at][usize::from(base)]
-+         && let Some(arg) = crate::locate::stack_arg(ix, slot + offset)
-+         && let Some(index) = arg.checked_sub(sret_slots)
-+         && index <= 6
-+         && options(&head[at + 1..], reg)
-+      {
-+         found.push(index);
-+      }
-+   }
-+   found.sort_unstable();
-+   found.dedup();
-+   let id_arg = one("menu options argument", &found)?;
 +   Ok(TargetMenu {
 +      build: caller.start,
-+      rows,
-+      id_arg,
-+      id_deref: Some(8),
++      rows: menu_rows(ix, caller.start, item_size)?,
++      id_arg: 0,
 +      items: None,
 +   })
++}
++
++#[cfg(desktop_locators)]
++fn forwards_id(ix: &Index<'_>, caller: &Func<'_>, build: usize) -> bool {
++   let Some(id) = ix.isa.slot_arg(0) else {
++      return false;
++   };
++   let mut steps = seeded_steps(ix, caller.flat_steps(), &[(id, 0)]);
++   // The decoder represents both 32-bit and 64-bit register copies as Move.
++   for step in &mut steps {
++      if matches!(step.op, Op::Move { .. }) {
++         let Some(bytes) = ix.image.read(step.at, usize::from(step.len)) else {
++            return false;
++         };
++         let insn = iced_x86::Decoder::new(64, bytes, iced_x86::DecoderOptions::NONE).decode();
++         if !insn.op0_register().is_gpr64() || !insn.op1_register().is_gpr64() {
++            step.op = Op::Other;
++         }
++      }
++   }
++   let mut calls = 0;
++   let mut forwarded = false;
++   flow::walk(ix.isa, &steps, |_, step, regs| {
++      if step.op == Op::Call(build) {
++         calls += 1;
++         forwarded = arg_offset(regs[usize::from(id)]) == Some(0);
++      }
++   });
++   calls == 1 && forwarded
 +}
 +
  /// The server menu's push when `callee` is one: `grow_one` where 2.0.101557
  /// inlines it, else a push whose head copies a fixed item size. The builder's
  /// most-called callee there is `_Unwind_Resume`, which neither matches.
+@@ -1700,3 +1753,33 @@
+    }
+    Ok(names)
+ }
++
++#[cfg(all(test, desktop_locators))]
++mod wrapper_tests {
++   use super::*;
++   use crate::index::{
++      Isa,
++      test_image::{BASE, macho},
++   };
++
++   #[test]
++   fn follows_the_user_id_instead_of_the_optional_channel() {
++      for (win64, save, restore) in [(false, 0xF4, 0xE6), (true, 0xD4, 0xE2)] {
++         let accepts = |rex, source| {
++            let code = vec![
++               0x49, 0x89, save, // save the user id in r12
++               0x41, 0x80, 0x7D, 0, 0, // cmp byte [r13], 0
++               0x4D, 0x8B, 0x6D, 8, // load optional channel into r13
++               rex, 0x89, source, 0xE8, 1, 0, 0, 0, 0xC3, 0xC3,
++            ];
++            let inner = BASE + code.len() - 1;
++            let image = macho(code, &[1]);
++            let ix = Index::new(&image, Isa::X86_64 { win64 });
++            forwards_id(&ix, &ix.func(BASE).unwrap(), inner)
++         };
++         assert!(accepts(0x4C, restore));
++         assert!(!accepts(0x4C, restore + 8));
++         assert!(!accepts(0x44, restore));
++      }
++   }
++}
 --- a/crates/sigs/src/locate/modal.rs
 +++ b/crates/sigs/src/locate/modal.rs
 @@ -58,9 +58,7 @@
@@ -8330,3 +8436,769 @@
        found.vec_push_any,
        found.modal_new,
        found.modal_into_any,
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -51,10 +51,6 @@
+    },
+ };
+ 
+-/// Offset of the pending/sending message text color inside `RowColors`
+-/// (verified at `0x14a741c1f`: `mov edx, [r12 + 0x34]`).
+-const ROW_COLORS_MUTED_DELTA: usize = 0x34;
+-
+ /// Three arguments before build 2383, six from it and nine, the return slot
+ /// first, from 2.0.100825 ([`settings::DeleteIds`]). Passing nine to older
+ /// builds only hands them registers and stack slots they never read, and the
+@@ -71,8 +67,7 @@
+    a8: u64,
+ ) -> u64;
+ 
+-/// Six arguments up to build 2383, which adds a seventh. Passing it to older
+-/// builds only hands them a stack slot they never read.
++/// Phoenix 2.0.101989 passes the app context in an eighth argument.
+ type BuildMessageBodyFn = unsafe extern "C" fn(
+    msg: *const c_void,
+    config: *mut c_void,
+@@ -81,6 +76,7 @@
+    s0: u64,
+    s1: u64,
+    s2: u64,
++   app: *mut c_void,
+ ) -> *mut c_void;
+ 
+ type RenderRowFn = unsafe extern "C" fn(
+@@ -241,8 +237,7 @@
+ /// `[row + ROW_RC] + ROW_VALUE` is the row's live `Message`.
+ static ROW_RC: AtomicUsize = AtomicUsize::new(0);
+ static ROW_VALUE: AtomicUsize = AtomicUsize::new(0);
+-static BODY_MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
+-static ROW_COLORS_OFFSET: AtomicUsize = AtomicUsize::new(0);
++static ROW_COLORS: OnceLock<(usize, usize)> = OnceLock::new();
+ /// Whether the hooked render returns an `AnyElement` that rows may be wrapped
+ /// in. Wrapping any other element corrupts it
+ /// ([`phoenix_sigs::locate::message::MessageRow::any_element`]).
+@@ -746,9 +741,8 @@
+          return;
+       },
+    };
+-   let (body_fn, msg_id_off, colors_off) = (body.func, body.message_id, body.row_colors);
+-   BODY_MSG_ID_OFFSET.store(msg_id_off, Ordering::Release);
+-   ROW_COLORS_OFFSET.store(colors_off, Ordering::Release);
++   let (body_fn, colors_off) = (body.func, body.row_colors);
++   let _ = ROW_COLORS.set((colors_off, body.muted_color));
+    if !crate::X86_CODE {
+       #[cfg(arm64_desktop)]
+       arm64::install_body_tint(image, body_fn);
+@@ -756,8 +750,7 @@
+    }
+ 
+    // SAFETY: runs from `prepare` before Discord threads execute;
+-   // `build_body_detour` forwards all of `build_message_body`'s arguments
+-   // (six, or seven from build 2383).
++   // `build_body_detour` forwards all eight arguments to the body builder.
+    let Some(orig) = (unsafe {
+       crate::hook::<BuildMessageBodyFn>(
+          image,
+@@ -770,8 +763,7 @@
+    };
+    let _ = ORIG_BUILD_BODY.set(orig);
+    log::info!(
+-      "desktop accessories: hooked message body tint @ {body_fn:#x} (msg_id +{msg_id_off:#x}, \
+-       row_colors +{colors_off:#x})"
++      "desktop accessories: hooked message body tint @ {body_fn:#x} (row_colors +{colors_off:#x})"
+    );
+ }
+ 
+@@ -783,12 +775,13 @@
+    s0: u64,
+    s1: u64,
+    s2: u64,
++   app: *mut c_void,
+ ) -> *mut c_void {
+    let Some(orig) = ORIG_BUILD_BODY.get().copied() else {
+       return ptr::null_mut();
+    };
+    // SAFETY: these are the body builder's own arguments, forwarded verbatim.
+-   unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2)) }
++   unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2, app)) }
+ }
+ 
+ /// Runs `build` with the body text colors plugins asked for the message
+@@ -803,10 +796,8 @@
+       return build();
+    }
+ 
+-   let msg_off = BODY_MSG_ID_OFFSET.load(Ordering::Relaxed);
+-   // SAFETY: `msg` is Discord's live `&MessageViewData` and `msg_off` was
+-   // decoded from `build_message_body`'s own `message_id` read.
+-   let message_id = unsafe { ptr::read_unaligned(msg.cast::<u8>().add(msg_off).cast::<u64>()) };
++   // The row owns the id. The first wide load in the body can be a pointer.
++   let message_id = current_rendering_message_id();
+    let Some(color) = (message_id != 0)
+       .then(|| cached_body_color(message_id))
+       .flatten()
+@@ -814,14 +805,14 @@
+       return build();
+    };
+ 
+-   let base_off = ROW_COLORS_OFFSET.load(Ordering::Relaxed);
+-   // SAFETY: `config` lives on `MessageRow::render`'s thread-local stack frame;
+-   // we temporarily override the two POD `u32` `0xRRGGBBAA` body text color
+-   // slots (`row_colors + 0x00` default and `+ 0x34` pending/muted) and restore
+-   // them on return.
++   let Some(&(base_off, muted)) = ROW_COLORS.get() else {
++      return build();
++   };
++   // SAFETY: the builder owns the config during this call. Both color slots
++   // were decoded from its text helpers and are restored before returning.
+    unsafe {
+       let default_ptr = config.cast::<u8>().add(base_off);
+-      let muted_ptr = config.cast::<u8>().add(base_off + ROW_COLORS_MUTED_DELTA);
++      let muted_ptr = config.cast::<u8>().add(base_off + muted);
+       let saved_default = default_ptr.cast::<u32>().read_unaligned();
+       let saved_muted = muted_ptr.cast::<u32>().read_unaligned();
+       default_ptr
+@@ -1100,6 +1091,60 @@
+ #[cfg(test)]
+ mod tests {
+    use super::*;
++
++   #[test]
++   fn message_body_forwards_app_context_and_restores_row_colors() {
++      unsafe extern "C" fn builder(
++         _: *const c_void,
++         config: *mut c_void,
++         _: u64,
++         _: u64,
++         _: u64,
++         _: u64,
++         _: u64,
++         app: *mut c_void,
++      ) -> *mut c_void {
++         // SAFETY: the test supplies both color slots.
++         let colors = unsafe { &*config.cast::<[u32; WORDS]>() };
++         if colors[0] == TINT && colors[WORDS - 1] == TINT {
++            app
++         } else {
++            ptr::null_mut()
++         }
++      }
++
++      const WORDS: usize = 5;
++      const TINT: u32 = 0x1234_56FF;
++      const ID: u64 = 42;
++      ORIG_BUILD_BODY.set(builder).unwrap();
++      ROW_COLORS.set((0, (WORDS - 1) * 4)).unwrap();
++      let mut context = 0_u8;
++      let app = ptr::from_mut(&mut context).cast();
++      let view = 0_u64;
++      let mut colors = [0_u32; WORDS];
++      colors[0] = 1;
++      colors[WORDS - 1] = 2;
++      let before = colors;
++      let item = RenderedAccessory {
++         tint: Some(0xFF12_3456),
++         ..RenderedAccessory::default()
++      };
++      CACHE
++         .write()
++         .unwrap()
++         .insert(ID, CacheEntry::Ready(vec![item]));
++      let previous = RENDERING.replace(ID);
++      let saved = ACTIVE_COUNT.swap(1, Ordering::Relaxed);
++      let msg = ptr::from_ref(&view).cast();
++      let config = colors.as_mut_ptr().cast();
++      // SAFETY: the test color block starts at offset zero and spans both slots.
++      let result = unsafe { build_body_detour(msg, config, 0, 0, 0, 0, 0, app) };
++      ACTIVE_COUNT.store(saved, Ordering::Relaxed);
++      RENDERING.set(previous);
++      CACHE.write().unwrap().remove(ID);
++      assert_eq!(result, app);
++      assert_eq!(colors, before);
++   }
+ 
+    #[test]
+    fn argb_to_rgba_preserves_channels_and_alpha() {
+--- a/crates/runtime-desktop/src/elements/layout.rs
++++ b/crates/runtime-desktop/src/elements/layout.rs
+@@ -1141,6 +1141,10 @@
+          CALLS.set(calls);
+          7
+       }
++      // Recording would make the hook dereference the dummy registers.
++      let _guard = crate::mana_theme::tests::TEST_LOCK
++         .lock()
++         .unwrap_or_else(std::sync::PoisonError::into_inner);
+       let original = hook!("original", note).detour as *mut std::ffi::c_void;
+       let passed = Call {
+          x: [1, 2, 3, 4, 5, 6, 7, 8],
+--- a/crates/sigs/src/locate/message.rs
++++ b/crates/sigs/src/locate/message.rs
+@@ -224,77 +224,44 @@
+    })
+ }
+ 
+-/// `build_message_body(&MessageViewData, &mut config, ..)`, and where the
+-/// message keeps its id and the config its text colors.
++/// The body builder and the text colors it reads from the config.
+ #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+ pub struct MessageBody {
+-   pub func:       usize,
+-   pub message_id: usize,
++   pub func:        usize,
+    /// `&config.row_colors`, a block of `u32` colors.
+-   pub row_colors: usize,
++   pub row_colors:  usize,
++   /// Offset of the pending text color within the block.
++   pub muted_color: usize,
+ }
+ 
+ /// The function `render_row` calls that loads the `message-edited-` template.
+ ///
+-/// Its head loads the id off the first argument, and the colors' address is
+-/// taken off the second, or a copy of it reloaded from the stack.
++/// The colors' address comes from the second argument or a copy reloaded from the stack.
+ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
+    const HEAD: usize = 0x60;
+    const BLOCK: usize = 0x100;
+    const COLORS: Range<u64> = 0x80..0x400;
+-   let (message, config) = (
+-      ix.isa.arg(0).ok_or("no first argument register")?,
+-      ix.isa.arg(1).ok_or("no second argument register")?,
+-   );
++   let config = ix.isa.arg(1).ok_or("no second argument register")?;
+    let func = body_builder(ix, render_row)?;
+    let flat = func.flat_steps();
+    // From build 101557 Linux calls the body through a wrapper that packs its
+    // arguments, the message first and the config second, into one struct.
+-   let packed = packed_args(ix, &func, &flat, config, HEAD);
+-   // Each read is followed from where its register gets the argument.
+-   let from = |at: usize| {
+-      let next = flat
+-         .iter()
+-         .position(|step| step.at == at)
+-         .map_or(0, |at| at + 1);
+-      &flat[next..]
+-   };
+-   let (hooked, message_steps, message, config_steps, config) = match packed {
++   let (hooked, config_steps, config) = match packed_args(ix, &func, &flat, config, HEAD) {
+       Some(Packed {
+          wrapper,
+-         message: (message_at, message),
+-         config: (config_at, config),
++         config: (at, reg),
+       }) => {
+-         (
+-            wrapper.start,
+-            from(message_at),
+-            message,
+-            from(config_at),
+-            config,
+-         )
++         let next = flat
++            .iter()
++            .position(|step| step.at == at)
++            .ok_or("missing config load")?
++            + 1;
++         (wrapper.start, &flat[next..], reg)
+       },
+-      None => (func.start, &flat[..], message, &flat[..], config),
++      None => (func.start, &flat[..], config),
+    };
+-   let head = &message_steps[..message_steps.len().min(HEAD)];
+-
+-   let mut message_id = None;
+-   flow::follow(ix.isa, &without_restores(ix.isa, head), message, |step, holds| {
+-      if let Op::Load {
+-         base,
+-         offset,
+-         size: 8,
+-         ..
+-      } = step.op
+-         && message_id.is_none()
+-         && holds(base)
+-         && (0x100..0x800).contains(&offset)
+-      {
+-         message_id = usize::try_from(offset).ok();
+-      }
+-   });
+-   let message_id = message_id.ok_or("message body id load not found")?;
+ 
+-   let mut row_colors = None;
++   let mut row_colors = Vec::new();
+    // arm64 101056 steps a copy of the config with `ldr x8, [x11, #0xc0]!` and
+    // takes the colors off the stepped copy.
+    let mut stepped = [0_isize; 32];
+@@ -304,13 +271,12 @@
+       config,
+       |step, holds| {
+          if let Op::Offset { base, offset, .. } = step.op
+-            && row_colors.is_none()
+             && holds(base)
++            && let Ok(value) = u64::try_from(offset + stepped[usize::from(base)])
++            && COLORS.contains(&value)
++            && let Ok(color) = usize::try_from(value)
+          {
+-            row_colors = u64::try_from(offset + stepped[usize::from(base)])
+-               .ok()
+-               .filter(|offset| COLORS.contains(offset))
+-               .and_then(|offset| usize::try_from(offset).ok());
++            row_colors.push(color);
+          }
+          for (reg, by) in stepped.iter_mut().enumerate() {
+             if step.writes & 1 << reg != 0 {
+@@ -324,13 +290,163 @@
+          }
+       },
+    );
++   super::hookable(ix, hooked)?;
++   body_arguments(ix, &ix.func(hooked)?)?;
+    Ok(MessageBody {
+-      func: hooked,
+-      message_id,
+-      row_colors: row_colors.ok_or("message body colors not found")?,
++      func:        hooked,
++      row_colors:  crate::only(row_colors, "message body colors")?,
++      muted_color: muted_color(ix, &func)?,
+    })
+ }
+ 
++/// The x86 detour forwards eight integer slots and no vector arguments.
++fn body_arguments(ix: &Index<'_>, target: &Func<'_>) -> Found<()> {
++   let Isa::X86_64 { .. } = ix.isa else {
++      return Ok(());
++   };
++   super::passes_on(ix, target)?;
++   if super::stack_arity(ix, target) != Some(8) {
++      return Err("message body does not read eight arguments".into());
++   }
++   check_vector_args(ix, target, false)
++}
++
++/// Follow both sides of early branches until a call clobbers the argument registers.
++/// Only the System V message menu takes a single float in xmm0.
++pub(super) fn check_vector_args(
++   ix: &Index<'_>,
++   target: &Func<'_>,
++   message_menu: bool,
++) -> Found<()> {
++   use iced_x86::{
++      Decoder, DecoderOptions, FlowControl, InstructionInfoFactory, Mnemonic, OpAccess, Register,
++   };
++   let Isa::X86_64 { win64 } = ix.isa else {
++      return Ok(());
++   };
++   let mut info = InstructionInfoFactory::new();
++   let head = target.head(256);
++   let mut seen = vec![0_u8; head.len()];
++   let mut pending = vec![(0, if win64 { 0x0F_u8 } else { 0xFF })];
++   while let Some((i, mut live)) = pending.pop() {
++      let step = head.get(i).ok_or("hook prologue exceeds scan limit")?;
++      if live & !seen[i] == 0 {
++         continue;
++      }
++      seen[i] |= live;
++      let bytes = ix
++         .image
++         .read(step.at, usize::from(step.len))
++         .ok_or("missing hook code")?;
++      let insn = Decoder::new(64, bytes, DecoderOptions::NONE).decode();
++      match insn.flow_control() {
++         FlowControl::Call if flow::probes_stack(ix.isa, &head, i) => {},
++         FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return => continue,
++         FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
++            let (Op::Branch(to) | Op::Jump(to)) = step.op else {
++               return Err("unknown hook branch".into());
++            };
++            let dest = head
++               .binary_search_by_key(&to, |s| s.at)
++               .map_err(|_| "branch leaves hook prologue")?;
++            pending.push((dest, live));
++            if matches!(step.op, Op::Jump(_)) {
++               continue;
++            }
++         },
++         FlowControl::Next => {},
++         _ => return Err("unsupported control flow in hook prologue".into()),
++      }
++      let before = live;
++      for used in info.info(&insn).used_registers() {
++         let reg = used.register();
++         let n = reg.number();
++         if !reg.is_vector_register() || n >= 8 || before & (1 << n) == 0 {
++            continue;
++         }
++         match used.access() {
++            OpAccess::Write => live &= !(1 << n),
++            OpAccess::Read
++               if message_menu
++                  && !win64
++                  && reg == Register::XMM0
++                  && insn.mnemonic() == Mnemonic::Movss
++                  && insn.op1_register() == reg => {},
++            _ => return Err("unsupported vector argument in builder".into()),
++         }
++      }
++      if live != 0 {
++         pending.push((i + 1, live));
++      }
++   }
++   Ok(())
++}
++
++/// The two body branches call the same text helper. Its child converts the
++/// pending color and the default color from the same block, in that order.
++fn muted_color(ix: &Index<'_>, body: &Func<'_>) -> Found<usize> {
++   let mut calls = body.calls();
++   calls.sort_unstable();
++   let mut found = Vec::new();
++   for group in calls.chunk_by(|a, b| a == b) {
++      if group.len() != 2 {
++         continue;
++      }
++      let Ok(helper) = ix.func(group[0]) else {
++         continue;
++      };
++      for child in helper.calls() {
++         if let Ok(candidate) = ix.func(child)
++            && let Some(offset) = color_pair(&candidate.head(48), ix.isa)
++         {
++            found.push((child, offset));
++         }
++      }
++   }
++   crate::only(found, "message pending color").map(|(_, offset)| offset)
++}
++
++fn color_pair(steps: &[Step], isa: Isa) -> Option<usize> {
++   let arg = isa.arg(1)?;
++   let mut calls = steps
++      .iter()
++      .enumerate()
++      .filter(|(_, step)| flow::calls(step));
++   let mut next = || {
++      let (at, call) = calls.next()?;
++      let Op::Call(target) = call.op else {
++         return None;
++      };
++      let index = steps[..at]
++         .iter()
++         .rposition(|s| s.writes & (1 << arg) != 0)?;
++      let load = &steps[index];
++      let Op::Load {
++         reg,
++         base,
++         offset,
++         size: 4,
++      } = load.op
++      else {
++         return None;
++      };
++      (reg == arg).then_some((target, base, usize::try_from(offset).ok()?, index))
++   };
++   let (convert, base, delta, first) = next()?;
++   let (second, block, offset, last) = next()?;
++   if (second, block, offset) != (convert, base, 0)
++      || !(4..=0x40).contains(&delta)
++      || !delta.is_multiple_of(4)
++      || base == isa.sp()
++      || isa.caller_saved() & (1 << base) != 0
++   {
++      return None;
++   }
++   let between = steps.get(first..last)?;
++   (!between.is_empty() && between.iter().all(|step| step.writes & (1 << base) == 0))
++      .then_some(delta)
++}
++
+ /// The loader of the `message-edited-` template that `render_row` calls.
+ fn body_builder<'ix>(ix: &'ix Index<'_>, render_row: usize) -> Found<Func<'ix>> {
+    let called = |func: &Func<'_>| {
+@@ -365,11 +481,9 @@
+    }
+ }
+ 
+-/// A wrapper packing the body's arguments into a struct, and where the body
+-/// takes each back out, as the step's address and the register it loads.
++/// The wrapper packing the arguments and the instruction that reloads the config.
+ struct Packed<'ix> {
+    wrapper: Func<'ix>,
+-   message: (usize, Reg),
+    config:  (usize, Reg),
+ }
+ 
+@@ -404,9 +518,9 @@
+       });
+       at
+    };
++   unpacked(0)?;
+    Some(Packed {
+       wrapper,
+-      message: unpacked(0)?,
+       config: unpacked(8)?,
+    })
+ }
+@@ -645,3 +759,152 @@
+       }
+    })
+ }
++
++#[cfg(test)]
++mod body_tests {
++   use super::*;
++   use crate::index::test_image::{BASE, macho};
++
++   #[test]
++   fn rejects_unforwarded_body_arguments() {
++      let accepts = |slot, float| {
++         let mut code = vec![0x48, 0x8B, 0x44, 0x24, slot]; // mov rax, [rsp+slot]
++         if float {
++            code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x07]); // movss [rdi], xmm0
++         }
++         code.push(0xC3);
++         let image = macho(code, &[1]);
++         let ix = Index::new(&image, Isa::X86_64 { win64: false });
++         body_arguments(&ix, &ix.func(BASE).unwrap()).is_ok()
++      };
++      assert!(accepts(16, false));
++      assert!(!accepts(24, false));
++      assert!(!accepts(16, true));
++   }
++
++   #[test]
++   fn colors_require_the_same_block_and_converter() {
++      let pair = |first, base, rel| {
++         let code = vec![
++            0x8B, first, 0x20, 0xE8, 7, 0, 0, 0, // mov esi, [rbx+32]; call converter
++            0x8B, base, 0xE8, rel, 0, 0, 0, // mov esi, [base]; call converter
++            0xC3, 0xC3,
++         ];
++         let image = macho(code, &[1]);
++         let ix = Index::new(&image, Isa::X86_64 { win64: false });
++         color_pair(&ix.func(BASE).unwrap().steps(), ix.isa)
++      };
++      assert_eq!(pair(0x73, 0x33, 0), Some(32));
++      assert_eq!(pair(0x73, 0x37, 0), None);
++      assert_eq!(pair(0x73, 0x33, 1), None);
++      assert_eq!(pair(0x77, 0x37, 0), None); // rdi is caller-saved
++   }
++
++   #[test]
++   fn accepts_safe_branches_and_rejects_skipped_register_writes() {
++      let accepts = |skip| {
++         let code = vec![
++            0x74, skip, // je
++            0x0F, 0x57, 0xC0, // xorps xmm0, xmm0
++            0xF3, 0x0F, 0x11, 0x07, // movss [rdi], xmm0
++            0xC3,
++         ];
++         let image = macho(code, &[1]);
++         let ix = Index::new(&image, Isa::X86_64 { win64: false });
++         check_vector_args(&ix, &ix.func(BASE).unwrap(), false).is_ok()
++      };
++      assert!(accepts(7));
++      assert!(!accepts(3));
++   }
++
++   #[test]
++   fn rejects_float_on_path_around_call() {
++      let code = [
++         0x74, 6, // je after the return
++         0xE8, 5, 0, 0, 0, 0xC3, // call; ret
++         0xF3, 0x0F, 0x11, 0x07, 0xC3, // movss [rdi], xmm0; ret
++      ];
++      let image = macho(code.to_vec(), &[1]);
++      let ix = Index::new(&image, Isa::X86_64 { win64: false });
++      assert!(check_vector_args(&ix, &ix.func(BASE).unwrap(), false).is_err());
++   }
++
++   #[test]
++   fn menu_forwards_only_one_system_v_float() {
++      let accepts = |win64, prefix, source| {
++         let code = vec![prefix, 0x0F, 0x11, source, 0xC3];
++         let image = macho(code, &[1]);
++         let ix = Index::new(&image, Isa::X86_64 { win64 });
++         check_vector_args(&ix, &ix.func(BASE).unwrap(), true).is_ok()
++      };
++      assert!(accepts(false, 0xF3, 0x07)); // movss [rdi], xmm0
++      assert!(!accepts(false, 0xF3, 0x0F)); // movss [rdi], xmm1
++      assert!(!accepts(false, 0xF2, 0x07)); // movsd [rdi], xmm0
++      assert!(!accepts(true, 0xF3, 0x07));
++   }
++
++   #[test]
++   fn windows_probe_preserves_float_arguments() {
++      let code = vec![
++         0xB8, 0, 0x10, 0, 0, // mov eax, 4096
++         0xE8, 8, 0, 0, 0, // call __chkstk
++         0x48, 0x29, 0xC4, // sub rsp, rax
++         0xF3, 0x0F, 0x11, 0x07, 0xC3, // movss [rdi], xmm0; ret
++         0xC3,
++      ];
++      let image = macho(code, &[1]);
++      let ix = Index::new(&image, Isa::X86_64 { win64: true });
++      assert!(check_vector_args(&ix, &ix.func(BASE).unwrap(), false).is_err());
++   }
++
++   #[test]
++   fn rejects_wide_read_past_eighth_argument() {
++      for (win64, slot) in [(false, 16), (true, 64)] {
++         let code = vec![
++            0x48, 0x8B, 0x44, 0x24, slot, // mov rax, [rsp+slot]
++            0x0F, 0x10, 0x44, 0x24, slot, // movups xmm0, [rsp+slot]
++            0xC3,
++         ];
++         let image = macho(code, &[1]);
++         let ix = Index::new(&image, Isa::X86_64 { win64 });
++         assert!(body_arguments(&ix, &ix.func(BASE).unwrap()).is_err());
++      }
++   }
++
++   #[test]
++   fn rejects_replaced_color_block() {
++      let code = vec![
++         0x8B, 0x73, 0x20, 0xE8, 10, 0, 0, 0, // mov esi, [rbx+32]; call converter
++         0x48, 0x89, 0xFB, // mov rbx, rdi
++         0x8B, 0x33, 0xE8, 0, 0, 0, 0, // mov esi, [rbx]; call converter
++         0xC3, 0xC3,
++      ];
++      let image = macho(code, &[1]);
++      let ix = Index::new(&image, Isa::X86_64 { win64: false });
++      assert_eq!(color_pair(&ix.func(BASE).unwrap().steps(), ix.isa), None);
++   }
++
++   #[test]
++   fn checks_stack_fields_but_ignores_alignment_padding() {
++      for (win64, slot) in [(false, 16), (true, 64)] {
++         let accepts = |insn: &[u8]| {
++            let mut code = vec![0x48, 0x8B, 0x44, 0x24, slot];
++            code.extend_from_slice(insn);
++            code.push(0xC3);
++            let image = macho(code, &[1]);
++            let ix = Index::new(&image, Isa::X86_64 { win64 });
++            body_arguments(&ix, &ix.func(BASE).unwrap()).is_ok()
++         };
++         assert!(!accepts(&[0x80, 0x7C, 0x24, slot + 8, 0])); // cmp byte [rsp+slot+8], 0
++         assert!(!accepts(&[0x8B, 0x44, 0x24, slot + 12])); // mov eax, [rsp+slot+12]
++         assert!(accepts(&[0x0F, 0x1F, 0x44, 0x24, slot + 8])); // nop [rsp+slot+8]
++      }
++   }
++
++   #[test]
++   fn reads_vector_source_before_overwriting_destination() {
++      let image = macho(vec![0x0F, 0x51, 0xC0, 0xC3], &[1]); // sqrtps xmm0, xmm0
++      let ix = Index::new(&image, Isa::X86_64 { win64: false });
++      assert!(check_vector_args(&ix, &ix.func(BASE).unwrap(), false).is_err());
++   }
++}
+--- a/crates/runtime-desktop/src/toolbar.rs
++++ b/crates/runtime-desktop/src/toolbar.rs
+@@ -39,7 +39,7 @@
+    SharedString,
+ };
+ 
+-/// `button(out, id, id_len, icon, tooltip, selected, _, cx) -> out`.
++/// `button(out, id, id_len, icon, tooltip, selected, cx) -> out`.
+ type ButtonFn = unsafe extern "C" fn(
+    *mut u8,
+    *const u8,
+@@ -47,7 +47,6 @@
+    u32,
+    *mut SharedString,
+    u8,
+-   u8,
+    *mut c_void,
+ ) -> *mut u8;
+ /// `append(out, &mut toolbar, &mut button) -> out`.
+@@ -185,7 +184,6 @@
+    icon: u32,
+    tooltip: *mut SharedString,
+    selected: u8,
+-   flag: u8,
+    cx: *mut c_void,
+ ) -> *mut u8 {
+    if id as usize == MEMBERS_ID.load(Ordering::Acquire) {
+@@ -193,7 +191,7 @@
+    }
+    let button = *BUTTON.wait();
+    // SAFETY: forwards the builder's own arguments.
+-   unsafe { button(out, id, id_len, icon, tooltip, selected, flag, cx) }
++   unsafe { button(out, id, id_len, icon, tooltip, selected, cx) }
+ }
+ 
+ unsafe extern "C" fn append_detour(out: *mut u8, toolbar: *mut u8, button: *mut u8) -> *mut u8 {
+@@ -236,7 +234,6 @@
+          u32::from(button.icon),
+          &raw mut tooltip,
+          0,
+-         0,
+          cx,
+       );
+    }
+@@ -299,3 +296,66 @@
+       tx
+    })
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn native_and_plugin_buttons_receive_the_same_app_pointer() {
++      static SEEN: AtomicUsize = AtomicUsize::new(0);
++      unsafe extern "C" fn build(
++         out: *mut u8,
++         _: *const u8,
++         _: usize,
++         _: u32,
++         _: *mut SharedString,
++         _: u8,
++         cx: *mut c_void,
++      ) -> *mut u8 {
++         SEEN.store(cx.addr(), Ordering::Relaxed);
++         // SAFETY: both test buttons have space for a nonempty handler.
++         unsafe { out.cast::<usize>().write_unaligned(1) };
++         out
++      }
++      unsafe extern "C" fn append(out: *mut u8, _: *mut u8, _: *mut u8) -> *mut u8 {
++         out
++      }
++
++      BUTTON.set(build).unwrap();
++      APPEND.set(append).unwrap();
++      let mut app = 0_u8;
++      let cx = ptr::from_mut(&mut app).cast();
++      let id = b"tb-members";
++      MEMBERS_ID.store(id.as_ptr().addr(), Ordering::Release);
++      let mut out = [0_u8; size_of::<usize>()];
++      // SAFETY: the stub only writes a word to out and records the App pointer.
++      unsafe {
++         button_detour(
++            out.as_mut_ptr(),
++            id.as_ptr(),
++            id.len(),
++            0,
++            ptr::null_mut(),
++            0,
++            cx,
++         );
++      }
++      assert_eq!(SEEN.swap(0, Ordering::Relaxed), cx.addr());
++      let saved = APP.replace(0);
++      assert_eq!(saved, cx.addr());
++      let plugin = HeaderButton {
++         id: 1,
++         icon: 0,
++         label: String::new(),
++         priority: 0,
++         element: "test",
++      };
++      add(
++         out.as_mut_ptr(),
++         &plugin,
++         ptr::with_exposed_provenance_mut(saved),
++      );
++      assert_eq!(SEEN.load(Ordering::Relaxed), cx.addr());
++   }
++}

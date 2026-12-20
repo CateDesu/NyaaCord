@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-hook"
-version = "0.2.13"
+version = "0.2.15"
 dependencies = [
  "flub",
  "iced-x86",
@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-inject"
-version = "0.2.13"
+version = "0.2.15"
 dependencies = [
  "misstep",
  "phoenix-updater",
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-loader"
-version = "0.2.13"
+version = "0.2.15"
 dependencies = [
  "libc",
  "log",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-runtime"
-version = "0.2.13"
+version = "0.2.15"
 dependencies = [
  "crc32fast",
  "flub",
@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-runtime-desktop"
-version = "0.2.13"
+version = "0.2.15"
 dependencies = [
  "libc",
  "log",
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-sigs"
-version = "0.2.13"
+version = "0.2.15"
 dependencies = [
  "flub",
  "iced-x86",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-ui-desktop"
-version = "0.2.13"
+version = "0.2.15"
 dependencies = [
  "flub",
  "log",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix-updater"
-version = "0.2.13"
+version = "0.2.15"
 dependencies = [
  "flub",
  "libc",
@@ -471,7 +471,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sigscan"
-version = "0.2.13"
+version = "0.2.15"
 dependencies = [
  "misstep",
  "phoenix-hook",
