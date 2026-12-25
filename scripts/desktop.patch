@@ -178,6 +178,15 @@
     }
     let adds = vet(name, &fetched)?;
     if !adds.is_empty() && !allow(&adds) {
+@@ -1207,7 +1212,7 @@
+    }
+    crate::native::pin(name);
+    match fetched {
+-      Fetched::Js(source) => crate::save_source_locked(name, source, true),
++      Fetched::Js(source) => crate::save_source_locked(name, source),
+       Fetched::Wasm(bytes) => crate::save_wasm_locked(name, &bytes),
+    }
+    .map_err(|err| err.to_string())?;
 --- /dev/null
 +++ b/crates/runtime/src/update/package.rs
 @@ -0,0 +1,65 @@
@@ -3823,7 +3832,17 @@
     }
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -525,7 +525,7 @@
+@@ -257,8 +257,7 @@
+ 
+ type ChosenMap = BTreeMap<String, BTreeMap<String, Chosen>>;
+ 
+-/// Which plugins the user turned off or on against their default and how
+-/// they set each plugin's settings, kept in `home/plugins.json`.
++/// Plugin switches and settings kept in `home/plugins.json`.
+ #[derive(serde::Serialize, serde::Deserialize)]
+ struct Choices<'a> {
+    #[serde(default)]
+@@ -525,7 +524,7 @@
           .and_then(|source| {
              if let Some(min) = loaded.header.min_sunbird.as_deref().filter(|min| outdated(min)) {
                 return Err(Error::Js(format!(
@@ -3832,6 +3851,68 @@
                 )));
              }
              source
+@@ -667,8 +666,7 @@
+       Ok(())
+    }
+ 
+-   /// Adds `name` or replaces its source, then runs it unless the user turned
+-   /// it off.
++   /// Adds `name` with its saved switch or replaces its source without changing it.
+    ///
+    /// New code that throws while starting is dropped and its error returned.
+    /// The version that ran before runs again, and a new plugin is not added.
+@@ -772,11 +770,9 @@
+       }
+       let (mut disabled, mut enabled) = (BTreeSet::new(), BTreeSet::new());
+       for (name, loaded) in &self.plugins {
+-         if loaded.header.default_off {
+-            if loaded.state.requested() {
+-               enabled.insert(name.clone());
+-            }
+-         } else if !loaded.state.requested() {
++         if loaded.state.requested() {
++            enabled.insert(name.clone());
++         } else {
+             disabled.insert(name.clone());
+          }
+       }
+@@ -1159,7 +1155,7 @@
+ }
+ 
+ /// Evaluates `bundled` plus every `*.js` file in the plugins directory, in name
+-/// order, skipping the ones the user turned off.
++/// order, running only plugins the user enabled.
+ #[expect(
+    clippy::significant_drop_tightening,
+    reason = "plugins load under one engine lock so no gateway event sees a half-loaded set"
+@@ -1206,11 +1202,7 @@
+       !replaced
+    });
+    for (name, loaded) in &mut plugins {
+-      let enabled = if loaded.header.default_off {
+-         choices.enabled.contains(name)
+-      } else {
+-         !choices.disabled.contains(name)
+-      };
++      let enabled = choices.enabled.contains(name) && !choices.disabled.contains(name);
+       loaded.state = loaded.header.initial_state(enabled && !crate::safe_mode());
+    }
+ 
+@@ -1276,6 +1268,14 @@
+    }
+ 
+    #[test]
++   fn a_plugin_cannot_enable_itself() {
++      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
++      let source = "// @enabled true\nthrow new Error('unexpected start');";
++      engine.install("new", source.into(), false).unwrap();
++      assert!(matches!(engine.plugins["new"].state, PluginState::Off));
++   }
++
++   #[test]
+    fn unsupported_install_and_replacement_never_run() {
+       let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+       let source = "// @platform unknown\nthrow new Error('unsupported code ran');";
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
 @@ -189,7 +189,7 @@
@@ -3843,6 +3924,64 @@
     LoaderOutdated { version: String },
     #[error("{url}: SHA-256 {actual} is not the {expected} the repository lists")]
     HashMismatch {
+@@ -331,9 +331,6 @@
+    pub description: Option<String>,
+    pub version:     Option<String>,
+    pub author:      Option<String>,
+-   /// `// @enabled false`, for plugins that stay off until the user turns
+-   /// them on.
+-   pub default_off: bool,
+    /// `// @min-sunbird <version>`, the oldest loader the plugin runs on,
+    /// compared to [`update::VERSION`] as a string.
+    pub min_sunbird: Option<String>,
+@@ -366,7 +363,6 @@
+                let targets = value.split(',').map(|target| target.trim().to_owned()).collect();
+                header.platform = PluginPlatform::AnyOf(targets);
+             },
+-            "enabled" => header.default_off = value == "false",
+             "min-sunbird" => header.min_sunbird = Some(value.to_owned()),
+             "restart" => header.restart = value != "false",
+             _ => {},
+@@ -1072,18 +1068,17 @@
+    update::discard_staged(&state.home, name)
+ }
+ 
+-/// Loads `source` as the plugin's code, bundled or not, and writes it to
+-/// `home/plugins/<name>.js` once it started. Code that throws while starting
+-/// is not saved, and the version that ran before runs on.
++/// Installs new plugins disabled. Updates keep the current switch.
+ pub fn save_source(name: &str, source: String) -> Result<(), Error> {
+    let _guard = initial_plugins::file_lock();
+-   save_source_locked(name, source, true)
++   save_source_locked(name, source)
+ }
+ 
+-fn save_source_locked(name: &str, source: String, enable_new: bool) -> Result<(), Error> {
++fn save_source_locked(name: &str, source: String) -> Result<(), Error> {
+    let state = STATE.get().ok_or(Error::NotStarted)?;
+    let dir = state.plugins_dir();
+    let file = dir.join(format!("{name}.js"));
++   let choices = wasm::choices(&state.choices_path(), name).map_err(Error::Wasm)?;
+    // Written beside the plugin first, so a crash leaves its file whole.
+    let pending = dir.join(format!(".{name}.pending"));
+    let write = || {
+@@ -1094,7 +1089,7 @@
+    };
+    write().map_err(io_error(&pending))?;
+    let started = engine().map_or(Ok(()), |mut engine| {
+-      engine.install(name, source, enable_new)
++      engine.install(name, source, choices.enabled)
+    });
+    if let Err(error) = started {
+       let _ = std::fs::remove_file(&pending);
+@@ -1173,6 +1168,7 @@
+       repos::record(name, None);
+       let Some(prepared) = prepared else {
+          host.unload(name);
++         save_choices();
+          return Ok(Uninstalled::Removed);
+       };
+       host.activate_bundled(name, prepared, state.storage_path(name));
 --- a/crates/runtime/src/native.rs
 +++ b/crates/runtime/src/native.rs
 @@ -458,7 +458,7 @@
@@ -3893,6 +4032,156 @@
     Outdated { name: String, detail: String },
     #[error("{name}: {message}")]
     Start { name: String, message: String },
+@@ -145,20 +145,11 @@
+    description: Option<String>,
+    version:     Option<String>,
+    author:      Option<String>,
+-   #[serde(default)]
+-   enabled:     Option<bool>,
+    min_sunbird: Option<String>,
+    #[serde(default)]
+    restart:     bool,
+ }
+ 
+-impl Manifest {
+-   /// Whether the plugin starts, by the user's choice or else its default.
+-   fn starts(&self, toggled: Option<bool>) -> bool {
+-      toggled.unwrap_or_else(|| self.enabled != Some(false))
+-   }
+-}
+-
+ /// One interface a plugin may import, and the grant that allows it.
+ const GRANTED: [(&str, Option<Permission>); 23] = [
+    ("types", None),
+@@ -531,7 +522,7 @@
+          .filter_map(|(name, entry)| {
+             let (_, bytes) = entry.as_ref().ok()?;
+             let manifest = vet(name, bytes).ok()?;
+-            (manifest.platform.supported() && manifest.starts(saved.toggled(name)))
++            (manifest.platform.supported() && saved.is_enabled(name))
+                .then_some((name, bytes))
+          })
+          .collect::<Vec<_>>();
+@@ -740,7 +731,7 @@
+       choices: &Choices,
+    ) -> Result<Checked, WasmError> {
+       let manifest = vet(name, bytes)?;
+-      if manifest.platform.supported() && !manifest.starts(choices.enabled) {
++      if manifest.platform.supported() && !choices.enabled {
+          Ok(Checked {
+             manifest,
+             code: Code::Deferred,
+@@ -773,14 +764,12 @@
+          code,
+          permissions,
+       } = checked;
+-      let Choices { enabled, chosen } = choices;
+-      let requested = manifest.starts(enabled);
++      let Choices { enabled: requested, chosen } = choices;
+       let header = Header {
+          platform:    manifest.platform,
+          description: manifest.description,
+          version:     manifest.version,
+          author:      manifest.author,
+-         default_off: manifest.enabled == Some(false),
+          min_sunbird: manifest.min_sunbird,
+          restart:     manifest.restart,
+       };
+@@ -1110,15 +1099,15 @@
+       self.restart(&plugin, token);
+    }
+ 
+-   /// Each wasm plugin the user turned on or off against its default.
++   /// Save both switch positions for older launchers too.
+    #[must_use]
+    pub fn toggled(&self) -> (Vec<String>, Vec<String>) {
+       let (mut enabled, mut disabled) = (Vec::new(), Vec::new());
+       for (name, plugin) in lock(&self.plugins).iter() {
+-         match (plugin.header.default_off, plugin.requested()) {
+-            (true, true) => enabled.push(name.clone()),
+-            (false, false) => disabled.push(name.clone()),
+-            _ => {},
++         if plugin.requested() {
++            enabled.push(name.clone());
++         } else {
++            disabled.push(name.clone());
+          }
+       }
+       (enabled, disabled)
+@@ -1353,8 +1342,7 @@
+ /// How the user left a plugin in `plugins.json`.
+ #[derive(Default)]
+ pub struct Choices {
+-   /// `None` when the user never toggled it, so its default applies.
+-   pub(super) enabled: Option<bool>,
++   pub(super) enabled: bool,
+    chosen:             BTreeMap<String, Chosen>,
+ }
+ 
+@@ -1388,25 +1376,14 @@
+       }
+    }
+ 
+-   /// Whether the user turned plugin `name` on or off.
+-   fn toggled(&self, name: &str) -> Option<bool> {
+-      if self.disabled.contains(name) {
+-         Some(false)
+-      } else if self.enabled.contains(name) {
+-         Some(true)
+-      } else {
+-         None
+-      }
++   fn is_enabled(&self, name: &str) -> bool {
++      !crate::safe_mode() && self.enabled.contains(name) && !self.disabled.contains(name)
+    }
+ 
+    /// Takes plugin `name`'s entry.
+    fn take(&mut self, name: &str) -> Choices {
+       Choices {
+-         enabled: if crate::safe_mode() {
+-            Some(false)
+-         } else {
+-            self.toggled(name)
+-         },
++         enabled: self.is_enabled(name),
+          chosen:  self.settings.remove(name).unwrap_or_default(),
+       }
+    }
+@@ -1544,6 +1521,16 @@
+    }
+ 
+    #[test]
++   fn components_need_an_explicit_opt_in() {
++      let mut saved = SavedChoices::default();
++      assert!(!saved.take("p").enabled);
++      saved.enabled.insert("p".into());
++      assert!(saved.take("p").enabled);
++      saved.disabled.insert("p".into());
++      assert!(!saved.take("p").enabled);
++   }
++
++   #[test]
+    fn foreign_component_stays_listed_without_a_session() {
+       // A valid component containing only a manifest. It has no lifecycle export to start.
+       let bytes = foreign_component("a");
+@@ -1551,7 +1538,7 @@
+       let host = start(&dir).unwrap();
+       let name = "unsupported-fixture";
+       let checked = host.check(name, &bytes).unwrap();
+-      let choices = Choices { enabled: Some(true), ..Choices::default() };
++      let choices = Choices { enabled: true, ..Choices::default() };
+       assert!(!host.load_checked(
+          name,
+          Source::Bytes(bytes.clone().into()),
+@@ -1579,7 +1566,7 @@
+       let name = "refused-fixture";
+       assert!(host.check(name, &bytes).is_err());
+       let choices = Choices {
+-         enabled: Some(true),
++         enabled: true,
+          ..Choices::default()
+       };
+       let checked = host.check_for_choices(name, &bytes, &choices).unwrap();
 --- a/crates/sigs/src/locate/abi.rs
 +++ b/crates/sigs/src/locate/abi.rs
 @@ -59,7 +59,7 @@
@@ -9690,3 +9979,19 @@
 +   };
 +   matches!(op, Some(0x31 | 0x33 | 0xb8..=0xbf | 0xc7))
 +}
+--- a/crates/runtime/src/initial_plugins.rs
++++ b/crates/runtime/src/initial_plugins.rs
+@@ -211,12 +211,7 @@
+             match code {
+                Code::Js(source) => {
+                   crate::installer::check(&name, &source)?;
+-                  let choices = crate::wasm::choices(&home.join("plugins.json"), &name)
+-                     .map_err(Error::Wasm)?;
+-                  let enabled = choices
+-                     .enabled
+-                     .unwrap_or_else(|| !crate::Header::from(source.as_str()).default_off);
+-                  crate::save_source_locked(&name, source, enabled)
++                  crate::save_source_locked(&name, source)
+                },
+                Code::Wasm(bytes) => crate::save_wasm_locked(&name, &bytes),
+             }

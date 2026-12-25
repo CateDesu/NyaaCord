@@ -31,14 +31,16 @@ On Windows, download and run `NyaaCord-x86_64.exe`. It extracts itself and Disco
 - Discord Phoenix Linux x86-64 stable 2.0.102204
 - NyaaCord launcher and whole-AppImage updater: `AppRun` and `nyaacord-updater`
 - NyaaCord native runtime `libphoenix.so` with native plugin settings and one tray by default
-- 17 bundled default desktop plugins: `clear-urls`, `dearrow`, `fakenitro`, `favorite-media`, `fix-embeds`, `global-badges`, `message-latency`, `message-logger`, `no-gift-button`, `no-profile-themes`, `no-quest-ads`, `no-reply-mention`, `silent-typing`, `spoiler-mode`, `text-replace`, `translate`, `view-raw`
+- 17 bundled desktop plugins: `clear-urls`, `dearrow`, `fakenitro`, `favorite-media`, `fix-embeds`, `global-badges`, `message-latency`, `message-logger`, `no-gift-button`, `no-profile-themes`, `no-quest-ads`, `no-reply-mention`, `silent-typing`, `spoiler-mode`, `text-replace`, `translate`, `view-raw`
 
 **Windows executable (`NyaaCord-x86_64.exe`)**
 
 - Discord Phoenix Windows x86-64 stable 2.0.102170
 - Self-contained launcher, updater, and app icon in one static-CRT executable
 - NyaaCord native runtime `phoenix.dll` with native plugin settings and one tray by default
-- Same 17 bundled default desktop plugins (`libplm.plugins.so`)
+- Same 17 bundled desktop plugins (`libplm.plugins.so`)
+
+Bundled and newly installed plugins start off. Turn them on in **Settings → NyaaCord → Plugins**. Updates remember your choices. If you upgrade from 0.2.17 or earlier, turn on any plugins that previously ran by default. Older versions did not save those as enabled.
 
 The desktop packages use the same 17 TypeScript plugins in `plugins/*/src/index.ts`. Each plugin declares the permissions it needs in its banner. See the [desktop plugin API](https://github.com/sunbird-tools/sunbird/blob/4d6be2c7050f12cef43c08d5af02c4fddac1b4fb/crates/runtime/phoenix.d.ts).
 
@@ -62,7 +64,7 @@ Installed Linux and Windows launchers check `CateDesu/NyaaCord` GitHub Releases 
 ./NyaaCord-x86_64.AppImage --rollback
 ```
 
-Updates replace the whole package so the client, launcher, runtime, and default plugins always stay on the same version. Your Discord data, NyaaCord settings, and installed plugins stay untouched. Before replacing the package, the updater saves a `.previous` backup on both platforms. The installed Linux launcher also rolls back automatically if a new version exits early with an error after startup. Older superseded GitHub Releases are automatically pruned when a new stable release is published while keeping their git tags.
+Updates replace the whole package so the client, launcher, runtime, and bundled plugins always stay on the same version. Your Discord data, NyaaCord settings, and installed plugins stay untouched. Before replacing the package, the updater saves a `.previous` backup on both platforms. The installed Linux launcher also rolls back automatically if a new version exits early with an error after startup. Older superseded GitHub Releases are automatically pruned when a new stable release is published while keeping their git tags.
 
 <details>
 <summary>Build and install from source</summary>
