@@ -17,6 +17,7 @@ DEFAULT_PLUGINS=(
    message-logger
    no-gift-button
    no-profile-themes
+   no-quest-ads
    no-reply-mention
    silent-typing
    spoiler-mode

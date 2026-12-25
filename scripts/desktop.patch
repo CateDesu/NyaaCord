@@ -468,8 +468,53 @@
  #[cfg(all(windows, target_arch = "x86_64"))]
 --- a/crates/runtime-desktop/src/composer.rs
 +++ b/crates/runtime-desktop/src/composer.rs
-@@ -118,8 +118,8 @@
+@@ -63,22 +63,24 @@
+    true
+ }
  
+-/// DM sidebar rows `phoenix.ui.hide` takes by name.
++/// Sidebar rows `phoenix.ui.hide` takes by name.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Row {
+    Nitro,
+    Shop,
+    Quests,
++   QuestBar,
+ }
+ 
+ impl Row {
+-   const ALL: [Self; 3] = [Self::Nitro, Self::Shop, Self::Quests];
++   const ALL: [Self; 4] = [Self::Nitro, Self::Shop, Self::Quests, Self::QuestBar];
+ 
+    pub fn named(name: &str) -> Option<Self> {
+       match name {
+          "dm.nitro" => Some(Self::Nitro),
+          "dm.shop" => Some(Self::Shop),
+          "dm.quests" => Some(Self::Quests),
++         "quests.bar" => Some(Self::QuestBar),
+          _ => None,
+       }
+    }
+@@ -89,6 +91,7 @@
+          Self::Nitro => &[b"dm-nitro-row"],
+          Self::Shop => &[b"dm-shop-row", b"dm-shop-row-item"],
+          Self::Quests => &[b"dm-quests"],
++         Self::QuestBar => &[b"quest-bar"],
+       }
+    }
+ 
+@@ -116,10 +119,18 @@
+          .any(|row| bits & row.bit() != 0 && row.ids().contains(&id))
+ }
+ 
++#[test]
++fn quest_bar_is_separate_from_quest_navigation() {
++   let bar = Row::named("quests.bar").expect("Quest bar");
++   assert!(Row::ALL.contains(&bar));
++   assert_eq!(bar.ids(), &[b"quest-bar".as_slice()]);
++   assert_ne!(Row::named("dm.quests"), Some(bar));
++}
++
  pub mod buttons {
     use std::{
 -      cell::Cell,
@@ -478,7 +523,7 @@
        panic::{
           self,
           AssertUnwindSafe,
-@@ -151,9 +151,7 @@
+@@ -151,9 +162,7 @@
           RawAnyElement,
           RawDiv,
           RcFnVtbl,
@@ -488,7 +533,7 @@
           gpui_px,
           gpui_rems,
           h_row,
-@@ -176,9 +174,11 @@
+@@ -176,9 +185,11 @@
  
     /// A plugin button as the render draws it: its icon, else its label, in
     /// its `tint` while it has one.
@@ -502,7 +547,7 @@
        /// The plugin's ARGB tint.
        pub tint:       Option<u32>,
        /// An ARGB box behind the icon, like the account row's muted mic.
-@@ -187,10 +187,21 @@
+@@ -187,10 +198,21 @@
        pub icon:       Option<&'static str>,
     }
  
@@ -525,7 +570,7 @@
        Composer,
        /// The account row at the foot of the channel list, ahead of Mute.
        Account,
-@@ -206,7 +217,8 @@
+@@ -206,7 +228,8 @@
        }
     }
  
@@ -535,7 +580,7 @@
  
     static ORIG: OnceLock<RenderFn> = OnceLock::new();
  
-@@ -255,37 +267,27 @@
+@@ -255,37 +278,27 @@
        accessories::invalidate_discord_windows();
     }
  
@@ -590,7 +635,7 @@
           Err(err) => log::warn!("composer buttons: {err}, plugin buttons stay off"),
        }
        install_ids(image);
-@@ -296,73 +298,23 @@
+@@ -296,73 +309,23 @@
        install_tooltips(ix);
     }
  
@@ -666,7 +711,7 @@
     /// arm64 returns the div through `x8`, which `hook_sret` adapts.
     fn install_ids(image: &Image<'static>) {
        let addr = crate::modal::DIV_ID.load(Ordering::Acquire);
-@@ -404,10 +356,9 @@
+@@ -404,10 +367,9 @@
           // SAFETY: `out` holds the div `Div::id` just returned.
           style_div(unsafe { &mut *out }, |s| s.set(s.at.display, DISPLAY_NONE));
        }
@@ -678,7 +723,7 @@
        #[cfg(any(x86_desktop, arm64_desktop))]
        if in_box && id == b"composer-field" {
           super::input::FIELD_DRAWN.set(true);
-@@ -416,9 +367,7 @@
+@@ -416,9 +378,7 @@
        if in_box && id == b"autocomplete-listbox" {
           super::input::LIST_DRAWN.set(true);
        }
@@ -689,7 +734,7 @@
           crate::user_panel::join(out);
        } else if in_panel && id == ACCOUNT_ANCHOR {
           let _ = panic::catch_unwind(AssertUnwindSafe(|| join_account(out)));
-@@ -432,40 +381,20 @@
+@@ -432,40 +392,20 @@
        ORIG_ID.get().is_some()
     }
  
@@ -736,7 +781,7 @@
     }
  
     /// Puts the account buttons first in the microphone pair, so they sit
-@@ -496,15 +425,15 @@
+@@ -496,15 +436,15 @@
        unsafe { ptr::write(pair, push_div(div, ours)) };
     }
  
@@ -760,7 +805,7 @@
        }
     }
  
-@@ -568,8 +497,7 @@
+@@ -568,8 +508,7 @@
        })
     }
  
@@ -770,7 +815,7 @@
     fn tooltipped(
        cell: RawDiv,
        button: &Button,
-@@ -584,7 +512,7 @@
+@@ -584,7 +523,7 @@
        let mut inner = std::mem::MaybeUninit::<RawAnyElement>::uninit();
        write_any(cell, inner.as_mut_ptr());
        let id = gpui::intern_str(&format!("{prefix}-{}", button.id));
@@ -779,7 +824,7 @@
        let mut built = gpui::Scratch::<CLICKABLE_CAP>::zeroed();
        let mut out = std::mem::MaybeUninit::<RawAnyElement>::uninit();
        // SAFETY: `found` was located and checked at install: `new` builds a
-@@ -624,9 +552,12 @@
+@@ -624,9 +563,12 @@
     /// where Mana's `Clickable` was found.
     pub fn element(button: &Button) -> Option<RawAnyElement> {
        let cell = icon_button(button, 0.0)?;
@@ -795,7 +840,7 @@
        }
     }
  
-@@ -707,42 +638,27 @@
+@@ -707,42 +649,27 @@
        });
     }
  
@@ -850,7 +895,7 @@
        let Some(&cx) = crate::redraw::composer_window()
           .and_then(|slot| args.get(slot + 1))
           .filter(|&&cx| cx != 0)
-@@ -756,20 +672,42 @@
+@@ -756,20 +683,42 @@
        }
     }
  
@@ -903,7 +948,7 @@
        for button in buttons.iter() {
           let variant = if button.tint.is_some() {
              BtnVariant::Primary
-@@ -789,25 +727,7 @@
+@@ -789,25 +738,7 @@
           }
        }
        drop(buttons);
@@ -930,7 +975,7 @@
     }
  
     static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
-@@ -853,4 +773,55 @@
+@@ -853,4 +784,55 @@
           tx
        })
     }
@@ -2127,7 +2172,15 @@
           Self::FavoriteMedia => "favorite media",
           Self::StreamQuality => "stream quality",
           Self::CollapsedChannels => "channel sidebar",
-@@ -163,6 +165,10 @@
+@@ -87,6 +89,7 @@
+          Self::SoundVolume(_) => "sound volume",
+          Self::HiddenGift => "gift button",
+          Self::HiddenCalls => "DM call buttons",
++         Self::HiddenRow(composer::Row::QuestBar) => "Quest bar",
+          Self::HiddenRow(_) => "DM list rows",
+          Self::NoF1 => "F1 key",
+          Self::Spotify(_) => "Spotify",
+@@ -163,6 +166,10 @@
        Hold::Spotify(tweak) => spotify::acquire(tweak),
        Hold::AvatarViewer => avatar_viewer::ready(),
        #[cfg(x86_desktop)]
@@ -2138,7 +2191,7 @@
        Hold::FavoriteMedia => crate::favorite_media::ready(),
        #[cfg(not(x86_desktop))]
        Hold::FavoriteMedia => false,
-@@ -228,6 +234,7 @@
+@@ -228,6 +235,7 @@
           Hold::Spotify(tweak) => spotify::release(tweak),
           Hold::QuickReactions(_) => reactions_gone = true,
           Hold::AvatarViewer
@@ -2146,7 +2199,7 @@
           | Hold::FavoriteMedia
           | Hold::NoMessageFade
           | Hold::NativeTitlebar
-@@ -270,6 +277,8 @@
+@@ -270,6 +278,8 @@
     }));
     avatar_viewer::unlock(held.iter().any(|entry| entry.hold == Hold::AvatarViewer));
     #[cfg(x86_desktop)]
@@ -3727,6 +3780,15 @@
      /// In the account row at the foot of the channel list, left of Mute, drawn like its buttons:
      /// `icon` as SVG source in the row's icon color, or in `tint` while it is set, with `label` as
      /// its tooltip. A `res://` icon shows `label` instead. Only Desktop Phoenix draws it;
+@@ -1755,7 +1769,7 @@
+     /// `"Record Voice Message"`) by omitting it from its parent's child list. Call the returned
+     /// function to restore it. Desktop only knows `"composer.gift"`, `"dm.call"` (which there
+     /// takes the DM header's video call button with it), and the DM list's `"dm.nitro"`,
+-    /// `"dm.shop"` and `"dm.quests"` rows.
++    /// `"dm.shop"` and `"dm.quests"` rows. `"quests.bar"` hides the Quest bar above voice controls.
+     hide(accessibilityId: string): Remover;
+     /// Hides the count of pending friend requests (the DM list's Friends row, the inbox's Friends
+     /// tab, the Friends page's Pending tab and their share of the Home button's count) or message
 --- a/crates/runtime/src/debug.rs
 +++ b/crates/runtime/src/debug.rs
 @@ -8,9 +8,9 @@

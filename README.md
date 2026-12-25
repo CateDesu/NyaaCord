@@ -31,16 +31,18 @@ On Windows, download and run `NyaaCord-x86_64.exe`. It extracts itself and Disco
 - Discord Phoenix Linux x86-64 stable 2.0.102204
 - NyaaCord launcher and whole-AppImage updater: `AppRun` and `nyaacord-updater`
 - NyaaCord native runtime `libphoenix.so` with native plugin settings and one tray by default
-- 16 bundled default desktop plugins: `clear-urls`, `dearrow`, `fakenitro`, `favorite-media`, `fix-embeds`, `global-badges`, `message-latency`, `message-logger`, `no-gift-button`, `no-profile-themes`, `no-reply-mention`, `silent-typing`, `spoiler-mode`, `text-replace`, `translate`, `view-raw`
+- 17 bundled default desktop plugins: `clear-urls`, `dearrow`, `fakenitro`, `favorite-media`, `fix-embeds`, `global-badges`, `message-latency`, `message-logger`, `no-gift-button`, `no-profile-themes`, `no-quest-ads`, `no-reply-mention`, `silent-typing`, `spoiler-mode`, `text-replace`, `translate`, `view-raw`
 
 **Windows executable (`NyaaCord-x86_64.exe`)**
 
 - Discord Phoenix Windows x86-64 stable 2.0.102170
 - Self-contained launcher, updater, and app icon in one static-CRT executable
 - NyaaCord native runtime `phoenix.dll` with native plugin settings and one tray by default
-- Same 16 bundled default desktop plugins (`libplm.plugins.so`)
+- Same 17 bundled default desktop plugins (`libplm.plugins.so`)
 
-The desktop packages use the same 16 TypeScript plugins in `plugins/*/src/index.ts`. Each plugin declares the permissions it needs in its banner. See the [desktop plugin API](https://github.com/sunbird-tools/sunbird/blob/4d6be2c7050f12cef43c08d5af02c4fddac1b4fb/crates/runtime/phoenix.d.ts).
+The desktop packages use the same 17 TypeScript plugins in `plugins/*/src/index.ts`. Each plugin declares the permissions it needs in its banner. See the [desktop plugin API](https://github.com/sunbird-tools/sunbird/blob/4d6be2c7050f12cef43c08d5af02c4fddac1b4fb/crates/runtime/phoenix.d.ts).
+
+No Quest Ads hides the collapsed and expanded Quest bar above the voice controls. The Quests page stays available. Disable the plugin in **Settings → NyaaCord → Plugins** to see active Quest progress in the sidebar again.
 
 Silent Typing hides your local typing dots and blocks outgoing typing requests. The request filter stays active if the local hook is unavailable.
 

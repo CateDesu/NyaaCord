@@ -11,7 +11,7 @@ repo=${NYAACORD_REPO:-CateDesu/NyaaCord}
 local_loader=${SUNBIRD_LOCAL_LOADER:-}
 install_version=${NYAACORD_INSTALL_VERSION:-}
 
-DEFAULT_PLUGINS="clear-urls dearrow fakenitro favorite-media fix-embeds global-badges message-latency message-logger no-gift-button no-profile-themes no-reply-mention silent-typing spoiler-mode text-replace translate view-raw"
+DEFAULT_PLUGINS="clear-urls dearrow fakenitro favorite-media fix-embeds global-badges message-latency message-logger no-gift-button no-profile-themes no-quest-ads no-reply-mention silent-typing spoiler-mode text-replace translate view-raw"
 
 refresh_desktop_cache() {
    if [ -d "$1" ] && command -v update-desktop-database >/dev/null 2>&1; then
