@@ -270,7 +270,11 @@ trap 'rm -rf "$WORK"' EXIT
 
 APPDIR="$WORK/squashfs-root"
 if [ -z "$client" ]; then
-   python3 "$ROOT/scripts/desktop.py" linux --unpack "$APPDIR/usr" --runtime "$WORK/runtime"
+   unpack_args=()
+   if [ "$skip_cargo" = 1 ]; then
+      unpack_args+=(--skip-cargo)
+   fi
+   python3 "$ROOT/scripts/desktop.py" linux --unpack "$APPDIR/usr" --runtime "$WORK/runtime" "${unpack_args[@]}"
 else
    client_exec=$client
    if [ ! -x "$client_exec" ]; then

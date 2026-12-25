@@ -34,6 +34,20 @@ class DesktopTest(unittest.TestCase):
                 desktop.download("https://example.invalid/fixture", digest)
             self.assertEqual(cache.read_bytes(), b"old")
 
+    def test_expiry_check_rejects_a_missing_banner(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(desktop, "CACHE", Path(tmp)),
+            patch.object(desktop, "prepare"),
+            patch.object(subprocess, "check_output") as scan,
+            patch("sys.stdout", io.StringIO()),
+        ):
+            scan.return_value = "ok    build expiry    [BuildExpiry { state: 1, tail: 2, len: 3 }]"
+            with self.assertRaisesRegex(SystemExit, "countdown banner"):
+                desktop.check_expiry(Path("Discord.exe"))
+            scan.return_value = "ok    build expiry    [BuildExpiry { ... }, BuildExpiry { ... }]"
+            desktop.check_expiry(Path("Discord.exe"))
+
     def test_unpack_only_client_files(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(desktop, "CACHE", Path(tmp)):
             root = Path(tmp)
@@ -49,7 +63,7 @@ class DesktopTest(unittest.TestCase):
             runtime = hashlib.sha256(b"runtime").hexdigest()
             (root / runtime).write_bytes(b"runtime")
             dest = root / "usr"
-            with patch.dict(desktop.DISTROS, linux=digest), patch.object(desktop, "RUNTIME", runtime):
+            with patch.dict(desktop.DISTROS, linux=("2.0.1", digest)), patch.object(desktop, "RUNTIME", runtime):
                 desktop.unpack("linux", dest, root / "runtime")
             self.assertEqual((dest / "bin/discord-phoenix").read_bytes(), b"test")
             self.assertEqual((dest / "lib/fixture").read_bytes(), b"test")

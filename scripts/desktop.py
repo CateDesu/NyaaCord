@@ -10,11 +10,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / ".cache"
-VERSION = "2.0.101989"
 SUNBIRD = "4d6be2c7050f12cef43c08d5af02c4fddac1b4fb"
 DISTROS = {
-    "linux": "8db3777b002af772e2d6240ce61cb8360a52ab2f3bd8ba2e8caeed51e3862a6e",
-    "win": "4872f0c8317f39320c6374387dd04417b77ea5ba38b9755d575bc2268393d9cb",
+    "linux": ("2.0.102204", "5c07dec9a82f8b5510b1d90e95fb71ce053b2c0067a0a7b23f3b4768f601a46b"),
+    "win": ("2.0.102170", "c021712ca57c9ada6001a7b99371de1fa2099c6e1126ea0d4b402d4eb947108a"),
 }
 RUNTIME = "617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46"
 
@@ -40,8 +39,9 @@ def download(url, digest):
 
 
 def unpack(platform, dest, runtime_path):
-    url = f"https://stable.dl2.discordapp.net/distro/phoenix/stable/{platform}/x64/{VERSION}/full.distro"
-    package = download(url, DISTROS[platform])
+    version, digest = DISTROS[platform]
+    url = f"https://stable.dl2.discordapp.net/distro/phoenix/stable/{platform}/x64/{version}/full.distro"
+    package = download(url, digest)
     dest.mkdir(parents=True)
     with subprocess.Popen(["brotli", "-dc", package], stdout=subprocess.PIPE) as decoder:
         subprocess.run(["tar", "-x", "--strip-components=1", "-C", dest, "files"],
@@ -74,6 +74,22 @@ def prepare(src):
                    cwd=src, check=True)
 
 
+def check_expiry(client):
+    env = dict(os.environ, CARGO_TARGET_DIR=str(CACHE / "up/target"),
+               CARGO_PROFILE_RELEASE_LTO="false", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16")
+    env.setdefault("RUSTUP_TOOLCHAIN", "1.99.0")
+    with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
+        src = Path(tmp) / "sunbird"
+        prepare(src)
+        result = subprocess.check_output([
+            "cargo", "run", "--locked", "--release", "-p", "sigscan", "--",
+            client.resolve(), "check", "--only", "build expiry",
+        ], cwd=src, env=env, text=True)
+    print(result, end="")
+    if result.count("BuildExpiry {") != 2:
+        raise SystemExit("Expected both the build expiry check and the countdown banner")
+
+
 def build(platform, version):
     windows = platform == "win"
     target = CACHE / "up" / ("target-win" if windows else "target")
@@ -85,7 +101,7 @@ def build(platform, version):
         args.extend(["--target", triple])
         output = Path(triple) / "release/phoenix.dll"
     env = dict(os.environ, NYAACORD_VERSION=version, SUNBIRD_VERSION=version,
-               NYAACORD_DISCORD_VERSION=VERSION, CARGO_TARGET_DIR=str(target),
+               NYAACORD_DISCORD_VERSION=DISTROS[platform][0], CARGO_TARGET_DIR=str(target),
                CARGO_PROFILE_RELEASE_LTO="false", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16")
     env.setdefault("RUSTUP_TOOLCHAIN", "1.99.0")
     with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
@@ -102,6 +118,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=DISTROS)
     parser.add_argument("--runtime", type=Path)
+    parser.add_argument("--skip-cargo", action="store_true")
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--unpack", type=Path)
     action.add_argument("--build", metavar="VERSION")
@@ -111,5 +128,7 @@ if __name__ == "__main__":
         if args.platform == "linux" and not args.runtime:
             parser.error("--runtime is required for Linux extraction")
         unpack(args.platform, args.unpack, args.runtime)
+        if not args.skip_cargo:
+            check_expiry(args.unpack / ("bin/discord-phoenix" if args.platform == "linux" else "Discord.exe"))
     else:
         build(args.platform, args.build)
