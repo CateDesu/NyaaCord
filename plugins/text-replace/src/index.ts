@@ -1,5 +1,5 @@
 // @description Rewrites your outgoing messages by find and replace rules
-// @version 0.1.1
+// @version 0.1.2
 // @author amaanq
 // @permissions messages
 
@@ -22,6 +22,12 @@ function compile(find: string, replace: string): Rule {
    const form = REGEX_FORM.exec(find);
    const source = form ? form[1] : escape(find);
    const flags = form ? form[2] : "g";
+   if (form) {
+      replace = replace.replace(/\\(\\?[nrt])/g, (_, code: string) => {
+         if (code.length === 2) return code;
+         return code === "n" ? "\n" : code === "r" ? "\r" : "\t";
+      });
+   }
    try {
       return { replace, regex: new RegExp(source, flags), error: null };
    } catch (error) {
@@ -60,7 +66,7 @@ const settings = phoenix.settings.define({
    rules: {
       type: "text",
       title: "Rules",
-      description: "One per line, find=>replace. A find of /pattern/flags is a regex.",
+      description: "One per line, find=>replace. A /pattern/flags regex supports \\n, \\r and \\t in replacements.",
       default: initial,
       onChange(value) {
          phoenix.storage.set(KEY, value);

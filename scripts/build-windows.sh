@@ -32,6 +32,7 @@ Usage: scripts/build-windows.sh [options]
 
 Options:
   --version <ver>       Version to embed (default: NYAACORD_VERSION or Cargo.toml workspace version)
+  --canary              Bundle pinned Phoenix Canary and default to dist/canary/
   --client <path>       Discord Phoenix Windows setup exe or directory containing Discord.exe
                         (default: pinned stable client)
   --no-client           Build a thin launcher without bundling Discord Phoenix
@@ -111,7 +112,8 @@ version=${NYAACORD_VERSION:-}
 client=${DISCORD_PHOENIX_WINDOWS_SETUP:-}
 client_explicit=0
 no_client=0
-out="$ROOT/dist/NyaaCord-x86_64.exe"
+channel=stable
+out=""
 skip_plugins=0
 
 while [ "$#" -gt 0 ]; do
@@ -120,6 +122,10 @@ while [ "$#" -gt 0 ]; do
          [ "$#" -ge 2 ] || { echo "--version requires a value" >&2; exit 1; }
          version=$2
          shift 2
+         ;;
+      --canary)
+         channel=canary
+         shift
          ;;
       --client)
          [ "$#" -ge 2 ] || { echo "--client requires a value" >&2; exit 1; }
@@ -151,6 +157,18 @@ while [ "$#" -gt 0 ]; do
          ;;
    esac
 done
+
+dist="$ROOT/dist"
+loader_dir="$ROOT/target"
+if [ "$channel" = canary ]; then
+   if [ -n "$client" ] || [ "$no_client" = 1 ]; then
+      echo "--canary requires a full build without a client override" >&2
+      exit 1
+   fi
+   dist+=/canary
+   loader_dir+=/canary
+fi
+out=${out:-"$dist/NyaaCord-x86_64.exe"}
 
 if [ "$client_explicit" = 1 ] && [ "$no_client" = 1 ]; then
    echo "Cannot combine --client and --no-client" >&2
@@ -186,6 +204,7 @@ fi
 
 if [ -z "$version" ]; then
    version=$(parse_workspace_version)
+   if [ "$channel" = canary ]; then version+=+canary; fi
 fi
 version=$(normalize_version "$version")
 
@@ -419,10 +438,10 @@ echo "Building phoenix-loader (phoenix.dll, version $version)..."
    XWIN_SDK_VERSION="$xwin_sdk_ver" \
    CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="$crt_flags" \
    NYAACORD_VERSION="$version" \
-      python3 "$ROOT/scripts/desktop.py" win --build "$version"
+      python3 "$ROOT/scripts/desktop.py" win --channel "$channel" --build "$version"
 )
 
-dll_bin="$ROOT/target/$TARGET/release/phoenix.dll"
+dll_bin="$loader_dir/$TARGET/release/phoenix.dll"
 [ -f "$dll_bin" ] || { echo "Missing built DLL: $dll_bin" >&2; exit 1; }
 
 expect_client=1
@@ -436,14 +455,15 @@ echo "Building phoenix-inject (NyaaCord-x86_64.exe, version $version)..."
    XWIN_SDK_VERSION="$xwin_sdk_ver" \
    CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="$crt_flags" \
    NYAACORD_VERSION="$version" \
+   NYAACORD_CHANNEL="$channel" \
    NYAACORD_EMBED_DLL="$dll_bin" \
    NYAACORD_EMBED_PLUGINS="$plugins_bundle" \
    NYAACORD_ICON_ICO="$ico_path" \
    NYAACORD_EXPECT_CLIENT="$expect_client" \
-      cargo xwin build --locked --release --target "$TARGET" -p phoenix-inject
+      cargo xwin build --locked --release --target "$TARGET" --target-dir "$loader_dir" -p phoenix-inject
 )
 
-exe_bin="$ROOT/target/$TARGET/release/phoenix-inject.exe"
+exe_bin="$loader_dir/$TARGET/release/phoenix-inject.exe"
 [ -f "$exe_bin" ] || { echo "Missing built executable: $exe_bin" >&2; exit 1; }
 
 echo "Verifying PE32+ headers, icon and version resources, and static CRT imports..."
@@ -643,7 +663,7 @@ client_zip=""
 if [ "$no_client" = 0 ]; then
    if [ -z "$client" ]; then
       client_dir="$WORK/client"
-      python3 "$ROOT/scripts/desktop.py" win --unpack "$client_dir"
+      python3 "$ROOT/scripts/desktop.py" win --channel "$channel" --unpack "$client_dir"
       cp "$(dirname "$dll_bin")/Sunbird-LICENSE.txt" "$client_dir/"
    elif [ -d "$client" ]; then
       mkdir -p "$WORK/client"
@@ -664,7 +684,7 @@ if [ "$no_client" = 0 ]; then
    fi
 
    bundled_discord_exe="$WORK/client/Discord.exe"
-   # Keep Discord's signed stable executable intact.
+   # Keep Discord's signed executable intact for both pinned channels.
    if [ -n "$client" ]; then
    echo "Updating bundled Discord.exe Task Manager metadata..."
    python3 - "$bundled_discord_exe" <<'PY'
@@ -983,7 +1003,7 @@ fi
 
 out_dir=$(dirname "$out")
 manifest=()
-if [ "$(realpath -m "$out_dir")" = "$(realpath -m "$ROOT/dist")" ]; then
+if [ "$(realpath -m "$out_dir")" = "$(realpath -m "$dist")" ]; then
    manifest=(--manifest)
 fi
 sha256=$(python3 "$ROOT/scripts/publish-package.py" "$staged_out" "$out" --sidecar "${manifest[@]}")

@@ -313,22 +313,7 @@ fn hardlink_or_copy_to_temp(
       match fs::hard_link(src, &dst) {
          Ok(()) => return Ok(TempFileGuard::new(dst)),
          Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {},
-         Err(_) => {
-            let mut input = File::open(src).map_err(|source| Error::Io {
-               path: src.to_path_buf(),
-               source,
-            })?;
-            let (mut output, guard) = create_unique_temp_file(parent, name, tag, 0o755)?;
-            io::copy(&mut input, &mut output).map_err(|source| Error::Io {
-               path: guard.path().to_path_buf(),
-               source,
-            })?;
-            output.sync_all().map_err(|source| Error::Io {
-               path: guard.path().to_path_buf(),
-               source,
-            })?;
-            return Ok(guard);
-         },
+         Err(_) => return copy_to_temp(src, parent, name, tag),
       }
    }
    Err(Error::Io {
@@ -338,6 +323,28 @@ fn hardlink_or_copy_to_temp(
          "could not create unique temporary backup file",
       ),
    })
+}
+
+fn copy_to_temp(
+   src: &Path,
+   parent: &Path,
+   name: &str,
+   tag: &str,
+) -> Result<TempFileGuard, Error> {
+   let mut input = File::open(src).map_err(|source| Error::Io {
+      path: src.to_path_buf(),
+      source,
+   })?;
+   let (mut output, guard) = create_unique_temp_file(parent, name, tag, 0o755)?;
+   io::copy(&mut input, &mut output).map_err(|source| Error::Io {
+      path: guard.path().to_path_buf(),
+      source,
+   })?;
+   output.sync_all().map_err(|source| Error::Io {
+      path: guard.path().to_path_buf(),
+      source,
+   })?;
+   Ok(guard)
 }
 
 fn kill_child_group(child: &mut std::process::Child) {
@@ -422,10 +429,22 @@ fn run_appimage_probe(
    arg: &str,
    extract_and_run: bool,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), Error> {
-   let exec_path = absolutize(path)?;
-   let mut cmd = Command::new(&exec_path);
-   cmd.arg(arg)
-      .env_remove("LD_PRELOAD")
+   let mut cmd = Command::new(absolutize(path)?);
+   cmd.arg(arg);
+   if arg == "--appimage-offset" {
+      cmd.env_remove("APPIMAGE_EXTRACT_AND_RUN");
+   } else if extract_and_run {
+      cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+   }
+   run_probe(path, arg, &mut cmd)
+}
+
+fn run_probe(
+   path: &Path,
+   arg: &str,
+   cmd: &mut Command,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), Error> {
+   cmd.env_remove("LD_PRELOAD")
       .env_remove("APPIMAGE")
       .env_remove("APPDIR")
       .env_remove("OWD")
@@ -437,11 +456,6 @@ fn run_appimage_probe(
       .stdin(Stdio::null())
       .stdout(Stdio::piped())
       .stderr(Stdio::piped());
-   if arg == "--appimage-offset" {
-      cmd.env_remove("APPIMAGE_EXTRACT_AND_RUN");
-   } else if extract_and_run {
-      cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
-   }
 
    // SAFETY: `setpgid` is async signal safe per POSIX.
    unsafe {
@@ -597,10 +611,7 @@ pub fn verify_appimage(
    }
 
    if (meta.permissions().mode() & 0o100) == 0 {
-      fs::set_permissions(path, Permissions::from_mode(0o755)).map_err(|source| Error::Io {
-         path: path.to_path_buf(),
-         source,
-      })?;
+      make_executable(path)?;
    }
 
    let offset = query_appimage_offset(path)?;
@@ -634,6 +645,13 @@ pub fn verify_appimage(
    }
 
    Ok(())
+}
+
+fn make_executable(path: &Path) -> Result<(), Error> {
+   fs::set_permissions(path, Permissions::from_mode(0o755)).map_err(|source| Error::Io {
+      path: path.to_owned(),
+      source,
+   })
 }
 
 fn probe_writable(parent: &Path, name: &str, target: &Path) -> Result<(), Error> {
@@ -740,6 +758,97 @@ fn is_same_path(left: &Path, right: &Path) -> bool {
          .is_some_and(|(a, b)| a == b)
 }
 
+fn is_managed(target: &Path, managed_env: Option<&Path>, launcher_env: Option<&Path>) -> bool {
+   let Some(dir) = target.parent() else {
+      return false;
+   };
+   let matches_managed = managed_env.is_some_and(|managed| is_same_path(target, managed));
+   let is_default_name = target.file_name() == Some(OsStr::new("NyaaCord-x86_64.AppImage"));
+   let launcher_matches = launcher_env
+      .and_then(Path::parent)
+      .is_some_and(|launcher_dir| is_same_path(launcher_dir, dir));
+   matches_managed
+      || (is_default_name
+         && (launcher_matches || (dir.join("sunbird").exists() && dir.join("version").exists())))
+}
+
+fn managed_target(target: &Path) -> bool {
+   is_managed(
+      target,
+      env::var_os("NYAACORD_MANAGED_APPIMAGE")
+         .as_deref()
+         .map(Path::new),
+      env::var_os("NYAACORD_LAUNCHER").as_deref().map(Path::new),
+   )
+}
+
+fn stable_metadata(image: &Path, dir: &Path) -> Result<bool, Error> {
+   // A forced update can repair a non-executable installation. Never chmod the live image.
+   let probe;
+   let image = if fs::metadata(image).is_ok_and(|meta| meta.mode() & 0o100 == 0) {
+      probe = dir.join("probe.AppImage");
+      fs::copy(image, &probe)
+         .and_then(|_| fs::set_permissions(&probe, Permissions::from_mode(0o700)))
+         .map_err(|source| Error::Io {
+            path: probe.clone(),
+            source,
+         })?;
+      probe.as_path()
+   } else {
+      image
+   };
+   let extract = |file: &str| {
+      let mut cmd = Command::new(image);
+      cmd.current_dir(dir)
+         .env_remove("APPIMAGE_EXTRACT_AND_RUN")
+         .args(["--appimage-extract", file]);
+      run_probe(image, "--appimage-extract", &mut cmd).map(|(status, _, _)| status.success())
+   };
+   // Type 2 extraction succeeds without writing a file when a pattern has no match.
+   if !extract("usr/lib/nyaacord/channel")? {
+      return Ok(false);
+   }
+   let root = dir.join("squashfs-root/usr");
+   let meta = root.join("lib/nyaacord");
+   let channel = meta.join("channel");
+   match fs::symlink_metadata(&channel) {
+      Ok(file) => {
+         return Ok(file.is_file() && fs::read_to_string(channel).is_ok_and(|s| s.trim() == "stable"));
+      },
+      Err(err) if err.kind() == io::ErrorKind::NotFound => {},
+      Err(_) => return Ok(false),
+   }
+   // Legacy Stable packages include both the version and the standalone updater.
+   let version = meta.join("version");
+   Ok(extract("usr/lib/nyaacord/version")?
+      && fs::symlink_metadata(&version).is_ok_and(|f| f.is_file())
+      && fs::read_to_string(version).is_ok_and(|s| {
+         let v = s.trim();
+         !v.is_empty() && !v.ends_with("+canary")
+      })
+      && extract("usr/bin/nyaacord-updater")?
+      && fs::symlink_metadata(root.join("bin/nyaacord-updater"))
+         .is_ok_and(|f| f.is_file() && f.len() > 0))
+}
+
+fn require_stable_image(image: &Path, parent: &Path) -> Result<(), Error> {
+   verify_appimage_header(image)?;
+   let dir = unique_temp_path(parent, "nyaacord", "channel");
+   fs::create_dir(&dir).map_err(|source| Error::Io {
+      path: dir.clone(),
+      source,
+   })?;
+   let stable = stable_metadata(image, &dir);
+   let _ = fs::remove_dir_all(dir);
+   if !stable? {
+      return Err(Error::InvalidAppImage {
+         path: image.to_owned(),
+         reason: "managed installations require a Stable image".to_owned(),
+      });
+   }
+   Ok(())
+}
+
 pub fn sync_managed_version_with(
    target: &Path,
    version: &str,
@@ -749,15 +858,7 @@ pub fn sync_managed_version_with(
    let Some(dir) = target.parent() else {
       return Ok(());
    };
-   let matches_managed = managed_env.is_some_and(|managed| is_same_path(target, managed));
-   let is_default_name = target.file_name() == Some(OsStr::new("NyaaCord-x86_64.AppImage"));
-   let launcher_matches = launcher_env
-      .and_then(Path::parent)
-      .is_some_and(|launcher_dir| is_same_path(launcher_dir, dir));
-   let managed = matches_managed
-      || (is_default_name
-         && (launcher_matches || (dir.join("sunbird").exists() && dir.join("version").exists())));
-   if !managed {
+   if !is_managed(target, managed_env, launcher_env) {
       return Ok(());
    }
    let dest = dir.join("version");
@@ -880,28 +981,22 @@ fn apply_update_from(
       });
    }
 
-   fs::set_permissions(new_guard.path(), Permissions::from_mode(0o755)).map_err(|source| {
-      Error::Io {
-         path: new_guard.path().to_path_buf(),
-         source,
-      }
-   })?;
+   make_executable(new_guard.path())?;
    let expected_size = (release.size > 0).then_some(release.size);
    verify_appimage(new_guard.path(), expected_size, None)?;
 
    let directory = lock_directory(&parent)?;
+   let managed = managed_target(&target);
+   if managed {
+      require_stable_image(new_guard.path(), &parent)?;
+   }
    let installed = installed_file(&target)?;
    if let Some(meta) = &installed
       && meta.len() == download.bytes
       && sha256::sha256_file(&target)? == expected_sha
    {
       if meta.permissions().mode() & 0o100 == 0 {
-         fs::set_permissions(&target, Permissions::from_mode(0o755)).map_err(|source| {
-            Error::Io {
-               path: target.clone(),
-               source,
-            }
-         })?;
+         make_executable(&target)?;
       }
       let prev = previous_path(&target);
       let outcome = ApplyOutcome {
@@ -924,6 +1019,9 @@ fn apply_update_from(
       });
    }
 
+   if managed && installed.is_some() {
+      require_stable_image(&target, &parent)?;
+   }
    let previous = replace_appimage_with_backup(new_guard.path(), &target, installed.is_some())?;
    new_guard.disarm();
    sync_dir(&parent);
@@ -995,13 +1093,46 @@ fn replace_appimage_with_backup(
    Ok(Some(prev_path))
 }
 
+fn images_differ(first: &Path, second: &Path) -> io::Result<bool> {
+   let status = Command::new("cmp")
+      .arg("-s")
+      .arg(first)
+      .arg(second)
+      .env_remove("LD_PRELOAD")
+      .status()?;
+   match status.code() {
+      Some(0) => Ok(false),
+      Some(1) => Ok(true),
+      _ => Err(io::Error::other(
+         "could not compare the backup with the installed AppImage",
+      )),
+   }
+}
+
+// Legacy launchers and helpers recognize a completed rollback by inode alone.
+fn verified_backup_link(prev: &Path, checked: &Path) -> Option<TempFileGuard> {
+   let path = unique_temp_path(checked.parent()?, "nyaacord", "restore");
+   fs::hard_link(prev, &path).ok()?;
+   let link = TempFileGuard::new(path);
+   let meta = fs::symlink_metadata(link.path()).ok()?;
+   if !meta.is_file()
+      || meta.mode() & 0o100 == 0
+      || meta.mode() & 0o6000 != 0
+      || images_differ(link.path(), checked).ok()?
+   {
+      return None;
+   }
+   Some(link)
+}
+
 /// Restores `target` from its `.previous` backup after verifying the backup.
 pub fn rollback(target: &Path) -> Result<PathBuf, Error> {
    let target = resolve_target_path(target)?;
    let (parent, name) = target_parent_and_name(&target)?;
    let _lock = lock_directory(&parent)?;
    // The managed launcher may have waited behind a direct AppImage update after a failed start.
-   if let Some(expected) = env::var_os("NYAACORD_ROLLBACK_IF_CURRENT")
+   let failed_launch = env::var_os("NYAACORD_ROLLBACK_IF_CURRENT");
+   if let Some(expected) = failed_launch.as_deref()
       && installed_file(&target)?.is_none_or(|meta| expected != OsStr::new(&launch_identity(&meta)))
    {
       return Err(Error::Io {
@@ -1010,8 +1141,8 @@ pub fn rollback(target: &Path) -> Result<PathBuf, Error> {
       });
    }
    let prev = previous_path(&target);
-   match fs::symlink_metadata(&prev) {
-      Ok(meta) if meta.is_file() => {},
+   let backup = match fs::symlink_metadata(&prev) {
+      Ok(meta) if meta.is_file() => meta,
       Ok(_) => {
          return Err(Error::InvalidAppImage {
             path: prev,
@@ -1022,11 +1153,32 @@ pub fn rollback(target: &Path) -> Result<PathBuf, Error> {
          return Err(Error::NoPrevious { path: prev });
       },
       Err(source) => return Err(Error::Io { path: prev, source }),
+   };
+
+   // Recheck automatic recovery under the directory lock, including older callers.
+   if failed_launch.is_some()
+      && !images_differ(&target, &prev).map_err(|source| Error::Io {
+         path: prev.clone(),
+         source,
+      })?
+   {
+      return Err(Error::Io {
+         path: prev,
+         source: io::Error::other("backup matches the failed AppImage"),
+      });
    }
 
-   verify_appimage(&prev, None, None)?;
-
-   let rb_guard = hardlink_or_copy_to_temp(&prev, &parent, &name, "rb")?;
+   // Verification can change permissions. Always probe an independent copy.
+   let mut rb_guard = copy_to_temp(&prev, &parent, &name, "rb")?;
+   verify_appimage(rb_guard.path(), None, None)?;
+   if managed_target(&target) {
+      require_stable_image(rb_guard.path(), &parent)?;
+   }
+   if backup.mode() & 0o100 != 0
+      && let Some(link) = verified_backup_link(&prev, rb_guard.path())
+   {
+      rb_guard = link;
+   }
    fs::rename(rb_guard.path(), &target).map_err(|source| Error::Io {
       path: target.clone(),
       source,
@@ -1194,13 +1346,54 @@ fn create_watchdog_script(content: &str) -> Result<PathBuf, Error> {
    ))
 }
 
+const WATCHDOG_BACKUP_CHECK: &str = r#"
+   [ "$(stat -Lc '%d:%i:%Y' "$TARGET")" = "$START_ID" ] || exit 1
+   [ ! "$TARGET" -ef "$PREV" ] || exit 1
+   [ -f "$PREV" ] && [ ! -L "$PREV" ] || exit 1
+   # A restored image and its backup can be independent copies of the same release.
+   DIFFERENT=0
+   cmp -s "$TARGET" "$PREV" || DIFFERENT=$?
+   [ "$DIFFERENT" -eq 1 ] || exit 1"#;
+
+const WATCHDOG_CHANNEL_CHECK: &str = r#"
+   extract_metadata() (
+      cd "$TMP" && env -u APPIMAGE_EXTRACT_AND_RUN -u LD_PRELOAD -u APPIMAGE -u APPDIR -u OWD -u ARGV0 \
+         "$TMP/image" --appimage-extract "$1" 8<&- >/dev/null 2>&1
+   )
+   extract_metadata usr/lib/nyaacord/channel || exit 1
+   META="$TMP/squashfs-root/usr/lib/nyaacord"
+   [ ! -L "$META/channel" ] || exit 1
+   if [ -e "$META/channel" ]; then
+      [ -f "$META/channel" ] && [ "$(cat "$META/channel")" = stable ] || exit 1
+   else
+      extract_metadata usr/lib/nyaacord/version || exit 1
+      extract_metadata usr/bin/nyaacord-updater || exit 1
+      HELPER="$TMP/squashfs-root/usr/bin/nyaacord-updater"
+      [ -f "$HELPER" ] && [ ! -L "$HELPER" ] && [ -s "$HELPER" ] || exit 1
+      [ -f "$META/version" ] && [ ! -L "$META/version" ] || exit 1
+      OLD_VER=$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "$META/version") || exit 1
+      case "$OLD_VER" in ''|*+canary) exit 1 ;; esac
+   fi"#;
+
+const WATCHDOG_PUBLISH_BACKUP: &str = r#"
+   RESTORE="$TMP/image"
+   # Use the legacy inode guard only for an executable matching the verified copy.
+   if [ -x "$PREV" ] && ln "$PREV" "$TMP/link" 2>/dev/null &&
+      [ -f "$TMP/link" ] && [ ! -L "$TMP/link" ] && [ -x "$TMP/link" ] &&
+      [ ! -u "$TMP/link" ] && [ ! -g "$TMP/link" ] && cmp -s "$TMP/image" "$TMP/link"; then
+      RESTORE="$TMP/link"
+   fi
+   mv -fT "$RESTORE" "$TARGET" || exit 1"#;
+
 fn build_watchdog_script(
    target_q: &str,
    prev_q: &str,
    updater_q: &str,
    wait_pid: u32,
    start_id: &str,
+   managed: bool,
 ) -> String {
+   let channel_check = if managed { WATCHDOG_CHANNEL_CHECK } else { "" };
    // `/proc/<pid>/stat` is checked alongside `kill -0` because a background child
    // that exited stays a zombie until `wait`, and `kill -0` succeeds on zombies.
    format!(
@@ -1266,13 +1459,14 @@ restore_previous() (
    else
       python3 -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX)' || exit 1
    fi
-   [ "$(stat -Lc '%d:%i:%Y' "$TARGET")" = "$START_ID" ] || exit 1
-   [ ! "$TARGET" -ef "$PREV" ] || exit 1
-   verify_prev "$PREV" 8<&- || exit 1
+{WATCHDOG_BACKUP_CHECK}
    TMP=$(mktemp -d "$DIR/.nyaacord-rollback.XXXXXX") || exit 1
    trap 'rm -rf "$TMP"' EXIT
-   ln "$PREV" "$TMP/image" 2>/dev/null || cp "$PREV" "$TMP/image" || exit 1
-   chmod 0755 "$TMP/image" && mv -fT "$TMP/image" "$TARGET" || exit 1
+   cp "$PREV" "$TMP/image" || exit 1
+   chmod 0755 "$TMP/image" || exit 1
+   verify_prev "$TMP/image" 8<&- || exit 1
+{channel_check}
+{WATCHDOG_PUBLISH_BACKUP}
    if [ -f "$DIR/version" ] && {{ {{ [ -n "${{NYAACORD_MANAGED_APPIMAGE:-}}" ] && [ "$TARGET" -ef "$NYAACORD_MANAGED_APPIMAGE" ]; }} || {{ [ "$(basename "$TARGET")" = "NyaaCord-x86_64.AppImage" ] && [ -e "$DIR/sunbird" ]; }}; }}; then
       OLD_VER=$(NYAACORD_AUTO_UPDATE=0 "$TARGET" --version 8<&- 2>/dev/null | sed -n 's/^Nyaa[Cc]ord //p' | head -n 1 | tr -d '\r' | sed 's/^[vV]//' || true)
       [ -n "$OLD_VER" ] && printf '%s\n' "$OLD_VER" > "$TMP/version" && mv -f "$TMP/version" "$DIR/version" || true
@@ -1339,6 +1533,7 @@ pub fn spawn_relaunch_watchdog(
       &updater_q,
       wait_pid,
       &launch_identity(&metadata),
+      managed_target(&target_abs),
    );
    let script_path = create_watchdog_script(&script)?;
 
@@ -1455,6 +1650,7 @@ mod tests {
          "'/tmp/nyaacord-updater'",
          42,
          "1:2:3",
+         true,
       );
       assert!(script.contains("--hint=string:desktop-entry:com.discord.libdiscord"));
       assert!(!script.contains("--hint=string:desktop-entry:sunbird"));

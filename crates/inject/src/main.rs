@@ -15,6 +15,7 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod channel;
 #[cfg(windows)]
 mod shortcuts;
 
@@ -623,7 +624,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
    allow(dead_code, reason = "install home helper used on Windows and in tests")
 )]
 fn install_home_in(local: &Path) -> PathBuf {
-   local.join("NyaaCord")
+   local.join(channel::current().name())
 }
 
 #[cfg_attr(
@@ -711,7 +712,7 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
    allow(dead_code, reason = "used on Windows process matching and in tests")
 )]
 fn discord_match_paths(exe: &Path, local: &Path, explicit_target: bool) -> Vec<PathBuf> {
-   if explicit_target {
+   if explicit_target || channel::current() == channel::Channel::Canary {
       return vec![exe.to_path_buf()];
    }
    let bundled = bundled_discord_exe_in(local);
@@ -1170,6 +1171,9 @@ fn plan_manual_update(
 ) -> ManualUpdatePrecheck {
    use phoenix_updater::version::{self, Version};
 
+   if target_exists && target_ver.is_none() {
+      return ManualUpdatePrecheck::UnknownTarget;
+   }
    if force {
       return ManualUpdatePrecheck::ForceFetch;
    }
@@ -1224,6 +1228,9 @@ fn decide_locked_manual_update(
       version,
    };
 
+   if target_exists && live_ver.is_none() {
+      return LockedUpdateAction::UnknownTarget;
+   }
    if force || !target_exists {
       return LockedUpdateAction::Apply;
    }
@@ -2233,6 +2240,9 @@ fn resolve_discord_exe_with(
    bundled_exe: Option<PathBuf>,
    local: &Path,
 ) -> PathBuf {
+   if channel::current() == channel::Channel::Canary {
+      return bundled_discord_exe_in(local);
+   }
    if let Some(path) = override_path {
       return path;
    }
@@ -2299,6 +2309,7 @@ mod windows {
          apply_update_locked,
          check_installed_for_release,
          query_exe_version,
+         query_stable_version,
          rollback_exe_locked,
       },
       sha256,
@@ -2318,6 +2329,7 @@ mod windows {
       begin_client_sync_with_overlay,
       build_restart_args,
       build_windows_cmdline,
+      channel::{self, Channel},
       decide_locked_manual_update,
       discord_match_paths,
       embedded::{
@@ -2852,8 +2864,8 @@ mod windows {
       let me = env::current_exe().ok();
       let target_exists = target.is_file();
       let same_binary = me.as_deref().is_some_and(|exe| same_file(exe, target));
-      let target_ver = (!force && target_exists)
-         .then(|| query_exe_version(target))
+      let target_ver = target_exists
+         .then(|| query_stable_version(target))
          .flatten();
 
       match plan_manual_update(
@@ -2864,7 +2876,7 @@ mod windows {
          force,
       ) {
          ManualUpdatePrecheck::UnknownTarget => bail!(
-            "could not verify version of installed NyaaCord at {}; pass --force to replace",
+            "could not verify a Stable NyaaCord launcher at {}",
             target.display()
          ),
          ManualUpdatePrecheck::ForceFetch => Ok(Some(fetch_latest(cfg)?)),
@@ -2908,9 +2920,7 @@ mod windows {
          .ok()
          .as_deref()
          .is_some_and(|exe| same_file(exe, &target));
-      let live_ver = (!force && live_exists)
-         .then(|| query_exe_version(&target))
-         .flatten();
+      let live_ver = live_exists.then(|| query_stable_version(&target)).flatten();
       match decide_locked_manual_update(
          VERSION,
          live_exists,
@@ -2927,7 +2937,7 @@ mod windows {
             return Ok(());
          },
          LockedUpdateAction::UnknownTarget => bail!(
-            "could not verify version of installed NyaaCord at {}; pass --force to replace",
+            "could not verify a Stable NyaaCord launcher at {}",
             target.display()
          ),
          LockedUpdateAction::Apply => {},
@@ -3020,7 +3030,10 @@ mod windows {
                home.display()
             ));
          },
-         _ => ui.notice("NyaaCord has been uninstalled. Your Discord data and settings were kept."),
+         _ => ui.notice(&format!(
+            "{} has been uninstalled. Your Discord data and settings were kept.",
+            channel::current().name()
+         )),
       }
       Ok(())
    }
@@ -3389,6 +3402,25 @@ mod windows {
       }
    }
 
+   fn prepare_launch_env(local: &Path) -> misstep::Result<Option<OsString>> {
+      let env_discord = env::var_os("NYAACORD_DISCORD_EXE");
+      if let Some(profile) = channel::current().profile(local) {
+         misstep::ensure!(
+            env_discord.as_ref().is_none_or(|path| path.is_empty()),
+            "Unset NYAACORD_DISCORD_EXE to launch the bundled Canary client"
+         );
+         // Set these before either a second-instance handoff or a fresh launch.
+         // SAFETY: the launcher is single-threaded here.
+         unsafe {
+            for (key, value) in profile {
+               env::set_var(key, value);
+            }
+            env::remove_var("NYAACORD_MANAGED_EXE");
+         }
+      }
+      Ok(env_discord)
+   }
+
    fn cmd_launch(
       explicit_dll: Option<PathBuf>,
       target_exe: Option<&Path>,
@@ -3401,7 +3433,7 @@ mod windows {
       let me = env::current_exe().context("resolving current executable")?;
       let auto_update_env = env::var("NYAACORD_AUTO_UPDATE").ok();
       let restart_exe_env = env::var_os("SUNBIRD_RESTART_EXE");
-      let env_discord = env::var_os("NYAACORD_DISCORD_EXE");
+      let env_discord = prepare_launch_env(&local)?;
       let explicit_target =
          target_exe.is_some() || env_discord.as_deref().is_some_and(|val| !val.is_empty());
       let restart_explicit_dll = explicit_dll
@@ -3473,7 +3505,8 @@ mod windows {
       let restart_target_exe =
          target_exe.map(|path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
 
-      if let Some(launcher) = managed_exe.as_deref() {
+      let update_launcher = managed_exe.as_deref().filter(|_| channel::current() == Channel::Stable);
+      if let Some(launcher) = update_launcher {
          // SAFETY: launcher is single-threaded here; child `Discord.exe` inherits this path.
          unsafe { env::set_var("NYAACORD_MANAGED_EXE", launcher) };
       }
@@ -3492,7 +3525,7 @@ mod windows {
          "Started Discord (pid {pid}) with {}",
          dll.display()
       ));
-      if let Some(launcher) = managed_exe.as_deref()
+      if let Some(launcher) = update_launcher
          && should_spawn_background_update(
             auto_update_env.as_deref(),
             &me,
@@ -3506,13 +3539,18 @@ mod windows {
    }
 
    pub fn run(mode: Mode, ui: &Ui) -> misstep::Result<()> {
+      channel::current().validate(&mode)?;
       match mode {
          Mode::Version => {
             let _ = writeln!(io::stdout(), "NyaaCord {VERSION}");
             Ok(())
          },
          Mode::Help => {
-            let _ = writeln!(io::stdout(), "{USAGE}");
+            let (channel, usage) = match channel::current() {
+               Channel::Stable => ("stable", USAGE),
+               Channel::Canary => ("canary", channel::CANARY_USAGE),
+            };
+            let _ = writeln!(io::stdout(), "NyaaCord-Channel: {channel}\n{usage}");
             Ok(())
          },
          Mode::InstallOnly => {
@@ -3531,7 +3569,7 @@ mod windows {
             let (launcher, dll, _) = install_self(&mut tx, &home, &me, will_replace)?;
             let bundled = tx.commit();
             refresh_shortcuts(&launcher, false);
-            ui.info(&format!("Installed NyaaCord {VERSION}"));
+            ui.info(&format!("Installed {} {VERSION}", channel::current().name()));
             ui.info(&format!("Launcher: {}", launcher.display()));
             ui.info(&format!("Loader: {}", dll.display()));
             if let Some(client_exe) = bundled {
@@ -4606,6 +4644,14 @@ mod tests {
       );
       assert_eq!(
          plan_manual_update("0.2.1", true, false, None, true),
+         ManualUpdatePrecheck::UnknownTarget
+      );
+      assert_eq!(
+         plan_manual_update("0.2.1", true, false, Some("0.2.2"), true),
+         ManualUpdatePrecheck::ForceFetch
+      );
+      assert_eq!(
+         plan_manual_update("0.2.1", false, false, None, true),
          ManualUpdatePrecheck::ForceFetch
       );
       assert_eq!(
@@ -4654,6 +4700,10 @@ mod tests {
          LockedUpdateAction::UnknownTarget
       );
       assert_eq!(
+         decide_locked_manual_update("0.2.1", true, false, None, "0.2.2", true),
+         LockedUpdateAction::UnknownTarget
+      );
+      assert_eq!(
          decide_locked_manual_update("0.2.1", true, false, Some("0.2.2"), "0.2.2", true),
          LockedUpdateAction::Apply
       );
@@ -4670,6 +4720,10 @@ mod tests {
       let bundled = bundled_discord_exe_in(&local);
       let legacy = legacy_discord_exe_in(&local);
       let custom = root.join("custom").join("Discord.exe");
+      if channel::current() == channel::Channel::Canary {
+         assert_eq!(discord_match_paths(&bundled, &local, false), vec![bundled]);
+         return;
+      }
 
       assert_eq!(
          discord_match_paths(&bundled, &local, false),
@@ -4697,6 +4751,12 @@ mod tests {
       std::fs::create_dir_all(installed.parent().expect("parent")).expect("mkdir installed");
       std::fs::write(&installed, b"installed").expect("write installed");
 
+      if channel::current() == channel::Channel::Canary {
+         assert_eq!(resolve_discord_exe_with(None, None, None, &local), installed);
+         std::fs::remove_dir_all(&root).unwrap();
+         assert_eq!(resolve_discord_exe_with(None, None, None, &local), installed);
+         return;
+      }
       let bundled = root.join("bundled-Discord.exe");
       std::fs::write(&bundled, b"bundled").expect("write bundled");
 

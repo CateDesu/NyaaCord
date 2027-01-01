@@ -42,7 +42,7 @@ On Windows, download and run `NyaaCord-x86_64.exe`. It extracts itself and Disco
 
 Bundled and newly installed plugins start off. Turn them on in **Settings → NyaaCord → Plugins**. Updates remember your choices. If you upgrade from 0.2.17 or earlier, turn on any plugins that previously ran by default. Older versions did not save those as enabled.
 
-The desktop packages use the same 17 TypeScript plugins in `plugins/*/src/index.ts`. Each plugin declares the permissions it needs in its banner. See the [desktop plugin API](https://github.com/sunbird-tools/sunbird/blob/4d6be2c7050f12cef43c08d5af02c4fddac1b4fb/crates/runtime/phoenix.d.ts).
+The desktop packages use the same 17 TypeScript plugins in `plugins/*/src/index.ts`. Each plugin declares the permissions it needs in its banner. See the [desktop plugin API](https://github.com/sunbird-tools/sunbird/blob/7d8e234aef672aebeb762bd130f5050b68880f87/crates/runtime/phoenix.d.ts).
 
 No Quest Ads hides the collapsed and expanded Quest bar above the voice controls. The Quests page stays available. Disable the plugin in **Settings → NyaaCord → Plugins** to see active Quest progress in the sidebar again.
 
@@ -50,13 +50,19 @@ Silent Typing hides your local typing dots and blocks outgoing typing requests. 
 
 Favorite Media adds Discord’s favorite star to still images, inline videos and video posters. Turn it off in **Settings → NyaaCord → Plugins** to keep Discord’s default stars.
 
-To uninstall a plugin you added, open **Settings → NyaaCord → Plugins**, select **Remove** on its card and confirm. You can leave it enabled. If you replaced a bundled plugin, removing your copy restores the bundled version.
+To uninstall a Sunbird plugin you added, open **Settings → NyaaCord → Plugins**, select **Remove** on its card and confirm. You can leave it enabled. If you replaced a bundled plugin, removing your copy restores the bundled version.
+
+## Installing desktop plugins
+
+In **Settings → NyaaCord → Plugins**, select the folder icon labeled **Open Plugins Folder** on Linux or Windows. Copy a bundled Sunbird `.js` file with its permission banner or a compatible `.wasm` component there and restart NyaaCord. Build TypeScript first. The toolbar also offers **Install from File** and **Install from URL**.
+
+The default folders are `~/.local/share/discord-phoenix/sunbird/plugins` on Linux and `%LOCALAPPDATA%\DiscordPhoenix\sunbird\plugins` on Windows. **Open Plugins Folder** follows the active profile, including `PHOENIX_HOME`.
 
 ## Updates
 
 NyaaCord disables the Phoenix build expiration timer, warning banner and expired build screen. Update checks still work as usual.
 
-Installed Linux and Windows launchers check `CateDesu/NyaaCord` GitHub Releases automatically on startup, while the standalone AppImage checks on startup when `NYAACORD_AUTO_UPDATE=1` is set. Both platforms support manual updates in **Settings → NyaaCord → Updater** and on the command line.
+Installed Stable launchers on Linux and Windows check `CateDesu/NyaaCord` GitHub Releases automatically on startup, while the standalone Stable AppImage checks on startup when `NYAACORD_AUTO_UPDATE=1` is set. Both platforms support manual updates in **Settings → NyaaCord → Updater** and on the command line.
 
 ```sh
 ./NyaaCord-x86_64.AppImage --check-update
@@ -64,14 +70,30 @@ Installed Linux and Windows launchers check `CateDesu/NyaaCord` GitHub Releases 
 ./NyaaCord-x86_64.AppImage --rollback
 ```
 
-Updates replace the whole package so the client, launcher, runtime, and bundled plugins always stay on the same version. Your Discord data, NyaaCord settings, and installed plugins stay untouched. Before replacing the package, the updater saves a `.previous` backup on both platforms. The installed Linux launcher also rolls back automatically if a new version exits early with an error after startup. Older superseded GitHub Releases are automatically pruned when a new stable release is published while keeping their git tags.
+Updates replace the entire Linux AppImage or Windows executable, including the client, bundled launcher, runtime, and bundled plugins. Updating the AppImage leaves the separately installed Linux wrapper unchanged. Your Discord data, NyaaCord settings, and installed plugins stay untouched. Before replacing the package, the updater saves a `.previous` backup on both platforms. The installed Linux wrapper also rolls back automatically if a new version exits early with an error after startup. Older superseded GitHub Releases are automatically pruned when a new stable release is published while keeping their git tags.
+
+If you already use the Stable Linux wrapper, rerun the installer once from the current checkout **while your installed AppImage still works** to add recovery for damaged images.
+
+```sh
+./scripts/nyaacord-linux.sh "${XDG_DATA_HOME:-$HOME/.local/share}/sunbird/NyaaCord-x86_64.AppImage"
+```
+
+If the AppImage later becomes too damaged to read its metadata, run `"${XDG_DATA_HOME:-$HOME/.local/share}/sunbird/sunbird" --rollback`. The updated wrapper keeps the damaged file as `NyaaCord-x86_64.AppImage.damaged.*` and restores a verified Stable `.previous` backup.
 
 <details>
 <summary>Build and install from source</summary>
 
 Run the package scripts from the checkout. They download the pinned Discord stable packages and verify Discord’s SHA256 values. Standard builds scan each pinned client for both expiry checks and stop if either is missing.
 
-Desktop builds use [upstream runtime 4d6be2c7](https://github.com/sunbird-tools/sunbird/tree/4d6be2c7050f12cef43c08d5af02c4fddac1b4fb) under [EUPL 1.2](https://github.com/sunbird-tools/sunbird/blob/4d6be2c7050f12cef43c08d5af02c4fddac1b4fb/LICENSE). `scripts/desktop.py` applies `scripts/desktop.patch` in a temporary directory and includes the local updater. The older runtime in `crates/` still serves legacy builds. Running Cargo on that directory alone will not produce the stable desktop runtime.
+For local testing, pass `--canary` to either package script to build with Discord Phoenix Canary 2.0.102281. The default version gains `+canary` and the packages and checksums go to `dist/canary/`.
+
+Linux Canary runs directly as a portable AppImage. Restart uses that same image. If you move or replace it, launch it again manually. The managed installer and rollback accept only Stable images. Canary has no automatic updates, manual update checks or rollback, even with a custom version. Run a different Canary AppImage to change versions. Use a disposable profile on Linux, where both builds use the same NyaaCord plugin folder by default.
+
+Windows Canary uses its own shortcuts and installs in `%LOCALAPPDATA%\NyaaCord Canary`. Its Discord data and plugins stay in `%LOCALAPPDATA%\NyaaCord Canary Data`, even after `--uninstall`. Canary requires the bundled client and runtime. Leave `NYAACORD_DISCORD_EXE` unset. Automatic updates, manual update checks and rollback are disabled on Windows Canary. Run the desired Canary package with `--install-only` to change versions.
+
+The pinned runtime cannot render NyaaCord's native settings or dialogs on this Canary build. Some plugin features are also unavailable.
+
+Desktop builds use [upstream runtime 7d8e234a](https://github.com/sunbird-tools/sunbird/tree/7d8e234aef672aebeb762bd130f5050b68880f87) under [EUPL 1.2](https://github.com/sunbird-tools/sunbird/blob/7d8e234aef672aebeb762bd130f5050b68880f87/LICENSE). `scripts/desktop.py` applies `scripts/desktop.patch` to that revision and adds the local updater. The older runtime in `crates/` still serves legacy builds. Use the package scripts to build the desktop runtime.
 
 The desktop patch adapts [Phoenix 101989 support from Venix](https://github.com/socram03/venix/commit/2898ae99ef6c9551a378721f2e10d30eb23210f8), [both expiry checks from Sunbird](https://github.com/sunbird-tools/sunbird/commit/220e94fc747a22fed05198b339833e2dec00d930) and [workspace dialog handling from Sunbird](https://github.com/sunbird-tools/sunbird/commit/115f782b0add721d2d93dfa3f1b9820428c7152c).
 

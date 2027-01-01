@@ -5,7 +5,7 @@ use std::{
    fs::{self, Permissions},
    io::{BufRead, BufReader, Write},
    net::TcpListener,
-   os::unix::fs::PermissionsExt,
+   os::unix::fs::{MetadataExt, PermissionsExt},
    path::{Path, PathBuf},
    process::Command,
    sync::{
@@ -1033,8 +1033,8 @@ fn cli_update_refuses_stale_downgrade_unless_forced() {
    let backup = previous_path(&target);
    let version = dir.path().join("version");
    let v1 = build_versioned_appimage(b"stale-v1", "0.1.0");
-   let v2 = build_versioned_appimage(b"stale-v2", "0.2.0");
-   let v3 = build_versioned_appimage(b"newer-v3", "0.3.0");
+   let v2 = managed_image(dir.path(), "", "0.2.0");
+   let v3 = managed_image(dir.path(), "stable", "0.3.0");
    let v2_sha = sha256_bytes(&v2);
    fs::write(dir.path().join("sunbird"), "#!/bin/sh\n").expect("write sunbird");
    fs::write(&version, "0.3.0\n").expect("write version");
@@ -1087,8 +1087,8 @@ fn cli_update_refuses_stale_downgrade_unless_forced() {
       "expected installed version in output: {skip_out:?}"
    );
 
-   // Explicit --force replaces the target and syncs the managed version stamp,
-   // and rollback restores both.
+   // A forced replacement can repair a Stable installation that lost execute permission.
+   fs::set_permissions(&target, Permissions::from_mode(0o644)).unwrap();
    let force_out = Command::new(bin)
       .args([
          "update",
@@ -1107,6 +1107,8 @@ fn cli_update_refuses_stale_downgrade_unless_forced() {
    assert_eq!(asset_server.hits("/v2.AppImage"), 1);
    assert_eq!(fs::read(&target).expect("v2 installed"), v2);
    assert_eq!(fs::read(&backup).expect("v3 backed up"), v3);
+   assert_eq!(fs::metadata(&backup).unwrap().mode() & 0o777, 0o644);
+   assert_ne!(fs::metadata(&target).unwrap().mode() & 0o100, 0);
    assert_eq!(fs::read_to_string(&version).unwrap(), "0.2.0\n");
 
    let rb_out = Command::new(bin)
@@ -1115,6 +1117,8 @@ fn cli_update_refuses_stale_downgrade_unless_forced() {
       .expect("run rollback");
    assert!(rb_out.status.success(), "{rb_out:?}");
    assert_eq!(fs::read(&target).expect("v3 restored"), v3);
+   assert_eq!(fs::metadata(&backup).unwrap().mode() & 0o777, 0o644);
+   assert_ne!(fs::metadata(&target).unwrap().mode() & 0o100, 0);
    assert_eq!(fs::read_to_string(&version).unwrap(), "0.3.0\n");
 }
 
@@ -1234,7 +1238,6 @@ fn guarded_update_uses_the_installed_image_version_and_preserves_concurrent_repl
 #[test]
 fn relaunch_watchdog_syncs_managed_version_for_direct_and_env_managed_installs() {
    let bin = env!("CARGO_BIN_EXE_nyaacord-updater");
-   let v1_good = build_versioned_appimage(b"managed-v1", "0.1.0");
    let v2_crash = build_fake_appimage(b"managed-v2-crash", 1);
 
    for (label, filename, create_sunbird, set_env) in [
@@ -1242,6 +1245,7 @@ fn relaunch_watchdog_syncs_managed_version_for_direct_and_env_managed_installs()
       ("env-managed", "CustomManaged.AppImage", false, true),
    ] {
       let dir = TempDir::new(label);
+      let v1_good = managed_image(dir.path(), if set_env { "stable" } else { "" }, "0.1.0");
       let target = dir.path().join(filename);
       let prev = previous_path(&target);
       let version = dir.path().join("version");
@@ -1252,7 +1256,7 @@ fn relaunch_watchdog_syncs_managed_version_for_direct_and_env_managed_installs()
       }
       fs::write(&version, "0.2.0\n").expect("write version");
       fs::write(&prev, &v1_good).expect("write prev");
-      fs::set_permissions(&prev, Permissions::from_mode(0o755)).expect("chmod prev");
+      fs::set_permissions(&prev, Permissions::from_mode(0o640)).expect("chmod prev");
       fs::write(&target, &v2_crash).expect("write target");
       fs::set_permissions(&target, Permissions::from_mode(0o755)).expect("chmod target");
 
@@ -1279,10 +1283,294 @@ fn relaunch_watchdog_syncs_managed_version_for_direct_and_env_managed_installs()
          }
          thread::sleep(Duration::from_millis(100));
       }
+      assert_eq!(fs::metadata(&prev).unwrap().permissions().mode() & 0o777, 0o640);
+      assert_ne!(fs::metadata(&target).unwrap().permissions().mode() & 0o100, 0);
       assert!(
          synced,
          "{label}: expected target rolled back and version restored to 0.1.0, got {:?}",
          fs::read_to_string(&version)
+      );
+   }
+}
+
+// Both channels report the same plain version.
+fn managed_image(dir: &Path, channel: &str, version: &str) -> Vec<u8> {
+   let image = dir.join("fixture.AppImage");
+   let source = dir.join("fixture.c");
+   fs::write(&source, r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+int main(int n, char **a) {
+   if (n == 1 && getenv("FIXTURE_LOG")) {
+      FILE *f = fopen(getenv("FIXTURE_LOG"), "a");
+      if (!f) return 2;
+      fputs(VERSION "\n", f);
+      fclose(f);
+      return 1;
+   }
+   if (n == 2 && !strcmp(a[1], "--appimage-offset")) {
+      FILE *f = fopen(a[0], "rb");
+      if (!f || fseek(f, -4, SEEK_END)) return 1;
+      printf("%ld\n", ftell(f));
+      return 0;
+   }
+   if (n == 2 && !strcmp(a[1], "--version")) { puts("NyaaCord " VERSION); return 0; }
+   if (n != 3 || strcmp(a[1], "--appimage-extract")) return 1;
+   mkdir("squashfs-root", 0700);
+   mkdir("squashfs-root/usr", 0700);
+   mkdir("squashfs-root/usr/lib", 0700);
+   mkdir("squashfs-root/usr/lib/nyaacord", 0700);
+   mkdir("squashfs-root/usr/bin", 0700);
+   char path[256];
+   snprintf(path, sizeof(path), "squashfs-root/%s", a[2]);
+   const char *value;
+   if (!strcmp(a[2], "usr/lib/nyaacord/channel")) {
+      if (!strcmp(CHANNEL, "failed")) return 1;
+      if (!CHANNEL[0] || !strncmp(CHANNEL, "missing-", 8)) return 0;
+      value = CHANNEL;
+   } else if (!strcmp(a[2], "usr/lib/nyaacord/version")) {
+      if (!strcmp(CHANNEL, "missing-version")) return 0;
+      value = VERSION;
+   } else if (!strcmp(a[2], "usr/bin/nyaacord-updater")) {
+      if (!strcmp(CHANNEL, "missing-updater")) return 0;
+      value = "test helper";
+   } else return 1;
+   FILE *f = fopen(path, "w");
+   if (!f) return 1;
+   fputs(value, f);
+   return fclose(f);
+}
+"#).unwrap();
+   assert!(
+      Command::new("cc")
+         .arg(format!(r#"-DCHANNEL="{channel}""#))
+         .arg(format!(r#"-DVERSION="{version}""#))
+         .arg(source)
+         .arg("-o")
+         .arg(&image)
+         .status()
+         .unwrap()
+         .success()
+   );
+   let mut bytes = fs::read(image).unwrap();
+   bytes[8..11].copy_from_slice(b"AI\x02");
+   bytes.extend_from_slice(b"hsqs");
+   bytes
+}
+
+#[test]
+fn managed_update_checks_the_download_before_touching_the_installation() {
+   use phoenix_updater::appimage::apply_update_if_newer;
+
+   let dir = TempDir::new("managed-channel");
+   let target = dir.path().join("NyaaCord-x86_64.AppImage");
+   let prev = previous_path(&target);
+   let version = dir.path().join("version");
+   fs::write(dir.path().join("sunbird"), "#!/bin/sh\n").unwrap();
+   fs::write(&version, "0.0.9\n").unwrap();
+   let old = managed_image(dir.path(), "", "0.0.9");
+   let backup = build_versioned_appimage(b"backup", "0.0.8");
+   fs::write(&target, &old).unwrap();
+   fs::set_permissions(&target, Permissions::from_mode(0o755)).unwrap();
+   fs::write(&prev, &backup).unwrap();
+   let canary = managed_image(dir.path(), "canary", "0.1.0");
+   let stable = managed_image(dir.path(), "stable", "0.1.0");
+   let failed = managed_image(dir.path(), "failed", "0.1.0");
+   let server = MockServer::start(HashMap::from([
+      (
+         "/failed".to_owned(),
+         MockResponse::ok("application/octet-stream", failed.clone()),
+      ),
+      (
+         "/canary".to_owned(),
+         MockResponse::ok("application/octet-stream", canary.clone()),
+      ),
+      (
+         "/stable".to_owned(),
+         MockResponse::ok("application/octet-stream", stable.clone()),
+      ),
+   ]));
+   let config = test_config(server.url("/unused"));
+   let release = |path: &str, bytes: &[u8]| ReleaseInfo {
+      version:      "0.1.0".to_owned(),
+      tag_name:     "v0.1.0".to_owned(),
+      asset_name:   "NyaaCord-x86_64.AppImage".to_owned(),
+      download_url: server.url(path),
+      size:         bytes.len() as u64,
+      sha256:       sha256_bytes(bytes),
+      release_url:  server.url("/tag"),
+   };
+
+   let wrong = release("/canary", &canary);
+   let blocked = |error: Error| {
+      matches!(error, Error::InvalidAppImage { reason, .. } if reason.contains("Stable"))
+   };
+   let unreadable = release("/failed", &failed);
+   assert!(apply_update(&unreadable, &target, &config, &mut |_, _| {}).is_err_and(blocked));
+   assert_eq!(fs::read(&target).unwrap(), old);
+   assert_eq!(fs::read(&prev).unwrap(), backup);
+   assert!(apply_update_if_newer(&wrong, &target, &config, &mut |_, _| {}).is_err_and(blocked));
+   assert_eq!(fs::read(&target).unwrap(), old);
+   assert_eq!(fs::read(&prev).unwrap(), backup);
+   assert!(apply_update(&wrong, &target, &config, &mut |_, _| {}).is_err_and(blocked));
+   assert_eq!(fs::read(&target).unwrap(), old);
+   assert_eq!(fs::read(&prev).unwrap(), backup);
+   fs::remove_file(&target).unwrap();
+   assert!(apply_update(&wrong, &target, &config, &mut |_, _| {}).is_err_and(blocked));
+   assert!(!target.exists());
+   assert_eq!(fs::read(&prev).unwrap(), backup);
+   assert_eq!(fs::read_to_string(&version).unwrap(), "0.0.9\n");
+   assert_eq!(server.hits("/canary"), 3);
+
+   let replacement = release("/stable", &stable);
+   fs::write(&target, &canary).unwrap();
+   fs::set_permissions(&target, Permissions::from_mode(0o644)).unwrap();
+   assert!(apply_update(&replacement, &target, &config, &mut |_, _| {}).is_err_and(blocked));
+   assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o644);
+   assert_eq!(fs::read(&target).unwrap(), canary);
+   assert_eq!(fs::read(&prev).unwrap(), backup);
+
+   fs::write(&target, &old).unwrap();
+   fs::set_permissions(&target, Permissions::from_mode(0o755)).unwrap();
+   apply_update(&replacement, &target, &config, &mut |_, _| {}).unwrap();
+   assert_eq!(fs::read(&target).unwrap(), stable);
+   assert_eq!(fs::read(&prev).unwrap(), old);
+   fs::set_permissions(&prev, Permissions::from_mode(0o640)).unwrap();
+   rollback(&target).unwrap();
+   assert_eq!(fs::metadata(&prev).unwrap().permissions().mode() & 0o777, 0o640);
+   assert_eq!(fs::read(&target).unwrap(), old);
+   assert_ne!(
+      fs::metadata(&target).unwrap().permissions().mode() & 0o100,
+      0
+   );
+}
+
+#[test]
+fn managed_rollback_and_watchdog_reject_canary_with_a_plain_version() {
+   reject_managed_backup("canary");
+}
+
+#[test]
+fn managed_rollback_and_watchdog_require_successful_extraction_and_legacy_metadata() {
+   for channel in ["failed", "missing-updater", "missing-version"] {
+      reject_managed_backup(channel);
+   }
+}
+
+fn reject_managed_backup(channel: &str) {
+   let dir = TempDir::new("canary-rollback");
+   let target = dir.path().join("NyaaCord-x86_64.AppImage");
+   let prev = previous_path(&target);
+   let version = dir.path().join("version");
+   fs::write(dir.path().join("sunbird"), "#!/bin/sh\n").unwrap();
+   fs::write(&version, "0.2.0\n").unwrap();
+   let crash = build_fake_appimage(b"managed-crash", 1);
+   fs::write(&target, &crash).unwrap();
+   fs::set_permissions(&target, Permissions::from_mode(0o755)).unwrap();
+
+   let candidate = managed_image(dir.path(), channel, "0.1.0");
+   fs::write(&prev, &candidate).unwrap();
+   fs::set_permissions(&prev, Permissions::from_mode(0o640)).unwrap();
+   assert!(
+      matches!(rollback(&target), Err(Error::InvalidAppImage { reason, .. }) if reason.contains("Stable"))
+   );
+   assert_eq!(fs::metadata(&prev).unwrap().permissions().mode() & 0o777, 0o640);
+   assert_eq!(fs::read(&target).unwrap(), crash);
+   run_crash_watchdog(dir.path(), &target, &prev);
+   assert_eq!(fs::metadata(&prev).unwrap().permissions().mode() & 0o777, 0o640);
+   assert_eq!(fs::read(&target).unwrap(), crash);
+   assert_eq!(fs::read(&prev).unwrap(), candidate);
+   assert_eq!(fs::read_to_string(version).unwrap(), "0.2.0\n");
+}
+
+fn run_crash_watchdog(dir: &Path, target: &Path, prev: &Path) {
+   let scripts = dir.join("scripts");
+   fs::create_dir_all(&scripts).unwrap();
+   let notify = dir.join("notify-send");
+   fs::write(&notify, "#!/bin/sh\necho notified >> \"$FIXTURE_LOG\"\n").unwrap();
+   fs::set_permissions(&notify, Permissions::from_mode(0o755)).unwrap();
+   let path = std::env::var_os("PATH").unwrap();
+   let paths = std::iter::once(dir.to_owned()).chain(std::env::split_paths(&path));
+   let bin = env!("CARGO_BIN_EXE_nyaacord-updater");
+   assert!(
+      Command::new(bin)
+         .env("TMPDIR", &scripts)
+         .env("FIXTURE_LOG", dir.join("launches"))
+         .env("PATH", std::env::join_paths(paths).unwrap())
+         .args(["relaunch", "--wait-pid", "1", "--target"])
+         .arg(target)
+         .arg("--previous")
+         .arg(prev)
+         .status()
+         .unwrap()
+         .success()
+   );
+   for _ in 0..100 {
+      if fs::read_dir(&scripts).unwrap().next().is_none() {
+         break;
+      }
+      thread::sleep(Duration::from_millis(50));
+   }
+   assert!(fs::read_dir(scripts).unwrap().next().is_none());
+}
+
+#[test]
+fn executable_rollback_keeps_the_inode_guard_used_by_legacy_launchers() {
+   for watchdog in [false, true] {
+      let dir = TempDir::new("legacy-rollback");
+      let target = dir.path().join("NyaaCord-x86_64.AppImage");
+      let prev = previous_path(&target);
+      fs::write(dir.path().join("sunbird"), "#!/bin/sh\n").unwrap();
+      fs::write(dir.path().join("version"), "0.2.0\n").unwrap();
+      fs::write(&target, build_fake_appimage(b"failed", 1)).unwrap();
+      fs::set_permissions(&target, Permissions::from_mode(0o755)).unwrap();
+      fs::write(&prev, managed_image(dir.path(), "", "0.1.0")).unwrap();
+      fs::set_permissions(&prev, Permissions::from_mode(0o750)).unwrap();
+      let backup = fs::metadata(&prev).unwrap();
+      if watchdog {
+         run_crash_watchdog(dir.path(), &target, &prev);
+      } else {
+         rollback(&target).unwrap();
+      }
+      assert_eq!(fs::metadata(&prev).unwrap().mode() & 0o777, 0o750);
+      assert_eq!(fs::metadata(&prev).unwrap().ino(), backup.ino());
+      assert_eq!(fs::metadata(&target).unwrap().ino(), backup.ino());
+   }
+}
+
+#[test]
+fn watchdog_does_not_restore_or_relaunch_an_identical_independent_backup() {
+   let dir = TempDir::new("watchdog-identical");
+   let target = dir.path().join("NyaaCord-x86_64.AppImage");
+   let prev = previous_path(&target);
+   fs::write(dir.path().join("sunbird"), "#!/bin/sh\n").unwrap();
+   fs::write(dir.path().join("version"), "0.2.0\n").unwrap();
+   fs::write(&target, build_fake_appimage(b"broken", 1)).unwrap();
+   fs::write(&prev, managed_image(dir.path(), "stable", "0.1.0")).unwrap();
+   fs::set_permissions(&prev, Permissions::from_mode(0o640)).unwrap();
+   rollback(&target).unwrap();
+   let restored = fs::metadata(&target).unwrap().ino();
+   assert_ne!(restored, fs::metadata(&prev).unwrap().ino());
+   // A previously installed launcher can still ask for automatic rollback.
+   let meta = fs::metadata(&target).unwrap();
+   let identity = format!("{}:{}:{}", meta.dev(), meta.ino(), meta.mtime());
+   let output = Command::new(env!("CARGO_BIN_EXE_nyaacord-updater"))
+      .env("NYAACORD_ROLLBACK_IF_CURRENT", identity)
+      .args(["rollback", "--target"])
+      .arg(&target)
+      .output()
+      .unwrap();
+   assert!(!output.status.success());
+   assert_eq!(fs::metadata(&target).unwrap().ino(), restored);
+   for attempt in 1..=2 {
+      run_crash_watchdog(dir.path(), &target, &prev);
+      assert_eq!(fs::metadata(&target).unwrap().ino(), restored);
+      assert_eq!(fs::metadata(&prev).unwrap().permissions().mode() & 0o777, 0o640);
+      assert_eq!(
+         fs::read_to_string(dir.path().join("launches")).unwrap(),
+         "0.1.0\n".repeat(attempt)
       );
    }
 }

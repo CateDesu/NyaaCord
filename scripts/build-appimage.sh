@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds a self-contained NyaaCord Linux x86-64 AppImage with Discord Phoenix stable.
+# Builds a self-contained NyaaCord Linux x86-64 AppImage with Discord Phoenix.
 set -euo pipefail
 
 CALLER_PWD=$PWD
@@ -31,6 +31,7 @@ Usage: scripts/build-appimage.sh [options]
 
 Options:
   --version <ver>       Version to embed (default: NYAACORD_VERSION or Cargo.toml workspace version)
+  --canary              Bundle pinned Phoenix Canary and default to dist/canary/
   --client <path>       Optional base AppImage instead of the pinned stable client
   --out <path>          Output AppImage path (default: dist/NyaaCord-x86_64.AppImage)
   --comp <auto|gzip|zstd> SquashFS compression algorithm (default: auto, zstd when supported else gzip)
@@ -167,7 +168,8 @@ find_esbuild() {
 
 version=${NYAACORD_VERSION:-}
 client=${DISCORD_PHOENIX_APPIMAGE:-}
-out="$ROOT/dist/NyaaCord-x86_64.AppImage"
+channel=stable
+out=""
 comp="auto"
 skip_cargo=0
 
@@ -177,6 +179,10 @@ while [ "$#" -gt 0 ]; do
          [ "$#" -ge 2 ] || { echo "--version requires a value" >&2; exit 1; }
          version=$2
          shift 2
+         ;;
+      --canary)
+         channel=canary
+         shift
          ;;
       --client)
          [ "$#" -ge 2 ] || { echo "--client requires a value" >&2; exit 1; }
@@ -209,6 +215,18 @@ while [ "$#" -gt 0 ]; do
    esac
 done
 
+dist="$ROOT/dist"
+loader_dir="$ROOT/target"
+if [ "$channel" = canary ]; then
+   if [ -n "$client" ] || [ "$skip_cargo" = 1 ]; then
+      echo "--canary requires a full build without a client override" >&2
+      exit 1
+   fi
+   dist+=/canary
+   loader_dir+=/canary
+fi
+out=${out:-"$dist/NyaaCord-x86_64.AppImage"}
+
 case "$comp" in
    auto|gzip|zstd) ;;
    xz)
@@ -228,6 +246,7 @@ fi
 
 if [ -z "$version" ]; then
    version=$(parse_workspace_version)
+   if [ "$channel" = canary ]; then version+=+canary; fi
 fi
 version=$(normalize_version "$version")
 
@@ -252,11 +271,11 @@ esbuild=$(find_esbuild) || {
 
 if [ "$skip_cargo" = 0 ]; then
    echo "Building phoenix-loader and phoenix-updater (version $version)..."
-   python3 "$ROOT/scripts/desktop.py" linux --build "$version"
+   python3 "$ROOT/scripts/desktop.py" linux --channel "$channel" --build "$version"
    (cd "$ROOT" && NYAACORD_VERSION="$version" cargo build --locked --release -p phoenix-updater)
 fi
 
-loader_bin="$ROOT/target/release/libphoenix.so"
+loader_bin="$loader_dir/release/libphoenix.so"
 updater_bin="$ROOT/target/release/nyaacord-updater"
 icon_src="$ROOT/assets/nyaacord.png"
 gif_icon_src="$ROOT/assets/nyaacord.gif"
@@ -275,7 +294,7 @@ if [ -z "$client" ]; then
    if [ "$skip_cargo" = 1 ]; then
       unpack_args+=(--skip-cargo)
    fi
-   python3 "$ROOT/scripts/desktop.py" linux --unpack "$APPDIR/usr" --runtime "$WORK/runtime" "${unpack_args[@]}"
+   python3 "$ROOT/scripts/desktop.py" linux --channel "$channel" --unpack "$APPDIR/usr" --runtime "$WORK/runtime" "${unpack_args[@]}"
 else
    client_exec=$client
    if [ ! -x "$client_exec" ]; then
@@ -357,7 +376,15 @@ chmod 0644 "$APPDIR/usr/lib/nyaacord/libplm.plugins.so"
 
 install -m 0644 "$(dirname "$loader_bin")/Sunbird-LICENSE.txt" "$APPDIR/usr/share/nyaacord/"
 install -m 0755 "$loader_bin" "$APPDIR/usr/lib/nyaacord/libphoenix.so"
-install -m 0755 "$updater_bin" "$APPDIR/usr/bin/nyaacord-updater"
+if [ "$channel" = stable ]; then
+   install -m 0755 "$updater_bin" "$APPDIR/usr/bin/nyaacord-updater"
+   managed=true
+else
+   # Older managed installers require this helper. Canary is portable only.
+   rm -f "$APPDIR/usr/bin/nyaacord-updater"
+   managed=false
+fi
+printf '%s\n' "$channel" > "$APPDIR/usr/lib/nyaacord/channel"
 printf '%s\n' "$version" > "$APPDIR/usr/lib/nyaacord/version"
 
 echo "Generating metadata-free icons..."
@@ -506,7 +533,7 @@ MimeType=x-scheme-handler/discord;
 StartupNotify=true
 Terminal=false
 X-AppImage-Version=$version
-X-NyaaCord-Managed=true
+X-NyaaCord-Managed=$managed
 EOF
 cp "$APPDIR/com.discord.libdiscord.desktop" "$APPDIR/usr/share/applications/com.discord.libdiscord.desktop"
 
@@ -522,6 +549,26 @@ set -eu
 HERE=$(dirname "$(readlink -f "$0")")
 version=$(tr -d '\r\n' < "$HERE/usr/lib/nyaacord/version")
 
+channel=$(cat "$HERE/usr/lib/nyaacord/channel")
+case "$channel" in
+   stable) ;;
+   canary)
+      unset SUNBIRD NYAACORD_LAUNCHER NYAACORD_MANAGED_APPIMAGE NYAACORD_CANARY_IMAGE_ID
+      if [ -f "${APPIMAGE:-}" ] && [ -x "$APPIMAGE" ]; then
+         export SUNBIRD="$APPIMAGE" NYAACORD_LAUNCHER="$APPIMAGE"
+         export NYAACORD_CANARY_IMAGE_ID="$(stat -Lc '%d:%i:%s:%Y' "$APPIMAGE" 2>/dev/null || true)"
+      fi
+      case "${1:-}" in
+         --check-update|--update|--rollback|--background-update)
+            echo "Canary is portable. Run a different Canary AppImage to change versions." >&2
+            exit 1
+            ;;
+      esac
+      ;;
+   *) echo "Unknown NyaaCord package channel" >&2; exit 1 ;;
+esac
+
+export NYAACORD_CHANNEL="$channel"
 export NYAACORD_APPDIR="$HERE"
 export NYAACORD_VERSION="$version"
 export NYAACORD_ICON="$HERE/nyaacord.png"
@@ -532,9 +579,17 @@ usage() {
 Usage: NyaaCord-x86_64.AppImage [options] [-- Discord arguments]
 
 Options:
+USAGE
+   if [ "$channel" = stable ]; then
+      cat <<'USAGE'
   --check-update        Check GitHub Releases for a newer NyaaCord AppImage
   --update              Download and replace this AppImage with the latest release
   --rollback            Restore the previous AppImage backup
+USAGE
+   else
+      echo "  Canary is portable. Updates and rollback are unavailable."
+   fi
+   cat <<'USAGE'
   --no-runtime          Launch with only the access gate opened
   --version             Print NyaaCord version
   --help                Show this help message
@@ -582,7 +637,7 @@ if [ "${1:-}" = "--" ]; then
    shift
 fi
 
-if [ "${NYAACORD_AUTO_UPDATE:-0}" = "1" ] && [ -n "${APPIMAGE:-}" ]; then
+if [ "$channel" = stable ] && [ "${NYAACORD_AUTO_UPDATE:-0}" = "1" ] && [ -n "${APPIMAGE:-}" ]; then
    appimage=$APPIMAGE
    target_real=$(readlink -f "$appimage" 2>/dev/null || printf '%s' "$appimage")
    target_dir=$(dirname -- "$target_real")

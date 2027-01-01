@@ -221,7 +221,7 @@ extract_batch_from_appimage() {
    mkdir -p "$out_root"
    exec_src=$(appimage_exec_src "$src")
    if command -v unsquashfs >/dev/null 2>&1; then
-      off=$(env -u LD_PRELOAD -u APPIMAGE -u APPDIR -u OWD -u ARGV0 "$exec_src" --appimage-offset 2>/dev/null || true)
+      off=$(env -u LD_PRELOAD -u APPIMAGE -u APPDIR -u OWD -u ARGV0 -u APPIMAGE_EXTRACT_AND_RUN "$exec_src" --appimage-offset 2>/dev/null || true)
       case "$off" in
          ''|*[!0-9]*) ;;
          *)
@@ -234,12 +234,11 @@ extract_batch_from_appimage() {
       esac
    fi
    (
-      cd "$out_root"
+      cd "$out_root" || exit 1
       for rel in "$@"; do
-         env -u LD_PRELOAD -u APPIMAGE -u APPDIR -u OWD -u ARGV0 "$exec_src" --appimage-extract "$rel" >/dev/null 2>&1 || true
+         env -u LD_PRELOAD -u APPIMAGE -u APPDIR -u OWD -u ARGV0 -u APPIMAGE_EXTRACT_AND_RUN "$exec_src" --appimage-extract "$rel" >/dev/null 2>&1 || exit 1
       done
    )
-   [ -d "$out_root/squashfs-root" ]
 }
 
 extract_from_appimage() {
@@ -255,8 +254,43 @@ extract_from_appimage() {
 }
 
 is_nyaacord_appimage() {
-   extract_from_appimage "$1" "usr/lib/nyaacord/version" "$WORK/detected-version"
+   is_type2_appimage "$1" || return 1
+   if ! extract_batch_from_appimage "$1" "$WORK/client" usr/lib/nyaacord/version usr/lib/nyaacord/channel usr/bin/nyaacord-updater; then
+      echo "Could not verify the AppImage channel" >&2
+      exit 1
+   fi
+   metadata=$WORK/client/squashfs-root/usr/lib/nyaacord
+   [ -e "$metadata/version" ] || [ -e "$metadata/channel" ] || [ -e "$WORK/client/squashfs-root/usr/bin/nyaacord-updater" ]
 }
+
+stable_package() {
+   [ ! -L "$1/channel" ] || return 1
+   if [ -e "$1/channel" ]; then
+      [ -f "$1/channel" ] && [ "$(cat "$1/channel")" = stable ]
+   else
+      # A successful probe with no marker can be a legacy Stable package.
+      helper_path="$1/../../bin/nyaacord-updater"
+      [ -f "$helper_path" ] && [ ! -L "$helper_path" ] && [ -s "$helper_path" ] || return 1
+      [ -f "$1/version" ] && [ ! -L "$1/version" ] || return 1
+      legacy_version=$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "$1/version") || return 1
+      case "$legacy_version" in ''|*+canary) return 1 ;; esac
+   fi
+}
+
+require_stable_package() {
+   if ! stable_package "$1"; then
+      echo "Only Stable supports managed installation. Run Canary as a portable AppImage." >&2
+      exit 1
+   fi
+}
+
+stable_backup() (
+   [ -f "$1" ] && [ ! -L "$1" ] || exit 1
+   extract_batch_from_appimage "$1" "$WORK/backup" usr/lib/nyaacord/version usr/lib/nyaacord/channel usr/bin/nyaacord-updater || exit 1
+   files=$WORK/backup/squashfs-root/usr
+   [ -s "$files/lib/nyaacord/version" ] && [ -s "$files/bin/nyaacord-updater" ] &&
+      stable_package "$files/lib/nyaacord"
+)
 
 find_discord_phoenix() {
    found=
@@ -579,6 +613,13 @@ Pass the path to Discord Phoenix's AppImage:
 EOF
          exit 1
       fi
+      if [ ! -f "$discord" ] || [ ! -r "$discord" ]; then
+         echo "Cannot read Discord Phoenix at $discord" >&2
+         exit 1
+      fi
+      if is_nyaacord_appimage "$discord"; then
+         require_stable_package "$WORK/client/squashfs-root/usr/lib/nyaacord"
+      fi
       [ -x "$discord" ] || chmod +x "$discord"
       tmp=$(mktemp "$stage/libphoenix.so.XXXXXX")
       if ! cp "$loader_src" "$tmp" || ! mv -f "$tmp" "$stage/libphoenix.so"; then
@@ -629,8 +670,12 @@ esac
 
 if [ "$mode" != local_loader ]; then
    files=$WORK/package/squashfs-root
-   if ! extract_batch_from_appimage "$managed_appimage" "$WORK/package" usr/lib/nyaacord/version usr/bin/nyaacord-updater ||
-      [ ! -s "$files/usr/lib/nyaacord/version" ] || [ ! -f "$files/usr/bin/nyaacord-updater" ] || [ ! -s "$files/usr/bin/nyaacord-updater" ]; then
+   if ! extract_batch_from_appimage "$managed_appimage" "$WORK/package" usr/lib/nyaacord/version usr/lib/nyaacord/channel usr/bin/nyaacord-updater; then
+      echo "Could not read the NyaaCord AppImage" >&2
+      exit 1
+   fi
+   require_stable_package "$files/usr/lib/nyaacord"
+   if [ ! -s "$files/usr/lib/nyaacord/version" ] || [ ! -f "$files/usr/bin/nyaacord-updater" ] || [ ! -s "$files/usr/bin/nyaacord-updater" ]; then
       echo "NyaaCord AppImage is missing its version or updater" >&2
       exit 1
    fi
@@ -710,33 +755,45 @@ is_type2_appimage() {
    esac
 }
 
+stable_package() {
+   [ ! -L "\$1/channel" ] || return 1
+   if [ -e "\$1/channel" ]; then
+      [ -f "\$1/channel" ] && [ "\$(cat "\$1/channel")" = stable ]
+   else
+      # A successful probe with no marker can be a legacy Stable package.
+      helper_path="\$1/../../bin/nyaacord-updater"
+      [ -f "\$helper_path" ] && [ ! -L "\$helper_path" ] && [ -s "\$helper_path" ] || return 1
+      [ -f "\$1/version" ] && [ ! -L "\$1/version" ] || return 1
+      legacy_version=\$(sed 's/^[[:space:]]*//;s/[[:space:]]*\$//' "\$1/version") || return 1
+      case "\$legacy_version" in ''|*+canary) return 1 ;; esac
+   fi
+}
+
+check_managed_channel() {
+   stable_package "\$1" && return 0
+   echo "Only Stable supports managed launches. Run Canary as a portable AppImage." >&2
+   return 1
+}
+
 sync_from_managed() {
    [ -x "\$managed" ] || return 0
    signature=\$(stat -Lc '%d:%i:%s:%y' "\$managed") || return 1
    rm -f "\$home/.managed-image" || return 1
    if ! is_type2_appimage "\$managed"; then
-      v=\$(managed_version)
-      if [ -n "\$v" ]; then
-         vtmp=\$(mktemp "\$home/version.XXXXXX")
-         if printf '%s\n' "\$v" > "\$vtmp" && chmod 0644 "\$vtmp" && mv -fT "\$vtmp" "\$home/version"; then
-            :
-         else
-            rm -f "\$vtmp"
-         fi
-      fi
-      return 0
+      echo "Could not verify the managed AppImage. Use --rollback to restore a backup." >&2
+      return 1
    fi
    tmpd=\$(mktemp -d)
    synced_version=0
    synced_updater=0
    extracted=0
    if command -v unsquashfs >/dev/null 2>&1; then
-      off=\$(env -u LD_PRELOAD -u APPIMAGE -u APPDIR -u OWD -u ARGV0 "\$managed" --appimage-offset 2>/dev/null || true)
+      off=\$(env -u LD_PRELOAD -u APPIMAGE -u APPDIR -u OWD -u ARGV0 -u APPIMAGE_EXTRACT_AND_RUN "\$managed" --appimage-offset 2>/dev/null || true)
       case "\$off" in
          ''|*[!0-9]*) ;;
          *)
             if env -u LD_PRELOAD unsquashfs -n -q -f -o "\$off" -d "\$tmpd/squashfs-root" "\$managed" \
-               usr/lib/nyaacord/version usr/bin/nyaacord-updater nyaacord.png usr/share/nyaacord/nyaacord.gif >/dev/null 2>&1 &&
+               usr/lib/nyaacord/version usr/lib/nyaacord/channel usr/bin/nyaacord-updater nyaacord.png usr/share/nyaacord/nyaacord.gif >/dev/null 2>&1 &&
                [ -f "\$tmpd/squashfs-root/usr/bin/nyaacord-updater" ]; then
                extracted=1
             else
@@ -747,19 +804,25 @@ sync_from_managed() {
    fi
    if [ "\$extracted" -eq 0 ]; then
       # type2-runtime accepts one fnmatch pattern per call and a full extract unpacks the entire image.
-      (
-         cd "\$tmpd"
-         for rel in usr/lib/nyaacord/version usr/bin/nyaacord-updater nyaacord.png usr/share/nyaacord/nyaacord.gif; do
-            env -u LD_PRELOAD -u APPIMAGE -u APPDIR -u OWD -u ARGV0 "\$managed" --appimage-extract "\$rel" >/dev/null 2>&1 || true
+      if ! (
+         cd "\$tmpd" || exit 1
+         for rel in usr/lib/nyaacord/version usr/lib/nyaacord/channel usr/bin/nyaacord-updater nyaacord.png usr/share/nyaacord/nyaacord.gif; do
+            env -u LD_PRELOAD -u APPIMAGE -u APPDIR -u OWD -u ARGV0 -u APPIMAGE_EXTRACT_AND_RUN "\$managed" --appimage-extract "\$rel" >/dev/null 2>&1 ||
+               case "\$rel" in *.png|*.gif) ;; *) exit 1 ;; esac
          done
-      )
+      ); then
+         rm -rf "\$tmpd"
+         echo "Could not verify the managed AppImage channel" >&2
+         return 1
+      fi
    fi
    v=
    if [ -f "\$tmpd/squashfs-root/usr/lib/nyaacord/version" ]; then
       v=\$(tr -d '\r\n' < "\$tmpd/squashfs-root/usr/lib/nyaacord/version" | sed 's/^[[:space:]]*//;s/[[:space:]]*\$//;s/^[vV]//')
    fi
-   if [ -z "\$v" ]; then
-      v=\$(managed_version)
+   if ! check_managed_channel "\$tmpd/squashfs-root/usr/lib/nyaacord"; then
+      rm -rf "\$tmpd"
+      return 1
    fi
    if [ -n "\$v" ]; then
       vtmp=\$(mktemp "\$home/version.XXXXXX")
@@ -855,22 +918,86 @@ has_updater() {
    [ -f "\$updater" ] && [ -s "\$updater" ] && [ -x "\$updater" ]
 }
 
-rollback_managed() {
-   if has_updater; then
-      "\$updater" rollback --target "\$managed" "\$@"
-      return
+extract_for_rollback() (
+   image=\$1
+   dest=\$2
+   mkdir "\$dest" && cd "\$dest" || exit 1
+   if [ ! -x "\$image" ]; then
+      # Probe a copy so a rejected backup keeps its permissions.
+      cp "\$image" probe.AppImage && chmod 0700 probe.AppImage || exit 1
+      image=./probe.AppImage
    fi
-   # A broken current image may be unable to restore its own helper.
-   (
-      tmpd=\$(mktemp -d) || exit 1
-      trap 'rm -rf "\$tmpd"' EXIT
-      helper=usr/bin/nyaacord-updater
-      path=\$tmpd/squashfs-root/\$helper
-      ( cd "\$tmpd" && env -u LD_PRELOAD -u APPIMAGE -u APPDIR -u OWD -u ARGV0 "\$managed.previous" --appimage-extract "\$helper" >/dev/null ) &&
-         [ -f "\$path" ] && [ -s "\$path" ] && chmod +x "\$path" &&
-         "\$path" rollback --target "\$managed" "\$@"
-   )
+   extract_metadata() {
+      env -u LD_PRELOAD -u APPIMAGE -u APPDIR -u OWD -u ARGV0 -u APPIMAGE_EXTRACT_AND_RUN "\$image" --appimage-extract "\$1" >/dev/null 2>&1
+   }
+   if ! extract_metadata usr/lib/nyaacord/channel; then
+      # A working runtime with an unreadable channel is not a recovery candidate.
+      [ "\$3" = current ] || exit 1
+      [ ! -e squashfs-root ] || exit 1
+      extract_metadata usr/lib/nyaacord/version && exit 1
+      extract_metadata usr/bin/nyaacord-updater && exit 1
+      [ ! -e squashfs-root ] || exit 1
+      exit 2
+   fi
+   if [ "\$3" = backup ] || [ ! -e squashfs-root/usr/lib/nyaacord/channel ]; then
+      extract_metadata usr/lib/nyaacord/version && extract_metadata usr/bin/nyaacord-updater || exit 1
+   fi
+)
+
+backup_differs() {
+   [ -f "\$managed.previous" ] && [ ! -L "\$managed.previous" ] || return 1
+   different=0
+   cmp -s "\$managed" "\$managed.previous" || different=\$?
+   [ "\$different" -eq 1 ]
 }
+
+rollback_managed() (
+   tmpd=\$(mktemp -d "\$home/.rollback.XXXXXX") || exit 1
+   trap 'rm -rf "\$tmpd"' EXIT
+   damaged=0
+   if [ -L "\$managed" ] || { [ -e "\$managed" ] && [ ! -f "\$managed" ]; }; then
+      echo "Rollback requires a regular managed AppImage." >&2
+      exit 1
+   fi
+   if is_type2_appimage "\$managed"; then
+      if extract_for_rollback "\$managed" "\$tmpd/current" current; then
+         check_managed_channel "\$tmpd/current/squashfs-root/usr/lib/nyaacord" || exit 1
+      elif [ "\$?" -eq 2 ]; then
+         damaged=1
+      else
+         echo "Could not verify the managed AppImage channel." >&2
+         exit 1
+      fi
+   elif [ -f "\$managed" ]; then
+      damaged=1
+   fi
+   previous="\$managed.previous"
+   if [ -L "\$previous" ] || ! is_type2_appimage "\$previous"; then
+      echo "No valid NyaaCord rollback image." >&2
+      exit 1
+   fi
+   helper=usr/bin/nyaacord-updater
+   extract_for_rollback "\$previous" "\$tmpd/backup" backup || exit 1
+   meta="\$tmpd/backup/squashfs-root/usr/lib/nyaacord"
+   path="\$tmpd/backup/squashfs-root/\$helper"
+   if [ ! -s "\$meta/version" ] || [ ! -s "\$path" ] || ! stable_package "\$meta"; then
+      echo "Rollback requires a complete Stable NyaaCord backup." >&2
+      exit 1
+   fi
+   if [ "\$damaged" -eq 1 ]; then
+      # Only an explicit rollback may displace an unidentified image.
+      [ -z "\${NYAACORD_ROLLBACK_IF_CURRENT:-}" ] || exit 1
+      saved=\$(mktemp "\$managed.damaged.XXXXXX") || exit 1
+      cp -p "\$managed" "\$saved" || { rm -f "\$saved"; exit 1; }
+      echo "Kept the damaged image at \$saved" >&2
+   fi
+   if ! has_updater; then
+      # A broken current image may be unable to restore its own helper.
+      chmod +x "\$path" || exit 1
+      updater=\$path
+   fi
+   "\$updater" rollback --target "\$managed" "\$@"
+)
 
 managed_helpers_current() {
    has_updater &&
@@ -896,6 +1023,7 @@ case "\${1:-}" in
    --background-update)
       trap '' HUP
       acquire_update_lock background || exit 0
+      if [ -x "\$managed" ] && ! managed_helpers_current; then sync_from_managed 9>&-; fi
       before_ver=\$(current_version 9>&-)
       env -u LD_PRELOAD "\$updater" update --current "\$before_ver" --target "\$managed" --timeout 5 --quiet 9>&- || exit 0
       if [ -x "\$managed" ] && ! managed_helpers_current; then sync_from_managed 9>&-; fi
@@ -988,6 +1116,7 @@ if [ -x "\$managed" ]; then
          if [ "\$rc" -ne 0 ] && [ "\$elapsed" -le 4 ] && [ "\$after_sig" = "\$before_sig" ]; then
             if ( acquire_update_lock &&
                [ "\$(stat -Lc '%d:%i:%Y' "\$managed" 2>/dev/null)" = "\$before_sig" ] &&
+               backup_differs &&
                NYAACORD_ROLLBACK_IF_CURRENT="\$before_sig" rollback_managed 9>&- &&
                sync_from_managed 9>&- ); then
                if command -v notify-send >/dev/null 2>&1; then
@@ -1147,10 +1276,10 @@ else
       cmp -s "$old_image" "$managed_appimage" || different=$?
       [ "$different" -le 1 ] || { echo "Could not compare the installed AppImage" >&2; exit 1; }
    fi
-   if [ "$different" -eq 1 ]; then
+   if [ "$different" -eq 1 ] && stable_backup "$old_image"; then
       ln -L "$old_image" "$managed_appimage.previous" 2>/dev/null || cp -p "$old_image" "$managed_appimage.previous"
       publish_file "$managed_appimage.previous" "$live_image.previous"
-   elif [ ! -e "$live_image.previous" ] && [ -f "$legacy_appimage.previous" ]; then
+   elif [ ! -e "$live_image.previous" ] && stable_backup "$legacy_appimage.previous"; then
       cp -p "$legacy_appimage.previous" "$managed_appimage.previous"
       publish_file "$managed_appimage.previous" "$live_image.previous"
    fi

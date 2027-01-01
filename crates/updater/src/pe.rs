@@ -125,6 +125,49 @@ pub(crate) fn parse_version_output(text: &str) -> Option<String> {
 #[cfg(windows)]
 #[must_use]
 pub fn query_exe_version(exe: &Path) -> Option<String> {
+   parse_version_output(&query_exe_output(exe, "--version")?)
+}
+
+#[cfg(any(windows, test))]
+fn stable_launcher_version(probe: impl Fn(&str) -> Option<String>) -> Option<String> {
+   let version = parse_version_output(&probe("--version")?)?;
+   let help = probe("--help")?;
+   let mut lines = help.lines();
+   let first = lines.next()?;
+   if first.starts_with("NyaaCord-Channel:") {
+      return (first == "NyaaCord-Channel: stable"
+         && !lines.any(|line| line.starts_with("NyaaCord-Channel:")))
+      .then_some(version);
+   }
+   // Legacy releases used both spellings. Require their Stable install and update options.
+   let legacy = help.replace("Nyaacord", "NyaaCord");
+   (legacy.lines().next()? == "Usage: NyaaCord-x86_64.exe [options] [-- Discord arguments]"
+      && !version.ends_with("+canary")
+      && !legacy.contains("Canary")
+      && !legacy.contains("NyaaCord-Channel:")
+      && legacy.contains(r"Install to %LOCALAPPDATA%\NyaaCord and create shortcuts")
+      && legacy.contains("--check-update ")
+      && legacy.contains("--rollback "))
+   .then_some(version)
+}
+
+/// A version alone cannot distinguish a custom Canary build from Stable.
+#[cfg(windows)]
+#[must_use]
+pub fn query_stable_version(exe: &Path) -> Option<String> {
+   stable_launcher_version(|arg| query_exe_output(exe, arg))
+}
+
+#[cfg(windows)]
+fn require_stable_launcher(exe: &Path) -> Result<String, Error> {
+   query_stable_version(exe).ok_or_else(|| Error::InvalidExecutable {
+      path: exe.to_owned(),
+      reason: "could not verify a Stable NyaaCord launcher".to_owned(),
+   })
+}
+
+#[cfg(windows)]
+fn query_exe_output(exe: &Path, arg: &str) -> Option<String> {
    use std::{
       os::windows::{
          io::AsRawHandle as _,
@@ -155,7 +198,7 @@ pub fn query_exe_version(exe: &Path) -> Option<String> {
    }
 
    let mut child = Command::new(exe)
-      .arg("--version")
+      .arg(arg)
       .env("NYAACORD_AUTO_UPDATE", "0")
       .stdin(Stdio::null())
       .stdout(Stdio::piped())
@@ -167,7 +210,7 @@ pub fn query_exe_version(exe: &Path) -> Option<String> {
    let mut pipe = child.stdout.take()?;
    let mut bytes = Vec::new();
    while let Ok(status) = child.try_wait() {
-      // A descendant can retain stdout after the version command exits.
+      // A descendant can retain stdout after the probe exits.
       let mut available = 0;
       // SAFETY: pipe owns a readable handle and available points to a writable
       // DWORD.
@@ -195,7 +238,7 @@ pub fn query_exe_version(exe: &Path) -> Option<String> {
       }
       if let Some(status) = status {
          return if status.success() {
-            parse_version_output(std::str::from_utf8(&bytes).ok()?)
+            String::from_utf8(bytes).ok()
          } else {
             None
          };
@@ -594,8 +637,6 @@ pub fn rollback_exe_locked(lock: &UpdateLock, target: &Path) -> Result<PathBuf, 
       Err(source) => return Err(Error::Io { path: prev, source }),
    }
 
-   verify_pe64(&prev, None, None)?;
-
    let (parent, name) = target_parent_and_name(&target)?;
    cleanup_stale_files(&parent, &name);
 
@@ -614,6 +655,9 @@ pub fn rollback_exe_locked(lock: &UpdateLock, target: &Path) -> Result<PathBuf, 
    })?;
    drop(output);
    drop(input);
+   verify_pe64(rb_guard.path(), None, None)?;
+   #[cfg(windows)]
+   require_stable_launcher(rb_guard.path())?;
 
    if fs::symlink_metadata(&target).is_ok() {
       let stale = unique_temp_path(&parent, &name, "stale");
@@ -739,15 +783,11 @@ pub fn apply_update_locked(
    let expected_size = (release.size > 0).then_some(release.size);
    verify_pe64(new_guard.path(), expected_size, None)?;
    let expected_ver = crate::version::normalize(&release.version);
-   let version = query_exe_version(new_guard.path());
-   if version.as_deref() != Some(expected_ver.as_str()) {
+   let version = require_stable_launcher(new_guard.path())?;
+   if version != expected_ver {
       return Err(Error::InvalidExecutable {
          path:   target,
-         reason: format!(
-            "expected NyaaCord {}, downloaded launcher reported {}",
-            expected_ver,
-            version.as_deref().unwrap_or("no version")
-         ),
+         reason: format!("expected NyaaCord {expected_ver}, downloaded launcher reported {version}"),
       });
    }
 
@@ -760,6 +800,13 @@ pub fn apply_update_locked(
          previous: prev.is_file().then_some(prev),
          version: release.version.clone(),
       });
+   }
+   // Recheck after the download, including forced and background updates.
+   if target.try_exists().map_err(|source| Error::Io {
+      path: target.clone(),
+      source,
+   })? {
+      require_stable_launcher(&target)?;
    }
    let previous = replace_exe_with_backup(new_guard.path(), &target)?;
    new_guard.disarm();
@@ -789,7 +836,7 @@ pub fn apply_update(
    }
    let lock = UpdateLock::acquire(&parent)?;
    if target.is_file() {
-      let live_ver = query_exe_version(&target);
+      let live_ver = query_stable_version(&target);
       match check_installed_for_release(live_ver.as_deref(), &release.version) {
          InstallUpdateDecision::AlreadyCurrent => {
             return Ok(ApplyOutcome {
@@ -801,9 +848,7 @@ pub fn apply_update(
          InstallUpdateDecision::UnknownInstalled => {
             return Err(Error::InvalidExecutable {
                path: target,
-               reason:
-                  "could not verify version of installed launcher; run --update --force to replace"
-                     .to_owned(),
+               reason: "could not verify the installed Stable NyaaCord version".to_owned(),
             });
          },
          InstallUpdateDecision::Apply => {},
@@ -945,9 +990,15 @@ mod tests {
          assert!(dir.join(INSTALL_LOCK_FILE).is_file());
          assert!(!alias_dir.join(INSTALL_LOCK_FILE).exists());
       }
-      let restored_from = rollback_exe(&target).expect("rollback");
-      assert_eq!(restored_from, previous_path(&target));
-      assert_eq!(fs::read(&target).expect("read rolled back"), v1);
+      if cfg!(windows) {
+         // A synthetic header cannot answer the launcher probes.
+         assert!(rollback_exe(&target).is_err());
+         assert_eq!(fs::read(&target).unwrap(), v2);
+      } else {
+         let restored_from = rollback_exe(&target).expect("rollback");
+         assert_eq!(restored_from, previous_path(&target));
+         assert_eq!(fs::read(&target).expect("read rolled back"), v1);
+      }
       assert!(previous_path(&target).exists());
 
       #[cfg(unix)]
@@ -1032,14 +1083,46 @@ mod tests {
          ));
          assert_eq!(fs::read(&target).unwrap(), v2);
 
-         let restored = rollback_exe_locked(&lock, &target).expect("rollback under lock");
-         assert_eq!(restored, previous_path(&target));
-         assert_eq!(fs::read(&target).expect("read restored v1"), v1);
+         if cfg!(windows) {
+            assert!(rollback_exe_locked(&lock, &target).is_err());
+            assert_eq!(fs::read(&target).unwrap(), v2);
+         } else {
+            let restored = rollback_exe_locked(&lock, &target).expect("rollback under lock");
+            assert_eq!(restored, previous_path(&target));
+            assert_eq!(fs::read(&target).expect("read restored v1"), v1);
+         }
          assert_eq!(fs::read(previous_path(&target)).expect("read prev"), v1);
       }
 
       let _relock = UpdateLock::acquire(&dir).expect("re-acquire lock");
       let _ = fs::remove_dir_all(&dir);
+   }
+
+   #[test]
+   fn stable_launcher_requires_positive_channel_evidence() {
+      let legacy = r"Usage: NyaaCord-x86_64.exe [options] [-- Discord arguments]
+  --install-only        Install to %LOCALAPPDATA%\NyaaCord and create shortcuts without launching
+  --check-update        Check GitHub Releases for a newer NyaaCord release
+  --rollback            Restore the previous NyaaCord backup";
+      let probe = |help: Option<&str>| {
+         stable_launcher_version(|arg| match arg {
+            "--version" => Some("NyaaCord 0.2.18".into()),
+            "--help" => help.map(str::to_owned),
+            _ => unreachable!(),
+         })
+      };
+      assert_eq!(probe(Some(legacy)).as_deref(), Some("0.2.18"));
+      assert!(probe(Some(&legacy.replace("NyaaCord", "Nyaacord"))).is_some());
+      for channel in ["canary", "unknown", "stable"] {
+         let output = format!("NyaaCord-Channel: {channel}\r\n{legacy}");
+         assert_eq!(probe(Some(&output)).is_some(), channel == "stable");
+      }
+      let conflicting = "NyaaCord-Channel: stable\nNyaaCord-Channel: canary";
+      assert_eq!(probe(Some(conflicting)), None);
+      assert_eq!(probe(None), None);
+      assert_eq!(probe(Some("NyaaCord 0.2.18")), None);
+      assert_eq!(probe(Some(&format!("{legacy}\nWindows Canary"))), None);
+      assert_eq!(stable_launcher_version(|_| None), None);
    }
 
    #[test]

@@ -52,3 +52,8 @@ test("legacy storage migrates when no saved setting exists and invalid types fal
   assert.equal(corrupt.send("anything"), undefined);
   assert.equal(corrupt.storage.get("rules"), "");
 });
+
+test("only regex replacements expand control escapes and preserve Markdown", () => {
+  const { send } = load({ saved: "/(one)/=>$1\\n\\t\\r\\\\n\\*\\_\ntwo=>\\n" });
+  assert.equal(send("one two"), "one\n\t\r\\n\\*\\_ \\n");
+});

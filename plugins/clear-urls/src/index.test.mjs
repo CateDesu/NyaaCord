@@ -48,6 +48,7 @@ test("preserves Discord markup, punctuation, quotes, and URL fragments", () => {
   assert.equal(send(`"${tracked}"`), `"${clean}"`);
   assert.equal(send(`[post](${tracked}#thread)`), `[post](${clean}#thread)`);
   assert.equal(send(clean + "#thread?t=keep"), undefined);
+  assert.equal(send(`'${tracked}' *${tracked}*`), `'${clean}' *${clean}*`);
   assert.equal(send("plain text"), undefined);
 });
 
@@ -91,4 +92,12 @@ test("cleans successful history reads and leaves API errors and unchanged bodies
   assert.equal(response(read), undefined);
   assert.equal(response({ ...read, json: () => ({ content: tracked }) }), undefined);
   assert.equal(response({ ...read, body: '[{"content":"no query"}]', json() { throw new Error("should skip json()"); } }), undefined);
+});
+
+test("strips Instagram and Threads share tags only on matching hosts", () => {
+  for (const host of ["www.instagram.com", "threads.net", "www.threads.com"]) {
+    assert.equal(send(`https://${host}/p/a/?cnvx=1&img_index=2&MDXT=3&igsi=x`),
+      `https://${host}/p/a/?img_index=2`);
+  }
+  assert.equal(send("https://instagram.com.example.org/?cnvx=1&mdxt=2"), undefined);
 });

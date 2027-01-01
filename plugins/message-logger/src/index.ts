@@ -1,5 +1,5 @@
 // @description Keeps deleted messages and edit history
-// @version 0.3.2
+// @version 0.3.3
 // @author amaanq
 // @permissions gateway discord-write
 
@@ -42,6 +42,19 @@ const settings = phoenix.settings.define({
     default: true,
     onChange(value) {
       keepAttachments = value;
+    },
+  },
+  clearHistory: {
+    type: "button",
+    title: "Clear history",
+    description: "Message history\nForget deleted messages, earlier edits and removed attachments from this session.",
+    async onPress() {
+      const choice = await phoenix.ui.choose({
+        title: "Clear Message Logger history?",
+        message: "Clear local history across all channels for this session? This cannot be undone. Logging will continue.",
+        options: [{ label: "Clear history", danger: true }, "Cancel"],
+      });
+      if (choice === 0) clearHistory();
     },
   },
   ignoreBots: {
@@ -280,6 +293,34 @@ const deleted = phoenix.ui.addMessageAccessory({
 function refreshFilters() {
   history.update?.();
   deleted.update?.();
+}
+
+function clearHistory() {
+  // Replay only locally suppressed events. No requests go to Discord.
+  let failed = false;
+  for (const [id, entry] of seen) {
+    const { channel, guild } = entry.origin;
+    const target = { id, channel_id: channel, ...(guild ? { guild_id: guild } : {}) };
+    try {
+      if (entry.deletedAt !== undefined) {
+        if (channel) phoenix.enqueue(gateway.messageDelete, target);
+        seen.delete(id);
+        continue;
+      }
+      entry.changes = [];
+      if (entry.retained) {
+        const attachments = entry.attachments.filter(file => !entry.retained?.has(file.id));
+        if (channel) phoenix.enqueue(gateway.messageUpdate, { ...target, attachments });
+        entry.attachments = attachments;
+        if (entry.message) entry.message.attachments = attachments;
+        entry.retained = undefined;
+      }
+    } catch {
+      failed = true;
+    }
+  }
+  refreshFilters();
+  phoenix.ui.notify({ title: failed ? "Some history could not be cleared. Try again." : "Message history cleared" });
 }
 
 // Hydrate seen messages from channel history fetches on desktop so edits and

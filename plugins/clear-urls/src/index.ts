@@ -1,5 +1,5 @@
 // @description Removes tracking parameters from links you send and receive
-// @version 0.1.4
+// @version 0.1.5
 // @author amaanq
 // @permissions gateway messages discord-write http
 
@@ -17,6 +17,11 @@ const X = /(^|\.)(twitter\.com|x\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|
 const X_PARAMS = new Set(["s", "t", "mx", "ct", "cn"]);
 const TIKTOK = /(^|\.)tiktok\.com$/;
 const YOUTUBE = /(^|\.)(youtube\.com|youtu\.be)$/;
+const INSTAGRAM = /(^|\.)(instagram\.com|threads\.net|threads\.com)$/;
+const INSTAGRAM_PARAMS = new Set([
+  "xmt", "slof", "cnvx", "igsi", "evlk", "stkn", "rpxt", "srtk", "dlrf",
+  "xtok", "vrfl", "obrf", "exln", "psln", "cplk", "mdxt",
+]);
 const SCOPED = new Map([
   ["feature", YOUTUBE],
   ["pp", YOUTUBE],
@@ -26,6 +31,7 @@ const SCOPED = new Map([
 const isTracker = (key: string, host: string, isX: boolean, isTikTok: boolean) =>
   (isX && X_PARAMS.has(key))
   || (isTikTok && (key === "s" || key === "t"))
+  || (INSTAGRAM_PARAMS.has(key) && INSTAGRAM.test(host))
   || SCOPED.get(key)?.test(host)
   || TRACKERS.some((tracker) => tracker.test(key));
 
@@ -59,7 +65,7 @@ const clean = (url: string) => {
 };
 
 const cleanLinks = (text: string) => text.replace(/https?:\/\/(?:[^\s<>()`|"]|\([^\s<>()`|"]*\))+/gi, (url) => {
-  const suffix = url.match(/(?:[.,!?;:\]]|\*\*|~~)+$/)?.[0] ?? "";
+  const suffix = url.match(/(?:[.,!?;:'*\]]|~~)+$/)?.[0] ?? "";
   const link = suffix ? url.slice(0, -suffix.length) : url;
   return clean(link) + suffix;
 });

@@ -261,25 +261,34 @@ fn create(
    )
 }
 
-fn sync_dir(dir: &Path, launcher: &Path, remove: bool) -> misstep::Result<()> {
+fn sync_dir(
+   dir: &Path,
+   launcher: &Path,
+   remove: bool,
+   channel: crate::channel::Channel,
+) -> misstep::Result<()> {
    if dir.as_os_str().is_empty() {
       return Ok(());
    }
-   let _ = fs::remove_file(dir.join("Sunbird.lnk"));
-   let lnk = dir.join("NyaaCord.lnk");
+   if channel == crate::channel::Channel::Stable {
+      let _ = fs::remove_file(dir.join("Sunbird.lnk"));
+   }
+   let lnk = dir.join(format!("{}.lnk", channel.name()));
    remove_if_exists(&lnk)?;
    if !remove {
-      create(&lnk, launcher, "", "NyaaCord for Discord Phoenix", launcher)?;
+      let description = format!("{} for Discord Phoenix", channel.name());
+      create(&lnk, launcher, "", &description, launcher)?;
    }
    Ok(())
 }
 
-/// Refreshes or removes Start Menu and Desktop `NyaaCord.lnk` shortcuts and cleans legacy `Sunbird.lnk`.
+/// Refreshes or removes the Start Menu and Desktop shortcuts for this channel.
 pub fn sync(launcher: &Path, remove: bool) -> misstep::Result<()> {
    let _com = ComInit::new()?;
    let mut first_err: Option<misstep::Report> = None;
    for folder in [&FOLDER_PROGRAMS, &FOLDER_DESKTOP] {
-      let res = known_folder(folder).and_then(|dir| sync_dir(&dir, launcher, remove));
+      let res = known_folder(folder)
+         .and_then(|dir| sync_dir(&dir, launcher, remove, crate::channel::current()));
       if let Err(err) = res
          && first_err.is_none()
       {
@@ -287,4 +296,24 @@ pub fn sync(launcher: &Path, remove: bool) -> misstep::Result<()> {
       }
    }
    first_err.map_or(Ok(()), Err)
+}
+
+#[test]
+fn canary_shortcuts_leave_stable_and_legacy_links_alone() {
+   let _com = ComInit::new().unwrap();
+   let dir = crate::unique_sibling(&std::env::temp_dir(), "nyaacord-shortcuts", "dir");
+   fs::create_dir(&dir).unwrap();
+   let stable = dir.join("NyaaCord.lnk");
+   let legacy = dir.join("Sunbird.lnk");
+   let canary = dir.join("NyaaCord Canary.lnk");
+   fs::write(&stable, b"stable").unwrap();
+   fs::write(&legacy, b"legacy").unwrap();
+   let launcher = std::env::current_exe().unwrap();
+   for remove in [false, true] {
+      sync_dir(&dir, &launcher, remove, crate::channel::Channel::Canary).unwrap();
+      assert_eq!(canary.is_file(), !remove);
+      assert_eq!(fs::read(&stable).unwrap(), b"stable");
+      assert_eq!(fs::read(&legacy).unwrap(), b"legacy");
+   }
+   fs::remove_dir_all(dir).unwrap();
 }
